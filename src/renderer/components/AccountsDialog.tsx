@@ -2,7 +2,7 @@ import { ArrowUpRight, Check, ChevronDown, LoaderCircle, Plus, Trash2 } from 'lu
 import {
   useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent
 } from 'react'
-import type { AccountLoginState, AccountView } from '../../shared/limitsTypes'
+import { accountProviderOrder as providers, type AccountLoginState, type AccountView } from '../../shared/limitsTypes'
 import type { UsageProviderKind } from '../../shared/types'
 import { createAccountLoginSession, loginFailureMessage, loginInProgress, missingCliMessages } from '../accountLoginSession'
 import { agyCliInstallUrl } from '../limitsPresentation'
@@ -10,7 +10,7 @@ import { useAccountsData } from '../hooks/useAccountsData'
 import { useAuthorizationCopy } from '../hooks/useAuthorizationCopy'
 import type { UpdateControls } from '../hooks/useUpdates'
 import { updateActionLabel, updateStatusLabel, versionLabel } from '../updatePresentation'
-import { providerInfo, providers } from '../usagePresentation'
+import { providerInfo } from '../usagePresentation'
 import { ProviderMark } from './ProviderMark'
 import { UsageDialog } from './UsageDialog'
 
@@ -442,7 +442,7 @@ function AddAccountForm({ busy, onCancel, login, snapshot, addKey }: {
 }) {
   const { state, cancelling, submitting, error } = snapshot
   const active = loginInProgress(state)
-  const [selected, setSelected] = useState<UsageProviderKind>(state.provider ?? 'antigravity')
+  const [selected, setSelected] = useState<UsageProviderKind>(state.provider ?? providers[0])
   const [linkError, setLinkError] = useState('')
   const keyField = useRef<HTMLInputElement>(null)
   const codeField = useRef<HTMLInputElement>(null)

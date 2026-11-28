@@ -1,7 +1,7 @@
 import { ArrowUpRight, CircleHelp, Clock3, Gauge, LoaderCircle, Ticket, TrendingDown, TrendingUp, TriangleAlert } from 'lucide-react'
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
   type CSSProperties, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
-import type { AccountView, ConsumeResetCreditOutcome, LimitAccountIssue, LimitsReport } from '../../shared/limitsTypes'
+import { accountProviderOrder, type AccountView, type ConsumeResetCreditOutcome, type LimitAccountIssue, type LimitsReport } from '../../shared/limitsTypes'
 import type { UsageProviderKind } from '../../shared/types'
 import { poolUsageLimits, type PooledLimitAccount, type PooledLimitWindow } from '../../shared/usageLimits'
 import {
@@ -28,8 +28,6 @@ const resetMessages: Record<ConsumeResetCreditOutcome, string> = {
   noCredit: '没有可用的重置券。',
   alreadyRedeemed: '该重置券已被使用。'
 }
-
-const limitsProviders = ['codex', 'claude', 'opencode', 'antigravity'] as const
 
 const segmentKey = (pool: PooledLimitWindow, account: PooledLimitAccount) =>
   JSON.stringify([pool.provider, pool.kind, pool.windowId, account.id])
@@ -68,7 +66,7 @@ export function LimitsView({ report, hiddenProviders, loading, refreshing, faile
   const issues = useMemo(() => visibleLimitIssues(report?.issues, hiddenProviders), [report?.issues, hiddenProviders])
   const issueIds = useMemo(() => new Set(issues.map(({ id }) => id)), [issues])
   const accountViews = useMemo(() => new Map((accounts ?? []).map((account) => [account.id, account])), [accounts])
-  const sections = limitsProviders.filter((provider) => !hiddenProviders.has(provider)).map((provider) => {
+  const sections = accountProviderOrder.filter((provider) => !hiddenProviders.has(provider)).map((provider) => {
     const windows = pools.filter((pool) => pool.provider === provider)
     const columns = new Map<string, AccountColumn>()
     for (const pool of windows) {

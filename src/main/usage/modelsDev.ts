@@ -10,7 +10,7 @@ import type { RateTable } from "./pricing";
 
 export const MODELS_DEV_URL = "https://models.dev/experimental/v2.0/api.json?type=all";
 export const MODELS_DEV_FALLBACK_URL = "https://models.dev/api.json";
-export const MODELS_DEV_SNAPSHOT_VERSION = 6;
+export const MODELS_DEV_SNAPSHOT_VERSION = 7;
 
 const TTL_MS = 24 * 60 * 60 * 1000;
 const TIMEOUT_MS = 15_000;
@@ -23,18 +23,19 @@ export interface SnapshotRateTier {
   n: number;
   i: number;
   o: number;
-  r: number;
-  w: number;
-  w1: number;
+  /** Cache prices are present only when the upstream catalog declared them. */
+  r?: number;
+  w?: number;
+  w1?: number;
 }
 
 /** One priced model, stored per million tokens to keep the snapshot small. */
 export interface SnapshotRate {
   i: number;
   o: number;
-  r: number;
-  w: number;
-  w1: number;
+  r?: number;
+  w?: number;
+  w1?: number;
   t?: SnapshotRateTier[];
   m?: RateMultiplier[];
 }
@@ -71,6 +72,21 @@ const text = (value: unknown): string | undefined =>
 
 const million = (value: number): number => Number((value * 1e6).toPrecision(10));
 
+function snapshotAmount(value: number | undefined): number | undefined {
+  return value === undefined ? undefined : million(value);
+}
+
+function cacheFields(rates: TokenRates): Pick<SnapshotRate, "r" | "w" | "w1"> {
+  const cacheRead = snapshotAmount(rates.cacheRead);
+  const cacheWrite = snapshotAmount(rates.cacheWrite);
+  const cacheWrite1h = snapshotAmount(rates.cacheWrite1h);
+  return {
+    ...(cacheRead === undefined ? {} : { r: cacheRead }),
+    ...(cacheWrite === undefined ? {} : { w: cacheWrite }),
+    ...(cacheWrite1h === undefined ? {} : { w1: cacheWrite1h }),
+  };
+}
+
 function splitCanonical(raw: unknown): { owner: string; slug: string; id: string } | undefined {
   if (typeof raw !== "string") return undefined;
   const value = raw.trim().toLowerCase();
@@ -90,18 +106,14 @@ function toSnapshotRate(rate: ModelRate): SnapshotRate {
   const row: SnapshotRate = {
     i: million(rate.standard.input),
     o: million(rate.standard.output),
-    r: million(rate.standard.cacheRead),
-    w: million(rate.standard.cacheWrite),
-    w1: million(rate.standard.cacheWrite1h),
+    ...cacheFields(rate.standard),
   };
   if (rate.tiers.length) {
     row.t = rate.tiers.map(({ threshold, rates }) => ({
       n: threshold,
       i: million(rates.standard.input),
       o: million(rates.standard.output),
-      r: million(rates.standard.cacheRead),
-      w: million(rates.standard.cacheWrite),
-      w1: million(rates.standard.cacheWrite1h),
+      ...cacheFields(rates.standard),
     }));
   }
   if (rate.multipliers.length) row.m = [...rate.multipliers];
@@ -112,9 +124,9 @@ function fromSnapshotRate(row: SnapshotRate): ModelRate {
   const tokenRates = (values: SnapshotRate | SnapshotRateTier): TokenRates => ({
     input: values.i / 1e6,
     output: values.o / 1e6,
-    cacheRead: values.r / 1e6,
-    cacheWrite: values.w / 1e6,
-    cacheWrite1h: values.w1 / 1e6,
+    ...(values.r === undefined ? {} : { cacheRead: values.r / 1e6 }),
+    ...(values.w === undefined ? {} : { cacheWrite: values.w / 1e6 }),
+    ...(values.w1 === undefined ? {} : { cacheWrite1h: values.w1 / 1e6 }),
   });
   return {
     standard: tokenRates(row),

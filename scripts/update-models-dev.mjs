@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 
 const SOURCE = "https://models.dev/experimental/v2.0/api.json?type=all";
 const FALLBACK = "https://models.dev/api.json";
-const VERSION = 6;
+const VERSION = 7;
 
 const PRESET_PROVIDERS = new Set([
   "openai", "anthropic", "google", "deepseek", "alibaba", "moonshotai", "zai", "minimax",
@@ -25,13 +25,19 @@ const exact = (value) => Number(value.toPrecision(10));
 
 function baseRates(input, output, cache) {
   const explicit = object(cache?.explicit);
-  const read = amount(cache?.read) ?? amount(explicit?.read) ?? input;
+  const read = amount(cache?.read) ?? amount(explicit?.read);
   const write = cache?.write ?? explicit?.write;
   const scalar = amount(write);
   const writeRow = object(write);
-  const short = scalar ?? amount(writeRow?.["5m"]) ?? amount(writeRow?.["30m"]) ?? input;
+  const short = scalar ?? amount(writeRow?.["5m"]) ?? amount(writeRow?.["30m"]);
   const long = scalar ?? amount(writeRow?.["1h"]) ?? amount(writeRow?.["12h"]) ?? short;
-  return { i: exact(input), o: exact(output), r: exact(read), w: exact(short), w1: exact(long) };
+  return {
+    i: exact(input),
+    o: exact(output),
+    ...(read === undefined ? {} : { r: exact(read) }),
+    ...(short === undefined ? {} : { w: exact(short) }),
+    ...(long === undefined ? {} : { w1: exact(long) }),
+  };
 }
 
 function readRate(raw) {

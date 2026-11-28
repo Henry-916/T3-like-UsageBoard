@@ -1,9 +1,7 @@
-import type { LimitAccountReading } from '../shared/limitsTypes'
+import { accountProviderOrder as providers, type LimitAccountReading } from '../shared/limitsTypes'
 import type { UsageProviderKind } from '../shared/types'
 import { poolUsageLimits, type PooledLimitAccount, type PooledLimitWindow } from '../shared/usageLimits'
 import { formatLimitPercent } from './limitsPresentation'
-
-const providers = ['codex', 'claude', 'opencode', 'antigravity'] as const
 
 interface TrayAccount {
   account: LimitAccountReading

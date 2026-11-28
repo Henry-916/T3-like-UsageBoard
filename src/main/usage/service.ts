@@ -3,11 +3,13 @@ import { join } from 'node:path'
 import { discoverAccounts, pathKey, providers } from '../accounts/discovery'
 import { readConfig } from '../configStore'
 import { usageSummaryInputSchema } from '../../shared/types'
-import type { UsageModelPrice, UsageProviderKind, UsageRecord, UsageSource, UsageSummary, UsageSummaryInput } from '../../shared/types'
+import { normalizeModelId } from '../../shared/modelNormalize'
+import type { PriceOverrides, UsageModelPrice, UsageProviderKind, UsageRecord, UsageSource, UsageSummary, UsageSummaryInput } from '../../shared/types'
 import { aggregateUsage, createUsageWindowFilter, mergeUsageCopies } from './aggregation'
 import { loadOpenCodePricing } from './opencodePricing'
 import { loadPricePresets } from './pricePresets'
-import { loadPricing } from './pricing'
+import { createOverrideRateTable, hasEffectiveRate, loadPricing } from './pricing'
+import type { OpenCodePriceTables, PricingResult } from './pricing'
 import { fileFingerprint, readScanCache, writeScanCache } from './scanCache'
 import type { ScanCacheEntry } from './scanCache'
 import { mergeAntigravityRecords, scanAntigravityDatabase } from './readers/antigravity'
@@ -101,6 +103,54 @@ export interface UsageServiceOptions {
   home?: string
   env?: NodeJS.ProcessEnv
   now?: () => number
+}
+
+/**
+ * The whole retained window, not the request window: the price overrides dialog
+ * needs every model that appeared in the last 92 days and which of them still
+ * bills as unpriced. Resolution is the exact billing lookup, once per
+ * provider/model pair, so channel fallbacks and user overrides count too.
+ */
+function modelInventory(
+  byProvider: ReadonlyMap<UsageProviderKind, readonly UsageRecord[]>,
+  pricing: PricingResult,
+  overrides: PriceOverrides,
+  opencodePricing: OpenCodePriceTables
+): { seenModels: string[]; unpricedModels: string[] } {
+  const seen = new Set<string>()
+  const unpriced = new Set<string>()
+  // One representative per provider/model pair: a rateModel-carrying copy when
+  // available, plus whether any copy reported a real (non-zero) total.
+  const groups = new Map<string, { model: string; probe: UsageRecord; hasNonZeroReport: boolean }>()
+  const context = {
+    overrides: createOverrideRateTable(overrides),
+    opencodeUserRates: opencodePricing.userRates,
+  }
+  for (const provider of providers) {
+    for (const record of byProvider.get(provider) ?? []) {
+      const model = normalizeModelId(provider, record.model)
+      seen.add(model)
+      const key = `${provider}\u0000${model}`
+      const nonZero = record.reportedCostUsd !== 0
+      const group = groups.get(key)
+      if (!group) {
+        groups.set(key, { model, probe: record, hasNonZeroReport: nonZero })
+        continue
+      }
+      if (group.probe.rateModel === undefined && record.rateModel !== undefined) group.probe = record
+      if (nonZero) group.hasNonZeroReport = true
+    }
+  }
+  for (const { model, probe, hasNonZeroReport } of groups.values()) {
+    if (hasEffectiveRate(pricing.rates, { ...probe, model }, context)) continue
+    // A duplicate that reported an explicit $0 is a free provider report, but it
+    // must not hide another copy of the same model that has no rate and no zero.
+    if (hasNonZeroReport) unpriced.add(model)
+  }
+  return {
+    seenModels: [...seen].sort(),
+    unpricedModels: [...unpriced].sort(),
+  }
 }
 
 export function createUsageService({ userData, bundledSnapshot, home, env, now = Date.now }: UsageServiceOptions) {
@@ -365,10 +415,12 @@ export function createUsageService({ userData, bundledSnapshot, home, env, now =
       })
       const modelPriceMap = new Map<string, UsageModelPrice>()
       const buckets = aggregateUsage(records, query, result.pricing, config.priceOverrides, opencodePricing, modelPriceMap)
+      const inventory = modelInventory(result.byProvider, result.pricing, config.priceOverrides, opencodePricing)
       return {
         readAt: result.readAt, timeZone: query.timeZone, sinceDay: query.sinceDay, untilDay: query.untilDay,
         buckets, sources, pricing: result.pricing.status, scanDurationMs: result.elapsed,
-        modelPrices: Object.fromEntries(modelPriceMap)
+        modelPrices: Object.fromEntries(modelPriceMap),
+        ...inventory,
       }
     },
     getPricePresets() {

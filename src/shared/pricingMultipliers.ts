@@ -132,15 +132,16 @@ export function multiplierFactor(
 }
 
 export function scaleTokenRates<T extends {
-  input: number; output: number; cacheRead: number; cacheWrite: number; cacheWrite1h?: number
+  input: number; output: number; cacheRead?: number; cacheWrite?: number; cacheWrite1h?: number
 }>(rates: T, factor: number): T {
   if (factor === 1) return rates
   return {
     ...rates,
     input: rates.input * factor,
     output: rates.output * factor,
-    cacheRead: rates.cacheRead * factor,
-    cacheWrite: rates.cacheWrite * factor,
+    // An undeclared cache price stays undeclared; billing supplies its own fallback.
+    ...(rates.cacheRead === undefined ? {} : { cacheRead: rates.cacheRead * factor }),
+    ...(rates.cacheWrite === undefined ? {} : { cacheWrite: rates.cacheWrite * factor }),
     ...(rates.cacheWrite1h === undefined ? {} : { cacheWrite1h: rates.cacheWrite1h * factor })
   }
 }

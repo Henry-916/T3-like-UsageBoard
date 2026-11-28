@@ -5,15 +5,15 @@ import {
   formatCount, formatMetric, formatUsageCost, groupBuckets, metricValue, providerInfo, providers, usageFigures,
   trendTitle, usageSegments, visibleUsageSummary, type UsageMetric, type UsageModel
 } from '../usagePresentation'
-import { BreakdownTable } from './BreakdownTable'
+import { BreakdownTable, type UsagePeriod } from './BreakdownTable'
 import { ProviderMark } from './ProviderMark'
 import { TotalsStrip } from './TotalsStrip'
 import { UsageProviderChart } from './UsageProviderChart'
 import { UsageShareBar } from './UsageShareBar'
 
-export function CostTokenView({ summary, query, hiddenProviders, metric, pending, onModel }: {
+export function CostTokenView({ summary, query, hiddenProviders, metric, pending, onModel, onPeriod }: {
   summary: UsageSummary; query: UsageSummaryInput; hiddenProviders: ReadonlySet<UsageProviderKind>; metric: UsageMetric
-  pending: boolean; onModel: (model: UsageModel) => void
+  pending: boolean; onModel: (model: UsageModel) => void; onPeriod: (period: UsagePeriod) => void
 }) {
   const { buckets, sources, sessions } = useMemo(() => visibleUsageSummary(summary, hiddenProviders), [summary, hiddenProviders])
   const sourceMap = new Map(sources.map((source) => [source.provider, source] as const))
@@ -78,7 +78,8 @@ export function CostTokenView({ summary, query, hiddenProviders, metric, pending
       <div className="overview-share">
         <UsageShareBar label={metric === 'cost' ? '按类型统计的费用' : '按类型统计的 token'} segments={usageSegments(values, metric)} metric={metric} />
       </div>
-      <BreakdownTable buckets={buckets} query={query} values={values} metric={metric} activeProviders={active} onModel={onModel} />
+      <BreakdownTable buckets={buckets} query={query} values={values} metric={metric} activeProviders={active}
+        onModel={onModel} onPeriod={onPeriod} />
     </div>
   )
 }

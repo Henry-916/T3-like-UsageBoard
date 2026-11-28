@@ -22,11 +22,17 @@ export function createOverrideRateTable(overrides: PriceOverrides): RateTable {
   const table = new Map<string, ModelRate>();
   for (const [name, price] of Object.entries(overrides)) {
     const input = price.inputCostPerMillionTokens / 1e6;
-    const cacheWrite = (price.cacheWriteCostPerMillionTokens ?? price.inputCostPerMillionTokens) / 1e6;
+    const cacheWrite = price.cacheWriteCostPerMillionTokens === undefined
+      ? undefined
+      : price.cacheWriteCostPerMillionTokens / 1e6;
     table.set(keyFor(name), {
       standard: {
-        input, output: price.outputCostPerMillionTokens / 1e6, cacheWrite, cacheWrite1h: cacheWrite,
-        cacheRead: (price.cacheReadCostPerMillionTokens ?? price.inputCostPerMillionTokens) / 1e6,
+        input,
+        output: price.outputCostPerMillionTokens / 1e6,
+        ...(price.cacheReadCostPerMillionTokens === undefined
+          ? {}
+          : { cacheRead: price.cacheReadCostPerMillionTokens / 1e6 }),
+        ...(cacheWrite === undefined ? {} : { cacheWrite, cacheWrite1h: cacheWrite }),
       },
       tiers: [],
       // A switched-off peak schedule stays stored but never bills or displays.
@@ -126,6 +132,16 @@ function resolveRate(
   return rate ? { rate, explicit: false, custom: false } : null;
 }
 
+/** One billing lookup shared with `priceUsage`; false means the record has no effective rate. */
+export function hasEffectiveRate(
+  table: RateTable,
+  record: PricedRecord,
+  context?: RateTable | UsagePriceContext
+): boolean {
+  const options = context && "get" in context ? { overrides: context } : context;
+  return resolveRate(table, record, options) !== null;
+}
+
 function dateOnly(condition: RateCondition): boolean {
   const keys = Object.keys(condition);
   if (!keys.length) return false;
@@ -149,23 +165,22 @@ export function describeRecordRate(
   if (!resolved) return undefined;
   const perMillion = (value: number): number => Number((value * 1e6).toPrecision(10));
   const factor = dateFactor(resolved.rate.multipliers, Date.now());
-  const rate = (rates: TokenRates): UsageCategoryCost => scaleTokenRates(rates, factor);
-  const standard = rate(resolved.rate.standard);
-  const tiers = resolved.rate.tiers.map(({ threshold, rates }) => {
-    const priced = rate(rates.standard);
+  const priceOf = (rates: TokenRates): Omit<UsageModelPrice, "custom" | "tiers" | "multipliers"> => {
+    const priced = scaleTokenRates(rates, factor);
     return {
-      threshold,
       inputCostPerMillionTokens: perMillion(priced.input),
       outputCostPerMillionTokens: perMillion(priced.output),
-      cacheReadCostPerMillionTokens: perMillion(priced.cacheRead),
-      cacheWriteCostPerMillionTokens: perMillion(priced.cacheWrite),
+      ...(priced.cacheRead === undefined ? {} : { cacheReadCostPerMillionTokens: perMillion(priced.cacheRead) }),
+      ...(priced.cacheWrite === undefined ? {} : { cacheWriteCostPerMillionTokens: perMillion(priced.cacheWrite) }),
     };
-  });
+  };
+  const standard = priceOf(resolved.rate.standard);
+  const tiers = resolved.rate.tiers.map(({ threshold, rates }) => ({
+    threshold,
+    ...priceOf(rates.standard),
+  }));
   return {
-    inputCostPerMillionTokens: perMillion(standard.input),
-    outputCostPerMillionTokens: perMillion(standard.output),
-    cacheReadCostPerMillionTokens: perMillion(standard.cacheRead),
-    cacheWriteCostPerMillionTokens: perMillion(standard.cacheWrite),
+    ...standard,
     ...(resolved.custom ? { custom: true } : {}),
     ...(tiers.length ? { tiers } : {}),
     ...(resolved.rate.multipliers.length ? { multipliers: [...resolved.rate.multipliers] } : {}),
@@ -175,11 +190,15 @@ export function describeRecordRate(
 function categoryCosts(record: PricedRecord, rates: TokenRates): UsageCategoryCost {
   const { totals } = record;
   const oneHour = Math.min(record.cacheCreation1hTokens ?? 0, totals.cacheCreationTokens);
+  // A missing cache price bills exactly as the input price did before the split.
+  const read = rates.cacheRead ?? rates.input;
+  const write = rates.cacheWrite ?? rates.input;
+  const write1h = rates.cacheWrite1h ?? write;
   return {
     input: totals.uncachedInputTokens * rates.input,
     output: totals.outputTokens * rates.output,
-    cacheRead: totals.cachedInputTokens * rates.cacheRead,
-    cacheWrite: (totals.cacheCreationTokens - oneHour) * rates.cacheWrite + oneHour * rates.cacheWrite1h,
+    cacheRead: totals.cachedInputTokens * read,
+    cacheWrite: (totals.cacheCreationTokens - oneHour) * write + oneHour * write1h,
   };
 }
 
@@ -207,7 +226,7 @@ export function priceUsage(table: RateTable, record: PricedRecord, context?: Rat
   const costs = categoryCosts(record, selected);
   const sum = (c: UsageCategoryCost) => c.input + c.output + c.cacheRead + c.cacheWrite;
   const listCost = sum(costs);
-  const cacheSavingsUsd = record.totals.cachedInputTokens * (selected.input - selected.cacheRead);
+  const cacheSavingsUsd = record.totals.cachedInputTokens * (selected.input - (selected.cacheRead ?? selected.input));
   if (listCost <= 0) {
     // A known free model stays at zero; a lump-sum report for a zero-priced rate is not trusted.
     return { costUsd: 0, costSource: "modelPriced",

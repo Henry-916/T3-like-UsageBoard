@@ -260,7 +260,7 @@ button:disabled { cursor: default; }
 .notice-error { margin-bottom: 18px; }
 .view-placeholder { padding: 64px 20px; text-align: center; color: var(--color-subtle); font-size: 14px; }
 .skeleton { border-radius: 5px; background: var(--control); }
-.skeleton-chart { height: 228px; }
+.skeleton-chart { height: 14.5rem; }
 
 .usage-dialog {
   position: fixed;
@@ -276,7 +276,8 @@ button:disabled { cursor: default; }
   box-shadow: 0 22px 72px #000a;
 }
 .usage-dialog.wide-dialog { width: min(896px, calc(100% - 48px)); }
-.usage-dialog::backdrop { background: rgb(0 0 0 / 65%); }
+.usage-dialog:modal { overscroll-behavior: contain; }
+.usage-dialog::backdrop { background: rgb(0 0 0 / 65%); overflow: hidden; overscroll-behavior: contain; }
 .dialog-frame, .dialog-form { display: flex; min-height: 0; flex-direction: column; }
 .dialog-frame { max-height: calc(100dvh - 50px); }
 .dialog-header {
@@ -285,8 +286,10 @@ button:disabled { cursor: default; }
   padding: 22px 92px 16px 24px;
   flex: none;
 }
-.dialog-header h2 { display: flex; align-items: center; gap: 8px; font-size: 18px; font-weight: 600; overflow-wrap: anywhere; }
+.dialog-title-row { display: flex; align-items: center; gap: 6px; }
+.dialog-header h2 { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 18px; font-weight: 600; overflow-wrap: anywhere; }
 .dialog-header p { margin-top: 5px; color: var(--color-subtle); font-size: 12px; }
+.dialog-title-row:has(.dialog-back) + p { margin-inline-start: 36px; }
 .dialog-header-actions { position: absolute; top: 14px; right: 14px; display: flex; align-items: center; gap: 2px; }
 .dialog-close { position: static; }
 .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 16px 20px; }

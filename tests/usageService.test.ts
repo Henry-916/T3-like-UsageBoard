@@ -268,3 +268,64 @@ test('scans disabled native Antigravity history but skips disabled manual direct
     await rm(home, { recursive: true, force: true })
   }
 })
+
+test('inventories every retained model across providers and excludes priced ones from unpricedModels', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'usage-inventory-'))
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'))
+  try {
+    const userData = join(home, 'app')
+    const claudeHome = join(home, '.claude')
+    const projects = join(claudeHome, 'projects')
+    const openCode = join(home, 'opencode')
+    const messages = join(openCode, 'storage', 'message', 'legacy')
+    await mkdir(projects, { recursive: true })
+    await mkdir(messages, { recursive: true })
+    const claudeLine = (timestamp: string, model: string, id: string, costUSD?: number) => JSON.stringify({
+      type: 'assistant', timestamp, requestId: id, sessionId: 'claude-session',
+      ...(costUSD === undefined ? {} : { costUSD }),
+      message: { id, model, usage: { input_tokens: 100, output_tokens: 10 } },
+    })
+    await writeFile(join(projects, 'inventory.jsonl'), [
+      claudeLine('2026-11-22T11:00:00Z', 'claude-sonnet-4-6', 'recent'),
+      // The same unpriced model appears twice: an explicit $0 report first, then a copy
+      // with no reported total, which must still mark the model as unpriced.
+      claudeLine('2026-09-01T10:00:00Z', 'retired-model-x', 'old-zero', 0),
+      claudeLine('2026-09-01T11:00:00Z', 'retired-model-x', 'old-unpriced'),
+    ].join('\n') + '\n')
+    await writeFile(join(messages, 'old.json'), JSON.stringify({
+      role: 'assistant', providerID: 'CPA', modelID: 'gpt-5.6-sol',
+      time: { created: Date.parse('2026-09-02T11:00:00Z') }, tokens: { input: 100 }, cost: 0.5,
+    }))
+    const config = await readConfig(userData)
+    config.accounts = [{ id: 'claude', provider: 'claude', displayName: 'Claude', dataDir: claudeHome }]
+    await writeConfig(userData, config)
+    const options = {
+      home, env: { OPENCODE_DATA_DIR: openCode }, userData, now: () => Date.parse('2026-11-24T00:00:00Z'),
+      bundledSnapshot: resolve('resources/models-dev-snapshot.json'),
+    }
+    const query = { sinceDay: '2026-11-22', untilDay: '2026-11-24', timeZone: 'UTC' }
+    const summary = await createUsageService(options).getSummary(query)
+    // The request window only sees the recent turn, but the inventory reaches the retained 92 days.
+    expect(summary.buckets).toMatchObject([{ model: 'claude-sonnet-4-6', records: 1 }])
+    expect(summary.seenModels).toEqual(['claude-sonnet-4-6', 'cpa/gpt-5.6-sol', 'retired-model-x'])
+    expect(summary.unpricedModels).toEqual(['cpa/gpt-5.6-sol', 'retired-model-x'])
+
+    config.priceOverrides = { 'retired-model-x': { inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 2 } }
+    await writeConfig(userData, config)
+    const partlyPriced = await createUsageService(options).getSummary(query)
+    expect(partlyPriced.seenModels).toEqual(summary.seenModels)
+    expect(partlyPriced.unpricedModels).toEqual(['cpa/gpt-5.6-sol'])
+
+    config.priceOverrides = {
+      ...config.priceOverrides,
+      'cpa/gpt-5.6-sol': { inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 2 },
+    }
+    await writeConfig(userData, config)
+    const fullyPriced = await createUsageService(options).getSummary(query)
+    expect(fullyPriced.seenModels).toEqual(summary.seenModels)
+    expect(fullyPriced.unpricedModels).toEqual([])
+  } finally {
+    fetchMock.mockRestore()
+    await rm(home, { recursive: true, force: true })
+  }
+})

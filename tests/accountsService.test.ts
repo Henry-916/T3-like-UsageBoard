@@ -69,17 +69,18 @@ test('lists only usable auto credentials, persists hiding, and restores without 
       discover: config => discoverAccounts(config, { home, env })
     })
     const initial = await service.list()
-    expect(initial.accounts.map(account => account.provider)).toEqual(['antigravity', 'opencode', 'claude'])
-    const claude = initial.accounts[2].id
+    expect(initial.accounts.map(account => account.provider)).toEqual(['claude', 'opencode', 'antigravity'])
+    const claude = initial.accounts[0].id
     await service.update(claude, { displayName: 'Custom' })
     await service.remove(claude)
     expect(await service.remove(claude)).toMatchObject({ hiddenAutoCount: 1 })
     expect((await readConfig(userData)).hiddenAccountIds).toEqual([claude])
     expect((await readConfig(userData)).accountPreferences[claude]).toBeUndefined()
-    expect((await service.listInternal()).map(account => account.provider)).toEqual(['antigravity', 'opencode'])
-    expect((await service.restoreHidden()).accounts[2].displayName).toBe('正在识别…')
+    expect((await service.listInternal()).map(account => account.provider)).toEqual(['opencode', 'antigravity'])
+    expect((await service.restoreHidden()).accounts[0].displayName).toBe('正在识别…')
     await expect(service.remove('unknown')).rejects.toThrow('Unknown account')
     const added = await service.add({ provider: 'codex', displayName: 'Imported', mode: 'directory' })
+    expect(added!.accounts.map(account => account.provider)).toEqual(['codex', 'claude', 'opencode', 'antigravity'])
     const manual = added!.accounts.find(account => account.origin === 'manual')!
     expect(manual.hasCredential).toBe(false)
     await service.remove(manual.id)

@@ -1,6 +1,6 @@
 import { isValidElement, type ReactElement, type ReactNode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { filterPricePresets, applyPresetToRow, PriceOverridesDialog } from '../src/renderer/components/PriceOverridesDialog'
+import { filterPricePresets, filterModelCandidates, parseRows, applyPresetToRow, PriceOverridesDialog } from '../src/renderer/components/PriceOverridesDialog'
 import type { PricePreset, PricingSettings } from '../src/shared/types'
 
 // No DOM environment is installed; run the component's callbacks and commit
@@ -16,6 +16,11 @@ vi.mock('react', async (importOriginal) => ({
   useRef: <T,>(current: T) => useSlot(() => ({ current })),
   useId: () => `test-${cursor++}`,
   useCallback: <T,>(callback: T) => callback,
+  useEffectEvent: <T,>(callback: (event: T) => void) => {
+    const slot = useSlot(() => ({ current: callback, invoke: (event: T) => slot.current(event) }))
+    slot.current = callback
+    return slot.invoke
+  },
   useMemo: <T,>(compute: () => T, deps: readonly unknown[]) => {
     const slot = useSlot(() => ({ value: compute(), deps }))
     if (depsChanged(slot.deps, deps)) {
@@ -56,30 +61,50 @@ type TestProps = {
   className?: string
   role?: string
   title?: string
+  id?: string
+  popover?: string
+  placeholder?: string
+  spellCheck?: boolean
+  autoComplete?: string
   'aria-label'?: string
   'aria-hidden'?: boolean
   'aria-selected'?: boolean
+  'aria-activedescendant'?: string
   'aria-checked'?: boolean
+  'aria-expanded'?: boolean
+  'aria-autocomplete'?: string
+  'aria-controls'?: string
   size?: number
   'data-placement'?: string
   disabled?: boolean
   tabIndex?: number
   value?: string
+  list?: string
   style?: Record<string, unknown>
-  ref?: { current: unknown }
+  ref?: { current: unknown } | ((node: unknown) => void)
   onChange?: (event: { target: { value: string } }) => void
   onClick?: (event: { currentTarget: HTMLButtonElement }) => void
   onFocus?: (event: { currentTarget: HTMLButtonElement }) => void
-  onBlur?: () => void
+  onBlur?: (event?: { relatedTarget?: unknown }) => void
   onPointerDown?: (event: { preventDefault: () => void }) => void
-  onKeyDown?: (event: { key: string; preventDefault: () => void }) => void
+  onKeyDown?: (event: {
+    key: string
+    preventDefault: () => void
+    stopPropagation?: () => void
+    nativeEvent?: { isComposing?: boolean }
+  }) => void
+  onKeyDownCapture?: (event: {
+    key: string
+    preventDefault: () => void
+    stopPropagation?: () => void
+  }) => void
   onScroll?: () => void
   onPointerLeave?: () => void
   onPointerEnter?: (event: {
     stopPropagation?: () => void
     target?: unknown
     currentTarget: {
-      getBoundingClientRect: () => { left: number; right?: number; top: number; bottom: number }
+      getBoundingClientRect: () => { left: number; right?: number; top: number; bottom: number; width?: number }
       querySelector?: (selector: string) => { scrollWidth: number; clientWidth: number } | null
     }
   }) => void
@@ -91,9 +116,11 @@ function elements(node: ReactNode): ReactElement<TestProps>[] {
   return [node, ...elements(node.props.children)]
 }
 
-function render(commit?: (nodes: ReactElement<TestProps>[]) => void) {
+type DialogProps = Parameters<typeof PriceOverridesDialog>[0]
+
+function render(commit?: (nodes: ReactElement<TestProps>[]) => void, props: Partial<DialogProps> = {}) {
   cursor = 0
-  const nodes = elements(PriceOverridesDialog({ models: [], onClose: vi.fn(), onSaved: vi.fn() }))
+  const nodes = elements(PriceOverridesDialog({ models: [], onClose: vi.fn(), onSaved: vi.fn(), ...props }))
   commit?.(nodes)
   layoutEffects.splice(0).forEach((effect) => effect())
   effects.splice(0).forEach((effect) => effect())
@@ -377,7 +404,7 @@ describe('PriceOverridesDialog preset picker', () => {
       expect(candidates.map(({ props }) => props.tabIndex)).toEqual(presets.map(() => -1))
       const index = candidates.findIndex(({ props }) => props['aria-selected'])
       const ref = candidates[index]?.props.ref
-      if (ref) ref.current = options[index]!
+      if (ref && typeof ref !== 'function') ref.current = options[index]!
     }
     let nodes = render(commit)
     for (let index = 1; index <= 8; index++) {
@@ -712,5 +739,554 @@ describe('PriceOverridesDialog preset picker', () => {
     nodes = render(commit)
     nodes = render(commit)
     expect(nodes.some(({ props }) => props.className === 'preset-picker-tip')).toBe(false)
+  })
+})
+
+const seenModels = ['zai/glm-5.3', 'openai/gpt-6.2', 'aaa/first', 'zai/glm-5.3', '  aaa/first  ']
+
+function modelInput(nodes: ReactElement<TestProps>[]) {
+  return nodes.find(({ type, props }) => type === 'input' && props['aria-label'] === '模型 ID')!
+}
+
+function modelWrapper(nodes: ReactElement<TestProps>[]) {
+  return nodes.find(({ props }) => props.className === 'price-model-combobox')!
+}
+
+function addModelRow(nodes: ReactElement<TestProps>[]) {
+  const button = nodes.find(({ type, props }) => type === 'button' &&
+    (Array.isArray(props.children) ? props.children : [props.children]).includes('添加模型'))!
+  button.props.onClick!({ currentTarget: {} as HTMLButtonElement })
+}
+
+function optionNames(nodes: ReactElement<TestProps>[]) {
+  return nodes
+    .filter(({ props }) => props.role === 'option' && props.className === 'model-picker-option')
+    .map(({ props }) => elements(props.children)
+      .find((child) => child.props.className === 'model-picker-name')!.props.children)
+}
+
+function modelMenuPanel() {
+  const listStyle = { maxHeight: '' }
+  let open = false
+  const panel = {
+    style: { width: '', maxHeight: '', left: '', top: '' },
+    offsetHeight: 0,
+    matches: vi.fn(() => open),
+    showPopover: vi.fn(() => { open = true }),
+    hidePopover: vi.fn(() => { open = false }),
+    querySelector: () => ({ style: listStyle })
+  }
+  return { panel, listStyle }
+}
+
+function commitPanel(panel: unknown) {
+  return (nodes: ReactElement<TestProps>[]) => {
+    const menu = nodes.find(({ props }) => props.className === 'model-picker-menu')
+    if (menu) Object.assign(menu.props.ref as object, { current: panel })
+  }
+}
+
+function fakeModelInput() {
+  const ownerDocument = { activeElement: null as unknown }
+  const wrapper = {}
+  const input = {
+    value: '',
+    ownerDocument,
+    closest: () => wrapper,
+    focus: vi.fn(() => { ownerDocument.activeElement = input }),
+    setSelectionRange: vi.fn(),
+    getBoundingClientRect: () => ({ left: 100, right: 340, top: 200, bottom: 230, width: 240 })
+  }
+  return input
+}
+
+describe('filterModelCandidates', () => {
+  it('dedupes seen models case-insensitively and keeps the first spelling', () => {
+    expect(filterModelCandidates([' B/M ', 'b/m', '', 'B/M'], [], null, '')).toEqual(['B/M'])
+  })
+
+  it("leaves out models another row already claims but keeps the current row's own id", () => {
+    const rows = [{ id: 1, model: '' }, { id: 2, model: 'AAA/first ' }]
+    expect(filterModelCandidates(seenModels, rows, 1, ''))
+      .toEqual(['openai/gpt-6.2', 'zai/glm-5.3'])
+    // The id the row itself carries stays selectable.
+    expect(filterModelCandidates(seenModels, rows, 2, ''))
+      .toEqual(['aaa/first', 'openai/gpt-6.2', 'zai/glm-5.3'])
+  })
+
+  it('lifts unpriced models above the alphabetical rest', () => {
+    const unpriced = new Set(['zai/glm-5.3'])
+    expect(filterModelCandidates(seenModels, [], null, '', unpriced))
+      .toEqual(['zai/glm-5.3', 'aaa/first', 'openai/gpt-6.2'])
+  })
+
+  it('ranks unpriced, then exact, prefix, substring and separator-insensitive hits', () => {
+    const pool = ['openai/gpt-6.2', 'flash/model', 'zai/flash']
+    expect(filterModelCandidates(pool, [], null, 'flash'))
+      .toEqual(['flash/model', 'zai/flash'])
+    expect(filterModelCandidates(pool, [], null, 'flash', new Set(['zai/flash'])))
+      .toEqual(['zai/flash', 'flash/model'])
+    expect(filterModelCandidates(pool, [], null, 'openai/gpt-6.2')[0]).toBe('openai/gpt-6.2')
+    // "gpt6.2" ignores the separator, "gpt 6.2" splits into two tokens.
+    expect(filterModelCandidates(pool, [], null, 'gpt6.2')).toEqual(['openai/gpt-6.2'])
+    expect(filterModelCandidates(pool, [], null, 'openai 6.2')).toEqual(['openai/gpt-6.2'])
+    expect(filterModelCandidates(pool, [], null, 'nope')).toEqual([])
+  })
+})
+
+describe('parseRows model validation', () => {
+  const rates = { inputCostPerMillionTokens: '1', outputCostPerMillionTokens: '2' }
+
+  it('refuses a brand-new row whose model never appeared in the usage records', () => {
+    expect(parseRows([{ id: 0, model: 'ghost/model', rates, isNew: true }], seenModels))
+      .toEqual({ error: '模型 ghost/model 未在用量记录中出现，请从下拉列表选择。' })
+  })
+
+  it('canonicalizes a new row to the recorded spelling before saving', () => {
+    expect(parseRows([{ id: 0, model: 'OpenAI/GPT-6.2', rates, isNew: true }], seenModels))
+      .toEqual({
+        settings: {
+          priceOverrides: {
+            'openai/gpt-6.2': { inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 2 }
+          }
+        }
+      })
+  })
+
+  it('still saves rows that were stored before the model went quiet', () => {
+    expect(parseRows([{ id: 0, model: 'legacy/model', rates }], []))
+      .toEqual({
+        settings: {
+          priceOverrides: {
+            'legacy/model': { inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 2 }
+          }
+        }
+      })
+  })
+
+  it('treats rows that differ only by case as the same model', () => {
+    expect(parseRows([
+      { id: 0, model: 'OpenAI/GPT-6.2', rates, isNew: true },
+      { id: 1, model: 'openai/gpt-6.2', rates, isNew: true }
+    ], seenModels)).toEqual({ error: '模型 openai/gpt-6.2 重复。' })
+
+    // A legacy saved spelling still blocks a new row that names the same model.
+    expect(parseRows([
+      { id: 0, model: 'OpenAI/GPT-6.2', rates },
+      { id: 1, model: 'openai/gpt-6.2', rates, isNew: true }
+    ], seenModels)).toEqual({ error: '模型 openai/gpt-6.2 重复。' })
+  })
+})
+
+describe('PriceOverridesDialog model picker', () => {
+  it('focuses the unfocused model field in browse mode and does not reopen after selection', async () => {
+    mockApi(Promise.resolve(presets), { priceOverrides: {} })
+    Object.assign(window, {
+      innerWidth: 800, innerHeight: 600, addEventListener: vi.fn(), removeEventListener: vi.fn()
+    })
+    const props = { initialModel: 'openai/gpt-6.2', models: seenModels }
+    render(undefined, props)
+    await Promise.resolve()
+    const input = fakeModelInput()
+    const rateField = {}
+    input.ownerDocument.activeElement = rateField
+    const { panel } = modelMenuPanel()
+    let field: TestProps
+    input.focus.mockImplementation(() => {
+      if (input.ownerDocument.activeElement === input) return
+      input.ownerDocument.activeElement = input
+      field.onFocus!({ currentTarget: input as unknown as HTMLButtonElement })
+    })
+    const commit = (nodes: ReactElement<TestProps>[]) => {
+      commitPanel(panel)(nodes)
+      field = modelInput(nodes).props
+      input.value = field.value ?? ''
+      ;(field.ref as (node: unknown) => void)(input)
+    }
+    let nodes = render(commit, props)
+    nodes.find(({ props }) => props.className === 'price-model-chevron')!
+      .props.onClick!({ currentTarget: {} as HTMLButtonElement })
+    expect(input.ownerDocument.activeElement).toBe(input)
+    expect(input.setSelectionRange).toHaveBeenLastCalledWith(14, 14)
+    nodes = render(commit, props)
+    expect(modelInput(nodes).props['aria-expanded']).toBe(true)
+    expect(optionNames(nodes)).toEqual(['aaa/first', 'openai/gpt-6.2', 'zai/glm-5.3'])
+    modelInput(nodes).props.onKeyDown!({ key: 'ArrowDown', preventDefault: vi.fn() })
+    nodes = render(commit, props)
+    const option = nodes.find(({ props }) => props.className === 'model-picker-option' && props['aria-selected'])!
+    expect(elements(option.props.children).find(({ props }) => props.className === 'model-picker-name')!.props.children)
+      .toBe('zai/glm-5.3')
+
+    // Simulate a selection when the input isn't the active element, so the
+    // post-selection focus actually fires onFocus again.
+    input.ownerDocument.activeElement = rateField
+    option.props.onClick!({ currentTarget: {} as HTMLButtonElement })
+    render(commit, props)
+    nodes = render(commit, props)
+    expect(input.ownerDocument.activeElement).toBe(input)
+    expect(input.setSelectionRange).toHaveBeenLastCalledWith(11, 11)
+    expect(modelInput(nodes).props.value).toBe('zai/glm-5.3')
+    expect(modelInput(nodes).props['aria-expanded']).toBe(false)
+    expect(panel.matches()).toBe(false)
+    expect(panel.showPopover).toHaveBeenCalledOnce()
+  })
+
+  it('closes the empty list on the first arrow click after adding a model', async () => {
+    mockApi(Promise.resolve(presets), { priceOverrides: {} })
+    Object.assign(window, {
+      innerWidth: 800, innerHeight: 600, addEventListener: vi.fn(), removeEventListener: vi.fn()
+    })
+    const props = { models: seenModels }
+    render(undefined, props)
+    await Promise.resolve()
+    addModelRow(render(undefined, props))
+    const { panel } = modelMenuPanel()
+    const input = fakeModelInput()
+    const attach = (nodes: ReactElement<TestProps>[]) => {
+      commitPanel(panel)(nodes)
+      const field = modelInput(nodes).props
+      input.focus.mockImplementation(() => {
+        if (input.ownerDocument.activeElement === input) return
+        input.ownerDocument.activeElement = input
+        field.onFocus!({ currentTarget: input as unknown as HTMLButtonElement })
+      })
+      ;(field.ref as (node: unknown) => void)(input)
+    }
+    render(attach, props)
+    let nodes = render(commitPanel(panel), props)
+    expect(input.ownerDocument.activeElement).toBe(input)
+    expect(modelInput(nodes).props['aria-expanded']).toBe(true)
+    nodes.find(({ props }) => props.className === 'price-model-chevron')!
+      .props.onClick!({ currentTarget: {} as HTMLButtonElement })
+    nodes = render(commitPanel(panel), props)
+    expect(modelInput(nodes).props['aria-expanded']).toBe(false)
+    expect(panel.hidePopover).toHaveBeenCalledOnce()
+  })
+
+  it('dismisses and validates on outside pointerdown even without an input blur', async () => {
+    mockApi(Promise.resolve(presets), { priceOverrides: {} })
+    const addEventListener = vi.fn<(type: string, listener: (event: { composedPath: () => unknown[] }) => void) => void>()
+    Object.assign(window, { innerWidth: 800, innerHeight: 600, addEventListener, removeEventListener: vi.fn() })
+    const props = { models: seenModels }
+    render(undefined, props)
+    await Promise.resolve()
+    addModelRow(render(undefined, props))
+    const { panel } = modelMenuPanel()
+    let nodes = render(commitPanel(panel), props)
+    const input = fakeModelInput()
+    ;(modelInput(nodes).props.ref as (node: unknown) => void)(input)
+    modelInput(nodes).props.onChange!({ target: { value: 'ghost/model' } })
+    nodes = render(commitPanel(panel), props)
+    const dismiss = addEventListener.mock.calls.find(([type]) => type === 'pointerdown')?.[1]
+    expect(dismiss).toBeDefined()
+    dismiss!({ composedPath: () => [input, input.closest()] })
+    dismiss!({ composedPath: () => [panel] })
+    expect(panel.matches()).toBe(true)
+    const outside = {}
+    input.ownerDocument.activeElement = outside
+    dismiss!({ composedPath: () => [outside] })
+    nodes = render(commitPanel(panel), props)
+    expect(panel.hidePopover).toHaveBeenCalledOnce()
+    expect(modelInput(nodes).props['aria-expanded']).toBe(false)
+    expect(nodes.find(({ props }) => props.role === 'alert')!.props.children)
+      .toBe('模型 ghost/model 未在用量记录中出现，请从下拉列表选择。')
+    expect(input.ownerDocument.activeElement).toBe(outside)
+  })
+
+  it('drops the native datalist for an explicit combobox', async () => {
+    mockApi(Promise.resolve(presets), { priceOverrides: {} })
+    render()
+    await Promise.resolve()
+    addModelRow(render())
+    const nodes = render()
+    expect(nodes.some(({ type }) => type === 'datalist')).toBe(false)
+    const input = modelInput(nodes)
+    expect(input.props.role).toBe('combobox')
+    expect(input.props['aria-autocomplete']).toBe('list')
+    expect(input.props.autoComplete).toBe('off')
+    expect(input.props.list).toBeUndefined()
+    expect(input.props['aria-expanded']).toBe(false)
+    expect(input.props['aria-controls'])
+      .toBe(nodes.find(({ props }) => props.role === 'listbox' && props.className === 'model-picker-list')!.props.id)
+    const chevron = nodes.find(({ props }) => props.className === 'price-model-chevron')!
+    expect(chevron.props.tabIndex).toBe(-1)
+    expect(elements(chevron.props.children)[0]!.props.size).toBe(13)
+    const preventDefault = vi.fn()
+    chevron.props.onPointerDown!({ preventDefault })
+    expect(preventDefault).toHaveBeenCalledOnce()
+  })
+
+  it('filters while typing, marks unpriced models, and picks on Enter without submitting', async () => {
+    mockApi(Promise.resolve(presets), { priceOverrides: {} })
+    Object.assign(window, {
+      innerWidth: 800, innerHeight: 600, addEventListener: vi.fn(), removeEventListener: vi.fn()
+    })
+    render(undefined, { models: seenModels })
+    await Promise.resolve()
+    addModelRow(render(undefined, { models: seenModels }))
+    const { panel } = modelMenuPanel()
+    const input = fakeModelInput()
+    const commit = (list: ReactElement<TestProps>[]) => {
+      commitPanel(panel)(list)
+      const field = modelInput(list)
+      if (field) input.value = field.props.value ?? ''
+    }
+    let nodes = render(commit, { models: seenModels })
+    ;(modelInput(nodes).props.ref as (node: unknown) => void)(input)
+    modelInput(nodes).props.onChange!({ target: { value: 'gpt' } })
+    nodes = render(commit, { models: seenModels })
+    expect(panel.showPopover).toHaveBeenCalledOnce()
+    // 240px anchor width, eight whole rows at most: 4px padding twice + rows.
+    expect(panel.style.left).toBe('100px')
+    expect(panel.style.width).toBe('240px')
+    expect(panel.style.top).toBe('234px')
+    expect(panel.style.maxHeight).toBe('264px')
+    expect(modelInput(nodes).props['aria-expanded']).toBe(true)
+    expect(optionNames(nodes)).toEqual(['openai/gpt-6.2'])
+    expect(modelInput(nodes).props['aria-activedescendant'])
+      .toBe(nodes.find(({ props }) => props.className === 'model-picker-option')!.props.id)
+    const badge = elements(nodes.find(({ props }) => props.className === 'model-picker-option')!.props.children)
+      .find(({ props }) => props.className === 'model-picker-badge')
+    expect(badge).toBeUndefined()
+
+    // Enter writes the canonical id, keeps the caret in this field, and never
+    // lets the form submit.
+    const preventDefault = vi.fn()
+    modelInput(nodes).props.onKeyDown!({
+      key: 'Enter', preventDefault, stopPropagation: vi.fn(), nativeEvent: { isComposing: false }
+    })
+    nodes = render(commit, { models: seenModels })
+    expect(preventDefault).toHaveBeenCalledOnce()
+    expect(modelInput(nodes).props.value).toBe('openai/gpt-6.2')
+    expect(input.focus).toHaveBeenCalled()
+    expect(input.setSelectionRange).toHaveBeenCalledWith(14, 14)
+    expect(modelInput(nodes).props['aria-expanded']).toBe(false)
+    expect(modelInput(nodes).props['aria-activedescendant']).toBeUndefined()
+    expect(panel.hidePopover).toHaveBeenCalled()
+
+    // After a pick a second Enter must still not submit the form.
+    const afterPick = vi.fn()
+    modelInput(nodes).props.onKeyDown!({
+      key: 'Enter', preventDefault: afterPick, stopPropagation: vi.fn(), nativeEvent: { isComposing: false }
+    })
+    expect(afterPick).toHaveBeenCalledOnce()
+
+    // An IME composition Enter must not be treated as a selection.
+    modelInput(nodes).props.onChange!({ target: { value: 'openai' } })
+    nodes = render(commitPanel(panel), { models: seenModels })
+    const composing = vi.fn()
+    modelInput(nodes).props.onKeyDown!({
+      key: 'Enter', preventDefault: composing, stopPropagation: vi.fn(), nativeEvent: { isComposing: true }
+    })
+    expect(composing).not.toHaveBeenCalled()
+  })
+
+  it('keeps the model list beside the field and steps above it near the bottom', async () => {
+    mockApi(Promise.resolve(presets), { priceOverrides: {} })
+    let reposition: (() => void) | undefined
+    Object.assign(window, {
+      innerWidth: 800, innerHeight: 600,
+      addEventListener: vi.fn((type: string, listener: () => void) => {
+        if (type === 'resize') reposition = listener
+      }),
+      removeEventListener: vi.fn()
+    })
+    render(undefined, { models: seenModels })
+    await Promise.resolve()
+    addModelRow(render(undefined, { models: seenModels }))
+    const { panel, listStyle } = modelMenuPanel()
+    const input = fakeModelInput()
+    let rect = { left: 100, right: 340, top: 200, bottom: 230, width: 240 }
+    input.getBoundingClientRect = () => rect
+    let nodes = render(commitPanel(panel), { models: seenModels })
+    ;(modelInput(nodes).props.ref as (node: unknown) => void)(input)
+    modelInput(nodes).props.onChange!({ target: { value: 'o' } })
+    nodes = render(commitPanel(panel), { models: seenModels })
+    expect(panel.style.left).toBe('100px')
+    expect(panel.style.top).toBe('234px')
+
+    // A shallow window still opens below, snapped to four whole rows.
+    Object.assign(window, { innerHeight: 280 })
+    rect = { left: 100, right: 340, top: 100, bottom: 130, width: 240 }
+    reposition!()
+    expect(panel.style.maxHeight).toBe('136px')
+    expect(listStyle.maxHeight).toBe('126px')
+    expect(panel.style.top).toBe('134px')
+
+    // Near the bottom the panel flips above and leaves the field uncovered.
+    Object.assign(window, { innerHeight: 500 })
+    rect = { left: 100, right: 340, top: 440, bottom: 470, width: 240 }
+    reposition!()
+    expect(panel.style.maxHeight).toBe('264px')
+    expect(panel.style.top).toBe('172px')
+    expect(172 + 264).toBeLessThanOrEqual(440)
+
+    // A window too short for three rows still stays inside the viewport.
+    Object.assign(window, { innerHeight: 150 })
+    rect = { left: 100, right: 340, top: 60, bottom: 90, width: 240 }
+    reposition!()
+    expect(panel.style.maxHeight).toBe('40px')
+    expect(panel.style.top).toBe('94px')
+    expect(94 + 40).toBeLessThanOrEqual(150 - 8)
+
+    // And it never spills sideways in a narrow window.
+    Object.assign(window, { innerWidth: 260 })
+    rect = { left: 200, right: 440, top: 60, bottom: 90, width: 240 }
+    reposition!()
+    expect(panel.style.left).toBe('12px')
+    expect(panel.style.width).toBe('240px')
+
+    // Filtering eight matches down to one re-measures, so the panel stays flush
+    // against the field instead of keeping the taller list's offset.
+    Object.assign(window, { innerWidth: 800, innerHeight: 500 })
+    rect = { left: 100, right: 340, top: 440, bottom: 470, width: 240 }
+    const measured = (rows: number) => (list: ReactElement<TestProps>[]) => {
+      panel.offsetHeight = 10 + rows * 30 + (rows - 1) * 2
+      commitPanel(panel)(list)
+    }
+    modelInput(nodes).props.onChange!({ target: { value: '' } })
+    nodes = render(measured(3), { models: seenModels })
+    expect(panel.style.top).toBe('332px')
+    modelInput(nodes).props.onChange!({ target: { value: 'openai' } })
+    nodes = render(measured(1), { models: seenModels })
+    expect(panel.style.top).toBe('396px')
+    expect(396 + 40).toBeLessThanOrEqual(440)
+  })
+
+  it('browses every available model from the arrow and highlights the filled one', async () => {
+    mockApi(Promise.resolve(presets), {
+      priceOverrides: { saved: { inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 2 } }
+    })
+    Object.assign(window, {
+      innerWidth: 800, innerHeight: 600, addEventListener: vi.fn(), removeEventListener: vi.fn()
+    })
+    render(undefined, {
+      initialModel: 'openai/gpt-6.2', models: seenModels, unpricedModels: new Set(['zai/glm-5.3'])
+    })
+    await Promise.resolve()
+    const { panel } = modelMenuPanel()
+    let nodes = render(commitPanel(panel), {
+      initialModel: 'openai/gpt-6.2', models: seenModels, unpricedModels: new Set(['zai/glm-5.3'])
+    })
+    ;(modelInput(nodes).props.ref as (node: unknown) => void)(fakeModelInput())
+    nodes.find(({ props }) => props.className === 'price-model-chevron')!
+      .props.onClick!({ currentTarget: {} as HTMLButtonElement })
+    nodes = render(commitPanel(panel), {
+      initialModel: 'openai/gpt-6.2', models: seenModels, unpricedModels: new Set(['zai/glm-5.3'])
+    })
+    expect(optionNames(nodes)).toEqual(['zai/glm-5.3', 'aaa/first', 'openai/gpt-6.2'])
+    const options = nodes.filter(({ props }) => props.className === 'model-picker-option')
+    const highlighted = options.find(({ props }) => props['aria-selected'])!
+    expect(elements(highlighted.props.children)
+      .find(({ props }) => props.className === 'model-picker-name')!.props.children).toBe('openai/gpt-6.2')
+    expect(modelInput(nodes).props['aria-activedescendant']).toBe(highlighted.props.id)
+    expect(elements(options[0]!.props.children).find(({ props }) => props.className === 'model-picker-badge')!
+      .props.children).toBe('未定价')
+    expect(elements(options[1]!.props.children).some(({ props }) => props.className === 'model-picker-badge'))
+      .toBe(false)
+
+    // Typing drops out of the browse list and filters again.
+    modelInput(nodes).props.onChange!({ target: { value: 'aaa' } })
+    nodes = render(commitPanel(panel), {
+      initialModel: 'openai/gpt-6.2', models: seenModels, unpricedModels: new Set(['zai/glm-5.3'])
+    })
+    expect(optionNames(nodes)).toEqual(['aaa/first'])
+  })
+
+  it('shows a quiet hint when nothing matches and closes only the list on Escape', async () => {
+    mockApi(Promise.resolve(presets), { priceOverrides: {} })
+    Object.assign(window, {
+      innerWidth: 800, innerHeight: 600, addEventListener: vi.fn(), removeEventListener: vi.fn()
+    })
+    render()
+    await Promise.resolve()
+    addModelRow(render())
+    const { panel } = modelMenuPanel()
+    let nodes = render(commitPanel(panel))
+    ;(modelInput(nodes).props.ref as (node: unknown) => void)(fakeModelInput())
+    modelInput(nodes).props.onChange!({ target: { value: 'ghost' } })
+    nodes = render(commitPanel(panel))
+    expect(nodes.find(({ props }) => props.className === 'model-picker-empty')!.props.children)
+      .toBe('未找到已出现的模型')
+
+    const preventDefault = vi.fn()
+    const stopPropagation = vi.fn()
+    nodes.find(({ props }) => props.className === 'dialog-form')!
+      .props.onKeyDownCapture!({ key: 'Escape', preventDefault, stopPropagation })
+    expect(preventDefault).toHaveBeenCalledOnce()
+    expect(stopPropagation).toHaveBeenCalledOnce()
+    nodes = render(commitPanel(panel))
+    expect(modelInput(nodes).props['aria-expanded']).toBe(false)
+    expect(panel.hidePopover).toHaveBeenCalled()
+
+    // With the list closed Escape belongs to the dialog again.
+    const passive = vi.fn()
+    nodes.find(({ props }) => props.className === 'dialog-form')!
+      .props.onKeyDownCapture!({ key: 'Escape', preventDefault: passive, stopPropagation: vi.fn() })
+    expect(passive).not.toHaveBeenCalled()
+  })
+
+  it('rejects models that never appeared on blur and fixes the spelling of the ones that did', async () => {
+    mockApi(Promise.resolve(presets), { priceOverrides: {} })
+    Object.assign(window, {
+      innerWidth: 800, innerHeight: 600, addEventListener: vi.fn(), removeEventListener: vi.fn()
+    })
+    render(undefined, { models: seenModels })
+    await Promise.resolve()
+    addModelRow(render(undefined, { models: seenModels }))
+    let nodes = render(undefined, { models: seenModels })
+    ;(modelInput(nodes).props.ref as (node: unknown) => void)(fakeModelInput())
+    modelInput(nodes).props.onChange!({ target: { value: 'ghost/model' } })
+    nodes = render(undefined, { models: seenModels })
+    modelWrapper(nodes).props.onBlur!({ relatedTarget: null })
+    nodes = render(undefined, { models: seenModels })
+    expect(nodes.find(({ props }) => props.role === 'alert')!.props.children)
+      .toBe('模型 ghost/model 未在用量记录中出现，请从下拉列表选择。')
+    expect(modelInput(nodes).props.value).toBe('ghost/model')
+
+    modelInput(nodes).props.onChange!({ target: { value: 'OpenAI/GPT-6.2' } })
+    nodes = render(undefined, { models: seenModels })
+    modelWrapper(nodes).props.onBlur!({ relatedTarget: null })
+    nodes = render(undefined, { models: seenModels })
+    expect(modelInput(nodes).props.value).toBe('openai/gpt-6.2')
+    expect(nodes.some(({ props }) => props.role === 'alert')).toBe(false)
+  })
+
+  it('does not append a second row when the initial model differs only by case', async () => {
+    mockApi(Promise.resolve(presets), {
+      priceOverrides: { 'OPENAI/GPT-6.2': { inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 2 } }
+    })
+    render(undefined, { initialModel: 'openai/gpt-6.2', models: seenModels })
+    await Promise.resolve()
+    let nodes = render(undefined, { initialModel: 'openai/gpt-6.2', models: seenModels })
+    expect(nodes.filter(({ props }) => props.className?.split(' ').includes('price-model-name'))
+      .map(({ props }) => props.children)).toEqual(['OPENAI/GPT-6.2'])
+    expect(modelInput(nodes)).toBeUndefined()
+
+    // A model that is not stored yet still gets its editable row.
+    render(undefined, { initialModel: 'aaa/first', models: seenModels })
+    await Promise.resolve()
+    nodes = render(undefined, { initialModel: 'aaa/first', models: seenModels })
+    expect(nodes.filter(({ props }) => props.className?.split(' ').includes('price-model-name'))
+      .map(({ props }) => props.children)).toEqual(['OPENAI/GPT-6.2'])
+    expect(modelInput(nodes).props.value).toBe('aaa/first')
+  })
+
+  it('returns one level from the cancel button when it has a back step', async () => {
+    mockApi(Promise.resolve(presets), { priceOverrides: {} })
+    render()
+    await Promise.resolve()
+    const onBack = vi.fn()
+    const onClose = vi.fn()
+    let nodes = render(undefined, { onBack, onClose })
+    nodes.find(({ type, props }) => type === 'button' && props.children === '取消')!
+      .props.onClick!({ currentTarget: {} as HTMLButtonElement })
+    expect(onBack).toHaveBeenCalledOnce()
+    expect(onClose).not.toHaveBeenCalled()
+
+    nodes = render(undefined, { onClose })
+    nodes.find(({ type, props }) => type === 'button' && props.children === '取消')!
+      .props.onClick!({ currentTarget: {} as HTMLButtonElement })
+    expect(onClose).toHaveBeenCalledOnce()
   })
 })

@@ -1,0 +1,87 @@
+/* Model-ID autocomplete: a hand-drawn dark listbox that replaces the native
+   <datalist> popup, so the panel can match the price table's own chrome. */
+
+.price-model-combobox {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* Leave room for the in-field chevron without changing the 30px row height. */
+.price-model-combobox .price-model-input { width: 100%; padding-inline-end: 26px; }
+
+.price-model-chevron {
+  position: absolute;
+  inset-block: 1px;
+  inset-inline-end: 1px;
+  display: grid;
+  width: 22px;
+  place-items: center;
+  border-radius: 0 4px 4px 0;
+  color: var(--color-subtle);
+}
+.price-model-chevron:hover:not(:disabled) { color: var(--color-ink); background: rgb(255 255 255 / 0.08); }
+.price-model-chevron:disabled { opacity: .45; }
+
+.model-picker-menu {
+  position: fixed;
+  inset: 8px auto auto 8px;
+  margin: 0;
+  max-width: calc(100vw - 16px);
+  max-height: min(264px, calc(100dvh - 16px));
+  padding: 4px;
+  border: 1px solid #282828;
+  border-radius: 8px;
+  background: #111111;
+  color: var(--color-ink);
+  box-shadow: 0 20px 50px rgb(0 0 0 / 0.88);
+  flex-direction: column;
+  overflow: visible;
+}
+.model-picker-menu:popover-open { display: flex; }
+
+.model-picker-list {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.model-picker-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 30px;
+  flex: none;
+  padding: 0 8px;
+  border-radius: 5px;
+  text-align: start;
+}
+.model-picker-option:is(:hover, [data-active="true"]) { background: var(--control-active); }
+
+.model-picker-name {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-picker-badge {
+  flex: none;
+  color: var(--color-subtle);
+  font-size: 11px;
+}
+
+.model-picker-empty {
+  padding: 14px 8px;
+  color: var(--color-subtle);
+  font-size: 12px;
+  text-align: center;
+}

@@ -9,11 +9,11 @@ import { UsageDialog } from './UsageDialog'
 import { UsageProviderChart } from './UsageProviderChart'
 import { UsageShareBar } from './UsageShareBar'
 
-export function UsageModelDialog({ model, buckets, query, metric, hiddenProviders, price, onRefresh, onPrice, onClose }: {
+export function UsageModelDialog({ model, buckets, query, metric, hiddenProviders, price, onRefresh, onPrice, onBack, onClose }: {
   model: UsageModel; buckets: readonly UsageBucket[]; query: UsageSummaryInput; metric: UsageMetric
   hiddenProviders: ReadonlySet<UsageProviderKind>; price?: UsageModelPrice
   onRefresh: () => Promise<void> | void
-  onPrice: () => void; onClose: () => void
+  onPrice: () => void; onBack?: () => void; onClose: () => void
 }) {
   const filteredBuckets = useMemo(() => visibleUsage(buckets, hiddenProviders), [buckets, hiddenProviders])
   const modelBuckets = useMemo(() => filteredBuckets.filter((bucket) => bucket.provider === model.provider &&
@@ -60,7 +60,7 @@ export function UsageModelDialog({ model, buckets, query, metric, hiddenProvider
   ]
   const chartMetric = values.costUnknown ? 'tokens' : metric
   return (
-    <UsageDialog onClose={onClose}
+    <UsageDialog onClose={onClose} onBack={onBack}
       title={<>
         <ProviderMark provider={model.provider} className="size-5" />{model.model}
         {price && <ModelPriceNote price={price} timeZone={query.timeZone} />}
@@ -199,11 +199,11 @@ function ModelPriceNote({ price, timeZone }: { price: UsageModelPrice; timeZone:
             <span role="columnheader">类型</span>
             {singleSchedule ? (
               <>
-                <span role="columnheader">峰期（美元/M）</span>
-                <span role="columnheader">谷期（美元/M）</span>
+                <span role="columnheader">峰期（US$/M）</span>
+                <span role="columnheader">谷期（US$/M）</span>
               </>
             ) : (
-              <span role="columnheader">价格（美元/M）</span>
+              <span role="columnheader">价格（US$/M）</span>
             )}
           </span>
           {priceRows.map(([label, key]) => {

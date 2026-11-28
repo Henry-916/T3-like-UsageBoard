@@ -5,8 +5,9 @@ import { UsageModelDialog } from '../src/renderer/components/UsageModelDialog'
 import { EMPTY_TOTALS, type UsageProviderKind } from '../src/shared/types'
 
 vi.mock('../src/renderer/components/UsageDialog', () => ({
-  UsageDialog: ({ title, subtitle, children, headerActions }: any) =>
-    createElement('section', null, title, subtitle, headerActions, children)
+  UsageDialog: ({ title, subtitle, children, headerActions, onBack }: any) =>
+    createElement('section', null, onBack ? createElement('span', { 'data-back': 'yes' }) : null,
+      title, subtitle, headerActions, children)
 }))
 
 it('renders a 3-column peak/off-peak table for off-peak discount models and refresh action', () => {
@@ -33,9 +34,9 @@ it('renders a 3-column peak/off-peak table for off-peak discount models and refr
   expect(html).toContain('每百万 token')
   expect(html).toContain('查看生效单价')
   expect(html).toContain('类型')
-  expect(html).toContain('峰期（美元/M）')
-  expect(html).toContain('谷期（美元/M）')
-  expect(html).not.toContain('价格（美元/M）')
+  expect(html).toContain('峰期（US$/M）')
+  expect(html).toContain('谷期（US$/M）')
+  expect(html).not.toContain('价格（US$/M）')
   expect(html.indexOf('0.283')).toBeLessThan(html.indexOf('0.1415'))
   expect(html.indexOf('1.131')).toBeLessThan(html.indexOf('0.5655'))
   expect(html).toContain('谷期：22:00–8:00')
@@ -77,8 +78,8 @@ it('places peak rate in the peak column even when base rate is off-peak (factor 
     onRefresh: async () => undefined,
     onPrice: () => undefined, onClose: () => undefined
   }))
-  expect(html).toContain('峰期（美元/M）')
-  expect(html).toContain('谷期（美元/M）')
+  expect(html).toContain('峰期（US$/M）')
+  expect(html).toContain('谷期（US$/M）')
   expect(html.indexOf('>0.3<')).toBeLessThan(html.indexOf('>0.15<'))
   expect(html.indexOf('>1.2<')).toBeLessThan(html.indexOf('>0.6<'))
   expect(html).toContain('峰期：工作日 9:00–12:00、14:00–18:00')
@@ -110,8 +111,46 @@ it('keeps the 2-column table and omits peak rows for service-tier or date multip
     onPrice: () => undefined, onClose: () => undefined
   }))
   expect(html).toContain('查看生效单价')
-  expect(html).toContain('价格（美元/M）')
-  expect(html).not.toContain('峰期（美元/M）')
+  expect(html).toContain('价格（US$/M）')
+  expect(html).not.toContain('峰期（US$/M）')
   expect(html).not.toContain('峰期：')
   expect(html).not.toContain('谷期：')
+})
+
+it('shows a dash for cache rates a price does not declare', () => {
+  const html = renderToStaticMarkup(createElement(UsageModelDialog, {
+    model: { provider: 'opencode', model: 'deepseek/deepseek-v4.1-flash-1017' },
+    buckets: [{
+      day: '2026-11-24', provider: 'opencode', model: 'deepseek/deepseek-v4.1-flash-1017',
+      costUsd: 1, cacheSavingsUsd: 0, costSource: 'modelPriced',
+      totals: { ...EMPTY_TOTALS, uncachedInputTokens: 1000, outputTokens: 100 },
+      unpricedRecords: 0, records: 1, sessions: 1,
+      categoryCostUsd: { input: 0.5, cacheRead: 0, cacheWrite: 0, output: 0.5 }
+    }],
+    query: { sinceDay: '2026-11-01', untilDay: '2026-11-24', timeZone: 'Asia/Shanghai' },
+    metric: 'cost',
+    hiddenProviders: new Set<UsageProviderKind>(),
+    price: { inputCostPerMillionTokens: 0.1, outputCostPerMillionTokens: 0.2 },
+    onRefresh: async () => undefined,
+    onPrice: () => undefined, onClose: () => undefined
+  }))
+  expect(html).toContain('价格（US$/M）')
+  expect(html).toContain('缓存读取')
+  expect(html).toContain('缓存创建')
+  expect(html.match(/>—</g)).toHaveLength(2)
+})
+
+it('hands the back step and close action to UsageDialog separately', () => {
+  const onBack = () => undefined
+  const onClose = () => undefined
+  const html = renderToStaticMarkup(createElement(UsageModelDialog, {
+    model: { provider: 'opencode', model: 'private/model' },
+    buckets: [],
+    query: { sinceDay: '2026-11-01', untilDay: '2026-11-24', timeZone: 'Asia/Shanghai' },
+    metric: 'cost',
+    hiddenProviders: new Set<UsageProviderKind>(),
+    onRefresh: async () => undefined,
+    onPrice: () => undefined, onBack, onClose
+  }))
+  expect(html).toContain('data-back="yes"')
 })

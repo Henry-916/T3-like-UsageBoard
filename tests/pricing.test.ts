@@ -153,6 +153,109 @@ describe("priceUsage", () => {
     // The peak describer ignores date-only rules because they are already baked in.
     expect(describeMultiplierRules(described?.multipliers, "UTC")).toBeNull();
   });
+
+  it("bills an undeclared cache price at the input fallback without showing it as a rate", () => {
+    const bare = buildRateTable(buildModelsDevSnapshot({
+      deepseek: {
+        models: {
+          "ds-flash": {
+            cost: { text: { input: { price: 0.15, cache: { read: 0.003 } }, output: { price: 0.6 } } },
+          },
+        },
+      },
+    }, { source: "test", fetchedAt: new Date().toISOString() })!);
+    const priced = priceUsage(bare, record("deepseek/ds-flash"));
+    expect(priced.costSource).toBe("modelPriced");
+    expect(priced.categoryCostUsd).toMatchObject({
+      input: 1.5e-6, output: 3e-6, cacheRead: 0.06e-6, cacheWrite: 1.5e-6,
+    });
+    expect(priced.costUsd).toBeCloseTo(6.06e-6, 12);
+    expect(priced.cacheSavingsUsd).toBeCloseTo(2.94e-6, 12);
+
+    const described = describeRecordRate(bare, record("deepseek/ds-flash"))!;
+    expect(described).toMatchObject({
+      inputCostPerMillionTokens: 0.15, outputCostPerMillionTokens: 0.6,
+      cacheReadCostPerMillionTokens: 0.003,
+    });
+    expect(described).not.toHaveProperty("cacheWriteCostPerMillionTokens");
+
+    // The old explicit-input cache write bills identically, so costs and savings are unchanged.
+    const explicit = buildRateTable(buildModelsDevSnapshot({
+      deepseek: {
+        models: {
+          "ds-flash": {
+            cost: { text: {
+              input: { price: 0.15, cache: { read: 0.003, write: 0.15 } }, output: { price: 0.6 },
+            } },
+          },
+        },
+      },
+    }, { source: "test", fetchedAt: new Date().toISOString() })!);
+    const before = priceUsage(explicit, record("deepseek/ds-flash"));
+    expect(before.costUsd).toBeCloseTo(priced.costUsd, 12);
+    expect(before.cacheSavingsUsd).toBeCloseTo(priced.cacheSavingsUsd, 12);
+    expect(before.categoryCostUsd).toEqual(priced.categoryCostUsd);
+  });
+
+  it("shows only explicitly declared override cache prices while billing the fallback", () => {
+    const undeclared = createOverrideRateTable({
+      "claude-test": { inputCostPerMillionTokens: 4, outputCostPerMillionTokens: 1 },
+    });
+    const described = describeRecordRate(table, record("claude-test"), undeclared)!;
+    expect(described).toMatchObject({
+      inputCostPerMillionTokens: 4, outputCostPerMillionTokens: 1, custom: true,
+    });
+    expect(described).not.toHaveProperty("cacheReadCostPerMillionTokens");
+    expect(described).not.toHaveProperty("cacheWriteCostPerMillionTokens");
+    // Cached reads and writes still bill at the input price: 40 + 5 + 80 + 40 µUSD.
+    const priced = priceUsage(table, record("claude-test"), undeclared);
+    expect(priced.costUsd).toBeCloseTo(165e-6, 12);
+    expect(priced.cacheSavingsUsd).toBe(0);
+
+    const declared = createOverrideRateTable({
+      "claude-test": {
+        inputCostPerMillionTokens: 4, outputCostPerMillionTokens: 1,
+        cacheReadCostPerMillionTokens: 0, cacheWriteCostPerMillionTokens: 2,
+      },
+    });
+    expect(describeRecordRate(table, record("claude-test"), declared)).toMatchObject({
+      cacheReadCostPerMillionTokens: 0, cacheWriteCostPerMillionTokens: 2,
+    });
+    expect(declared.get("claude-test")?.standard).toMatchObject({
+      input: 4e-6, output: 1e-6, cacheRead: 0, cacheWrite: 2e-6, cacheWrite1h: 2e-6,
+    });
+    expect(priceUsage(table, record("claude-test"), declared).costUsd).toBeCloseTo(65e-6, 12);
+  });
+});
+
+describe("snapshot cache fields", () => {
+  it("stores only cache prices the catalog declared and drops older versions", () => {
+    const built = buildModelsDevSnapshot({
+      deepseek: {
+        models: {
+          flash: { cost: { text: { input: { price: 0.15, cache: { read: 0.003 } }, output: { price: 0.6 } } } },
+        },
+      },
+      anthropic: {
+        models: {
+          "claude-test": {
+            cost: { text: {
+              input: { price: 3, cache: { read: 0.3, write: { "5m": 3.75, "1h": 6 } } },
+              output: { price: 15 },
+            } },
+          },
+        },
+      },
+    }, { source: "test", fetchedAt: new Date().toISOString() })!;
+    expect(built.version).toBe(7);
+    expect(built.rates.rows[0]).toEqual({ i: 0.15, o: 0.6, r: 0.003 });
+    expect(built.rates.rows[0]).not.toHaveProperty("w");
+    expect(built.rates.rows[1]).toMatchObject({ w: 3.75, w1: 6 });
+    expect(parseModelsDevSnapshot({ ...built, version: 6 })).toBeNull();
+    const table = buildRateTable(built);
+    expect(lookupRate(table, "deepseek/flash")?.standard).not.toHaveProperty("cacheWrite");
+    expect(lookupRate(table, "anthropic/claude-test")?.standard.cacheWrite).toBeCloseTo(3.75e-6, 12);
+  });
 });
 
 const dirs: string[] = [];
@@ -172,14 +275,23 @@ afterEach(async () => {
 const cacheSnapshot = (fetchedAt: string) => ({ ...snapshot, fetchedAt });
 
 describe("bundled snapshot", () => {
-  it("ships priced first-party models with their peak schedules", async () => {
+  it("ships version 7 with declared-only cache prices and first-party peak schedules", async () => {
     const parsed = parseModelsDevSnapshot(JSON.parse(
       await readFile(resolve("resources/models-dev-snapshot.json"), "utf8"),
     ));
-    expect(parsed?.version).toBe(6);
+    expect(parsed?.version).toBe(7);
     const bundled = buildRateTable(parsed!);
     const deepseek = lookupRate(bundled, "deepseek/deepseek-v4.1-flash-1017");
     expect(deepseek?.standard.input).toBeGreaterThan(0);
+    expect(deepseek?.standard.cacheRead).toBeGreaterThan(0);
+    // Neither deepseek nor openai/gpt-5 declares a cache-write price; the snapshot must not fake one.
+    expect(deepseek?.standard).not.toHaveProperty("cacheWrite");
+    expect(lookupRate(bundled, "openai/gpt-5")?.standard).not.toHaveProperty("cacheWrite");
+    for (const [key, index] of Object.entries(parsed!.rates.keys)) {
+      if (key.startsWith("deepseek/")) expect(parsed!.rates.rows[index]).not.toHaveProperty("w");
+    }
+    expect(lookupRate(bundled, "anthropic/claude-sonnet-4-5")?.standard.cacheWrite).toBeGreaterThan(0);
+    expect(lookupRate(bundled, "alibaba-cn/qwen3.8-flash")?.standard.cacheWrite).toBeGreaterThan(0);
     expect(deepseek?.multipliers.length).toBeGreaterThan(0);
     expect(lookupRate(bundled, "alibaba-cn/deepseek-v4.1-flash-1017")).toBeDefined();
     expect(lookupRate(bundled, "gpt-5")).toBeDefined();
@@ -198,6 +310,23 @@ describe("loadPricing", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("ignores a version 6 cache and answers from the version 7 bundle", async () => {
+    const dir = await directory();
+    await writeFile(join(dir, "models-dev-cache.json"), JSON.stringify({
+      ...snapshot, version: 6, fetchedAt: new Date().toISOString(),
+    }));
+    const bundled = join(dir, "models-dev-snapshot.json");
+    await writeFile(bundled, JSON.stringify(cacheSnapshot(new Date().toISOString())));
+    const fetchMock = vi.fn(async () => { throw new Error("offline"); });
+    vi.stubGlobal("fetch", fetchMock);
+    const pricing = await loadPricing(dir, bundled);
+    expect(pricing.status.status).toBe("cached");
+    expect(pricing.rates.size).toBeGreaterThan(0);
+    expect(lookupRate(pricing.rates, "gpt-5")).toBeDefined();
+    await waitForModelsDevRefresh(dir);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it("returns the bundled snapshot instantly and refreshes in the background", async () => {
     const dir = await directory();
     const bundled = join(dir, "models-dev-snapshot.json");
@@ -210,7 +339,7 @@ describe("loadPricing", () => {
     await waitForModelsDevRefresh(dir);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const cache = JSON.parse(await readFile(join(dir, "models-dev-cache.json"), "utf8"));
-    expect(cache).toMatchObject({ version: 6, etag: '"v1"', source: "https://models.dev/experimental/v2.0/api.json?type=all" });
+    expect(cache).toMatchObject({ version: 7, etag: '"v1"', source: "https://models.dev/experimental/v2.0/api.json?type=all" });
   });
 
   it("deduplicates concurrent refreshes and revalidates with ETag", async () => {
@@ -222,7 +351,7 @@ describe("loadPricing", () => {
     await Promise.all([loadPricing(dir, bundled), loadPricing(dir, bundled)]);
     await waitForModelsDevRefresh(dir);
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect((await loadModelsDevSnapshot({ userData: dir, bundledSnapshot: bundled }))?.version).toBe(6);
+    expect((await loadModelsDevSnapshot({ userData: dir, bundledSnapshot: bundled }))?.version).toBe(7);
   });
 
   it("handles 304 Not Modified by refreshing fetchedAt without downloading", async () => {

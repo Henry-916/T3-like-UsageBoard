@@ -57,8 +57,9 @@ describe("loadOpenCodePricing", () => {
       expect(obj?.standard).toEqual({
         input: 1e-6, output: 5e-6, cacheRead: 0, cacheWrite: 2e-6, cacheWrite1h: 2e-6,
       });
-      expect(obj?.tiers.map(({ threshold, rates }) => [threshold, rates.standard.cacheRead]))
-        .toEqual([[300_000, 3e-6], [200_000, 2e-6]]);
+      // Flat tiers that declare no cache price stay undeclared; billing falls back to the tier input.
+      expect(obj?.tiers.map(({ threshold, rates }) => [threshold, rates.standard.input, rates.standard.cacheRead]))
+        .toEqual([[300_000, 3e-6, undefined], [200_000, 2e-6, undefined]]);
       const array = userRates.get("gateway/array");
       expect(array?.standard.cacheRead).toBe(1e-6);
       expect(array?.tiers.map(({ threshold }) => threshold)).toEqual([400_000, 272_000]);

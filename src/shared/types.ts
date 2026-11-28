@@ -165,6 +165,10 @@ export interface UsageSummary {
   pricing: UsagePricing
   scanDurationMs: number
   modelPrices: Record<string, UsageModelPrice>
+  /** Every model seen in the retained 92-day scan, independent of the request window. */
+  seenModels?: string[]
+  /** The subset of `seenModels` whose effective rate is still missing. */
+  unpricedModels?: string[]
 }
 
 export interface UsageModelPriceTier {

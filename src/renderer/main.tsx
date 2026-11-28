@@ -5,6 +5,7 @@ import { latestReleaseNote, type ReleaseNote } from '../shared/releaseNotes'
 import { modelPriceKey, type UsageProviderKind } from '../shared/types'
 import { APP_VERSION } from '../shared/version'
 import { AccountsDialog } from './components/AccountsDialog'
+import type { UsagePeriod } from './components/BreakdownTable'
 import { CostTokenView } from './components/CostTokenView'
 import { LimitsView } from './components/LimitsView'
 import { PriceOverridesDialog } from './components/PriceOverridesDialog'
@@ -12,6 +13,7 @@ import { ReleaseNotesDialog } from './components/ReleaseNotesDialog'
 import { TopBar } from './components/TopBar'
 import { TrayPanel } from './components/TrayPanel'
 import { UsageModelDialog } from './components/UsageModelDialog'
+import { UsagePeriodDialog } from './components/UsagePeriodDialog'
 import { useLimitsData } from './hooks/useLimitsData'
 import { useUpdates } from './hooks/useUpdates'
 import { useUsageData } from './hooks/useUsageData'
@@ -22,7 +24,9 @@ declare global {
   interface Window { usageApi: UsageApi }
 }
 
-type Modal = { kind: 'model'; model: UsageModel } | { kind: 'prices'; model?: string } | { kind: 'accounts' } |
+type ModelModal = { kind: 'model'; model: UsageModel; fromPeriod?: UsagePeriod }
+type Modal = ModelModal | { kind: 'period'; period: UsagePeriod } |
+  { kind: 'prices'; model?: string; returnTo?: ModelModal } | { kind: 'accounts' } |
   { kind: 'whatsNew'; note: ReleaseNote }
 
 function App() {
@@ -38,12 +42,17 @@ function App() {
   const [windowVisible, setWindowVisible] = useState(() => document.visibilityState !== 'hidden')
   const autoReleaseShown = useRef(false)
   const maximizedRevision = useRef(0)
-  const { summary, query, pending, refreshing, failed, refresh, reprice, refreshProvider } = useUsageData(range)
+  const keepHourlyWindow = modal?.kind === 'period' || modal?.kind === 'model' || modal?.kind === 'prices'
+  const { summary, query, pending, refreshing, failed, refresh, refreshPeriod, reprice, refreshProvider } =
+    useUsageData(range, keepHourlyWindow)
   const limits = useLimitsData()
   const updates = useUpdates()
   const activeRefreshing = view === 'limits' ? limits.refreshing : refreshing
   const refreshActive = view === 'limits' ? limits.refresh : refresh
-  const seenModels = useMemo(() => [...new Set(summary?.buckets.map((bucket) => bucket.model))], [summary])
+  const seenModels = useMemo(() => summary?.seenModels ?? [...new Set(summary?.buckets.map((bucket) => bucket.model))], [summary])
+  const unpricedModels = useMemo(() => new Set((summary?.unpricedModels ??
+    summary?.buckets.filter((bucket) => bucket.unpricedRecords > 0).map((bucket) => bucket.model) ?? [])
+    .map((model) => model.toLowerCase())), [summary])
 
   const runWindowAction = useCallback(async (action: 'minimize' | 'toggleMaximize' | 'hide') => {
     setWindowError('')
@@ -174,6 +183,8 @@ function App() {
   }, [activeRefreshing, modal, refreshActive, runWindowAction, selectRange, selectView, view])
 
   const metric = view === 'tokens' ? 'tokens' : 'cost'
+  const fromPeriod = modal?.kind === 'model' ? modal.fromPeriod : undefined
+  const returnToModel = modal?.kind === 'prices' ? modal.returnTo : undefined
   return (
     <div className="app-shell">
       <TopBar hiddenProviders={hiddenProviders} range={range} view={view} refreshing={activeRefreshing} maximized={maximized}
@@ -196,19 +207,32 @@ function App() {
             refreshing={limits.refreshing} failed={limits.failed} onRefresh={limits.refresh} onReport={limits.applyReport}
             onOpenAccounts={() => setModal({ kind: 'accounts' })} /> :
             summary && query ? <CostTokenView summary={summary} query={query} metric={metric} hiddenProviders={hiddenProviderSet}
-              pending={pending} onModel={(model) => setModal({ kind: 'model', model })} /> :
+              pending={pending} onModel={(model) => setModal({ kind: 'model', model })}
+              onPeriod={(period) => setModal({ kind: 'period', period })} /> :
               pending ? <UsageSkeleton /> : null}
         </div>
       </main>
+      {modal?.kind === 'period' && summary && query && (
+        <UsagePeriodDialog period={modal.period} summary={summary} query={query} metric={metric}
+          hiddenProviders={hiddenProviderSet} onRefresh={refreshPeriod} onClose={() => setModal(null)}
+          onSelectModel={(model) => setModal({ kind: 'model', model, fromPeriod: modal.period })} />
+      )}
       {modal?.kind === 'model' && summary && query && (
         <UsageModelDialog model={modal.model} buckets={summary.buckets} query={query} hiddenProviders={hiddenProviderSet} metric={metric}
           price={summary.modelPrices[modelPriceKey(modal.model.provider, modal.model.model)]}
           onRefresh={() => refreshProvider(modal.model.provider)}
-          onClose={() => setModal(null)} onPrice={() => setModal({ kind: 'prices', model: modal.model.model })} />
+          onBack={fromPeriod ? () => setModal({ kind: 'period', period: fromPeriod }) : undefined}
+          onClose={() => setModal(null)}
+          onPrice={() => setModal({ kind: 'prices', model: modal.model.model, returnTo: modal })} />
       )}
       {modal?.kind === 'prices' && (
-        <PriceOverridesDialog initialModel={modal.model} models={seenModels} onClose={() => setModal(null)}
-          onSaved={() => { setModal(null); reprice() }} />
+        <PriceOverridesDialog initialModel={modal.model} models={seenModels} unpricedModels={unpricedModels}
+          onBack={returnToModel ? () => setModal(returnToModel) : undefined}
+          onClose={() => setModal(null)} onSaved={async () => {
+            const repricing = reprice()
+            if (returnToModel) await repricing
+            setModal(returnToModel ?? null)
+          }} />
       )}
       {modal?.kind === 'accounts' && <AccountsDialog updates={updates} onChanged={refresh}
         onClose={() => { updates.dismissFeedback(); setModal(null) }} />}

@@ -1,7 +1,8 @@
 import { ChevronDown, Clock, Plus, X } from 'lucide-react'
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { describePeakSchedules, peakScheduleHeading, timeScheduleMultipliers } from '../../shared/pricingMultipliers'
 import type { PriceOverrides, PricePreset, PricingSettings, RateMultiplier } from '../../shared/types'
+import '../styles/priceModelPicker.css'
 import { UsageDialog } from './UsageDialog'
 
 export const priceFields = [
@@ -264,6 +265,66 @@ export function filterPricePresets(
   return matched.sort(bySearch(normalizedQuery, tokens)).slice(0, limit)
 }
 
+// Model-id autocomplete shares the preset matcher, so "opus 5.5", "opus55" and
+// "opus_5.5" all recall the same hyphenated ids while staying case-insensitive.
+function availableModels(models: readonly string[]): string[] {
+  const unique = new Map<string, string>()
+  for (const entry of models) {
+    const model = entry.trim()
+    if (!model) continue
+    const key = model.toLowerCase()
+    if (!unique.has(key)) unique.set(key, model)
+  }
+  return [...unique.values()]
+}
+
+function modelMatchScore(model: string, normalized: string, tokens: readonly string[]): number {
+  const haystack = model.toLowerCase()
+  const compactHaystack = compact(haystack)
+  if (!tokens.every((token) => tokenMatches(token, haystack, compactHaystack))) return 0
+  if (haystack === normalized) return 4
+  if (haystack.startsWith(normalized)) return 3
+  if (haystack.includes(normalized)) return 2
+  return 1
+}
+
+// Only models that actually appeared in the retained usage window are offered:
+// the ids are deduped case-insensitively (first spelling wins) and models that
+// another row already claims stay out of this row's list.
+export function filterModelCandidates(
+  models: readonly string[],
+  rows: readonly { id: number; model: string }[],
+  rowId: number | null,
+  query: string,
+  unpricedModels: ReadonlySet<string> = new Set()
+): string[] {
+  const taken = new Set(rows
+    .filter((row) => row.id !== rowId)
+    .map((row) => row.model.trim().toLowerCase())
+    .filter(Boolean))
+  const available = availableModels(models).filter((model) => !taken.has(model.toLowerCase()))
+  const unpricedRank = (model: string) => unpricedModels.has(model.toLowerCase()) ? 1 : 0
+  const normalized = query.trim().toLowerCase()
+  const tokens = normalized.split(/\s+/).filter(Boolean)
+  if (tokens.length === 0) {
+    return available.sort((a, b) => unpricedRank(b) - unpricedRank(a) || a.localeCompare(b))
+  }
+  return available
+    .flatMap((model) => {
+      const relevance = modelMatchScore(model, normalized, tokens)
+      return relevance > 0 ? [{ model, relevance }] : []
+    })
+    .sort((a, b) => unpricedRank(b.model) - unpricedRank(a.model) ||
+      b.relevance - a.relevance ||
+      a.model.localeCompare(b.model))
+    .map(({ model }) => model)
+}
+
+// Lowercase id → the canonical spelling seen in the usage records.
+function allowedModelNames(models: readonly string[]): Map<string, string> {
+  return new Map(availableModels(models).map((model) => [model.toLowerCase(), model]))
+}
+
 function initialRows(settings: PricingSettings, initialModel?: string): PriceRow[] {
   const models = Object.keys(settings.priceOverrides).sort()
   const rows: PriceRow[] = models.map((model, id) => {
@@ -279,28 +340,37 @@ function initialRows(settings: PricingSettings, initialModel?: string): PriceRow
         : {})
     }
   })
-  if (initialModel && !models.includes(initialModel)) {
-    rows.push({ id: rows.length, model: initialModel, rates: {}, isNew: true })
+  const initial = initialModel?.trim()
+  if (initial && !models.some((model) => model.toLowerCase() === initial.toLowerCase())) {
+    rows.push({ id: rows.length, model: initial, rates: {}, isNew: true })
   }
   return rows
 }
 
-function parseRows(rows: readonly PriceRow[]): { settings: PricingSettings; error?: never } | { error: string; settings?: never } {
+export function parseRows(
+  rows: readonly PriceRow[],
+  models: readonly string[] = []
+): { settings: PricingSettings; error?: never } | { error: string; settings?: never } {
   const overrides = new Map<string, PriceOverrides[string]>()
+  // One row per model id, compared case-insensitively: the override keys are the
+  // recorded ids and storing both spellings would price the same model twice.
   const seen = new Set<string>()
-  const overrideIds = new Set<string>()
+  const allowed = allowedModelNames(models)
   for (const row of rows) {
-    const model = row.model.trim()
+    const typed = row.model.trim()
     const hasRates = Object.values(row.rates).some((value) => (value ?? '').trim() !== '')
-    if (!hasRates && !model) continue
-    if (!model) return { error: '请输入模型 ID。' }
-    if (model === '__proto__') return { error: '模型 ID 无效。' }
-    if (seen.has(model)) return { error: `模型 ${model} 重复。` }
-    seen.add(model)
+    if (!hasRates && !typed) continue
+    if (!typed) return { error: '请输入模型 ID。' }
+    if (typed === '__proto__') return { error: '模型 ID 无效。' }
+    // A brand-new row may only price a model the usage records show; saved rows
+    // stay editable even after 90 days of silence. Saving also canonicalizes the
+    // spelling so the override always keys off the recorded model id.
+    const model = row.isNew ? allowed.get(typed.toLowerCase()) : typed
+    if (!model) return { error: `模型 ${typed} 未在用量记录中出现，请从下拉列表选择。` }
+    if (seen.has(model.toLowerCase())) return { error: `模型 ${model} 重复。` }
+    seen.add(model.toLowerCase())
     if (!hasRates) continue
     const rates: Partial<Record<PriceKey, number>> = {}
-    if (overrideIds.has(model.toLowerCase())) return { error: `模型 ${model} 的单价重复。` }
-    overrideIds.add(model.toLowerCase())
     for (const [key, label] of priceFields) {
       const raw = row.rates[key]?.trim()
       if (!raw) continue
@@ -353,16 +423,26 @@ function formatPresetRate(value: number): string {
   return `$${Number(value.toPrecision(6))}`
 }
 
-function placePresetMenu(panel: HTMLDivElement, anchor: HTMLElement) {
+type MenuPlacement = {
+  width: number
+  align: 'left' | 'right'
+  chromeHeight: number
+  rowHeight: number
+  rowGap: number
+  maxRows: number
+  minRows: number
+  listSelector: string
+}
+
+// Preset-panel placement: it hangs under the trigger, clamps inside the
+// viewport and slides up as far as the minimum height needs when the space
+// below is too tight. The search field keeps it usable even when it overlaps.
+function placeMenu(panel: HTMLDivElement, anchor: HTMLElement, placement: MenuPlacement) {
   const rect = anchor.getBoundingClientRect()
   const edge = 8
   const gap = 4
-  const width = Math.min(560, Math.max(0, window.innerWidth - edge * 2))
-  const chromeHeight = 56
-  const rowHeight = 30
-  const rowGap = 2
-  const maxRows = 9
-  const minRows = 3
+  const width = Math.min(placement.width, Math.max(0, window.innerWidth - edge * 2))
+  const { chromeHeight, rowHeight, rowGap, maxRows, minRows } = placement
   const minMenuHeight = chromeHeight + minRows * rowHeight + (minRows - 1) * rowGap
   const below = rect.bottom + gap
   const top = Math.max(edge, Math.min(below, window.innerHeight - minMenuHeight - edge))
@@ -370,15 +450,81 @@ function placePresetMenu(panel: HTMLDivElement, anchor: HTMLElement) {
   const rowsFit = Math.max(minRows, Math.min(maxRows,
     Math.floor((available - chromeHeight + rowGap) / (rowHeight + rowGap))))
   const listHeight = rowsFit * rowHeight + (rowsFit - 1) * rowGap
-  const left = Math.max(edge, Math.min(rect.right - width, window.innerWidth - width - edge))
+  const left = placement.align === 'right'
+    ? Math.max(edge, Math.min(rect.right - width, window.innerWidth - width - edge))
+    : Math.max(edge, Math.min(rect.left, window.innerWidth - width - edge))
   const menuMaxHeight = Math.min(chromeHeight + listHeight, Math.max(0, window.innerHeight - edge * 2))
   const listMaxHeight = Math.max(0, menuMaxHeight - chromeHeight)
-  const list = panel.querySelector?.<HTMLElement>(".preset-picker-list")
+  const list = panel.querySelector?.<HTMLElement>(placement.listSelector)
   if (list) list.style.maxHeight = `${listMaxHeight}px`
   panel.style.width = `${width}px`
   panel.style.maxHeight = `${menuMaxHeight}px`
   panel.style.left = `${left}px`
   panel.style.top = `${top}px`
+}
+
+function placePresetMenu(panel: HTMLDivElement, anchor: HTMLElement) {
+  placeMenu(panel, anchor, {
+    width: 560, align: 'right', chromeHeight: 56, rowHeight: 30, rowGap: 2,
+    maxRows: 9, minRows: 3, listSelector: '.preset-picker-list'
+  })
+}
+
+// The model menu hugs its combobox, keeps eight whole option rows at most, and
+// steps to the other side of the field rather than covering the caret.
+const MODEL_MENU_CHROME = 10
+const MODEL_MENU_ROW = 30
+const MODEL_MENU_ROW_GAP = 2
+const MODEL_MENU_ROWS = 8
+const MODEL_MENU_MIN_ROWS = 3
+
+function modelMenuRows(space: number): number {
+  return Math.max(0, Math.min(MODEL_MENU_ROWS,
+    Math.floor((space - MODEL_MENU_CHROME + MODEL_MENU_ROW_GAP) / (MODEL_MENU_ROW + MODEL_MENU_ROW_GAP))))
+}
+
+function placeModelMenu(panel: HTMLDivElement, anchor: HTMLElement) {
+  const rect = anchor.getBoundingClientRect()
+  const edge = 8
+  const gap = 4
+  const width = Math.min(
+    Math.max(Number.isFinite(rect.width) ? rect.width : 0, 220),
+    Math.max(0, window.innerWidth - edge * 2)
+  )
+  const spaceBelow = window.innerHeight - rect.bottom - gap - edge
+  const spaceAbove = rect.top - gap - edge
+  const usable = MODEL_MENU_CHROME + MODEL_MENU_MIN_ROWS * MODEL_MENU_ROW +
+    (MODEL_MENU_MIN_ROWS - 1) * MODEL_MENU_ROW_GAP
+  // Below by default; above when only that side fits a usable list, or when
+  // neither side does and the room above is the larger one.
+  const below = spaceBelow >= usable || (spaceAbove < usable && spaceBelow >= spaceAbove)
+  const rows = Math.max(1, modelMenuRows(below ? spaceBelow : spaceAbove))
+  const listHeight = rows * MODEL_MENU_ROW + (rows - 1) * MODEL_MENU_ROW_GAP
+  const maxHeight = Math.min(MODEL_MENU_CHROME + listHeight, Math.max(0, window.innerHeight - edge * 2))
+  const list = panel.querySelector?.<HTMLElement>('.model-picker-list')
+  if (list) list.style.maxHeight = `${Math.max(0, maxHeight - MODEL_MENU_CHROME)}px`
+  panel.style.width = `${width}px`
+  panel.style.maxHeight = `${maxHeight}px`
+  panel.style.left = `${Math.max(edge, Math.min(rect.left, window.innerWidth - width - edge))}px`
+  // Measured so an above-flip sits flush against the field even when the list
+  // is shorter than its cap.
+  const height = Math.min(maxHeight, panel.offsetHeight || maxHeight)
+  const top = below ? rect.bottom + gap : rect.top - gap - height
+  panel.style.top = `${Math.max(edge, Math.min(top, Math.max(edge, window.innerHeight - height - edge)))}px`
+}
+
+function placeTip(
+  tip: HTMLElement,
+  rect: { left: number; top: number; bottom: number },
+  offset: number
+): { left: number; top: number; below: boolean } {
+  const left = Math.round(Math.min(
+    Math.max(8, rect.left),
+    Math.max(8, window.innerWidth - tip.offsetWidth - 8)
+  ))
+  const below = rect.top - tip.offsetHeight - offset < 8
+  const top = Math.round(below ? rect.bottom + offset : rect.top - tip.offsetHeight - offset)
+  return { left, top, below }
 }
 
 type PresetTip = {
@@ -401,8 +547,9 @@ type PeakTip = {
   top?: number
 }
 
-export function PriceOverridesDialog({ initialModel, models, onClose, onSaved }: {
-  initialModel?: string; models: readonly string[]; onClose: () => void; onSaved: () => void
+export function PriceOverridesDialog({ initialModel, models, unpricedModels, onBack, onClose, onSaved }: {
+  initialModel?: string; models: readonly string[]; unpricedModels?: ReadonlySet<string>
+  onBack?: () => void; onClose: () => void; onSaved: () => void
 }) {
   const [rows, setRows] = useState<PriceRow[] | null>(null)
   const [presets, setPresets] = useState<PricePreset[]>([])
@@ -416,6 +563,9 @@ export function PriceOverridesDialog({ initialModel, models, onClose, onSaved }:
   const [activePreset, setActivePreset] = useState(0)
   const [presetTip, setPresetTip] = useState<PresetTip | null>(null)
   const [peakTip, setPeakTip] = useState<PeakTip | null>(null)
+  const [modelPicker, setModelPicker] = useState<{ rowId: number; browseAll: boolean } | null>(null)
+  const [modelActive, setModelActive] = useState(0)
+  const [modelTip, setModelTip] = useState<PresetTip | null>(null)
   const nextId = useRef(0)
   const focusRow = useRef<number | null>(null)
   const pickerAnchor = useRef<HTMLButtonElement | null>(null)
@@ -427,8 +577,16 @@ export function PriceOverridesDialog({ initialModel, models, onClose, onSaved }:
   const selectSearchOnOpen = useRef(false)
   const tableWrap = useRef<HTMLDivElement>(null)
   const dialogBody = useRef<HTMLDivElement>(null)
-  const listId = useId()
   const presetMenuId = useId()
+  const modelMenuId = useId()
+  const modelListId = useId()
+  const modelMenu = useRef<HTMLDivElement>(null)
+  const modelAnchor = useRef<HTMLElement | null>(null)
+  const modelInputs = useRef(new Map<number, HTMLInputElement>())
+  const activeModelOption = useRef<HTMLButtonElement>(null)
+  const modelTipRef = useRef<HTMLSpanElement>(null)
+  const caretRow = useRef<number | null>(null)
+  const restoringModelFocus = useRef(false)
 
   useEffect(() => {
     let active = true
@@ -438,7 +596,10 @@ export function PriceOverridesDialog({ initialModel, models, onClose, onSaved }:
       if (!active) return
       const next = initialRows(settings, initialModel)
       nextId.current = next.length
-      if (initialModel) focusRow.current = next.find((row) => row.model === initialModel)?.id ?? null
+      if (initialModel) {
+        focusRow.current = next.find((row) =>
+          row.model.toLowerCase() === initialModel.trim().toLowerCase())?.id ?? null
+      }
       setRows(next)
     }).catch(() => { if (active) setLoadFailed(true) })
     setPresets([])
@@ -452,6 +613,15 @@ export function PriceOverridesDialog({ initialModel, models, onClose, onSaved }:
     () => filterPricePresets(presets, presetQuery),
     [presets, presetQuery]
   )
+
+  const pickerModelRow = modelPicker === null ? undefined : rows?.find((row) => row.id === modelPicker.rowId)
+  // The arrow opens the full list, so its query stays empty; typing filters.
+  const modelQuery = modelPicker === null || modelPicker.browseAll ? '' : pickerModelRow?.model ?? ''
+  const modelCandidates = modelPicker === null
+    ? []
+    : filterModelCandidates(models, rows ?? [], modelPicker.rowId, modelQuery, unpricedModels)
+  const activeModelIndex = Math.min(modelActive, Math.max(0, modelCandidates.length - 1))
+  const modelOptionId = (index: number) => `${modelMenuId}-option-${index}`
 
   useEffect(() => {
     setActivePreset(0)
@@ -467,6 +637,142 @@ export function PriceOverridesDialog({ initialModel, models, onClose, onSaved }:
     setPeakTip(null)
     if (restoreFocus) pickerAnchor.current?.focus()
   }, [])
+
+  function hideModelPicker() {
+    setModelPicker(null)
+    setModelTip(null)
+    if (modelMenu.current?.matches(':popover-open')) modelMenu.current.hidePopover()
+  }
+
+  const focusModelInput = useCallback((input: HTMLInputElement, caretToEnd = false) => {
+    // focus() dispatches onFocus synchronously. Only user focus should open
+    // the filtered list; an explicit browse or restore keeps its own state.
+    restoringModelFocus.current = true
+    try {
+      if (input.ownerDocument.activeElement !== input) input.focus()
+      if (caretToEnd) input.setSelectionRange(input.value.length, input.value.length)
+    } finally {
+      restoringModelFocus.current = false
+    }
+  }, [])
+
+  function closeModelPicker(restoreFocus = true) {
+    const rowId = modelPicker?.rowId
+    hideModelPicker()
+    const input = restoreFocus && rowId !== undefined ? modelInputs.current.get(rowId) : undefined
+    if (input) focusModelInput(input)
+  }
+
+  // Only the preset menu or the model menu may be in the top layer at once.
+  function openModelPicker(row: PriceRow, browseAll: boolean) {
+    closePicker(false)
+    modelAnchor.current = modelInputs.current.get(row.id) ?? modelAnchor.current
+    setModelPicker({ rowId: row.id, browseAll })
+    if (browseAll) {
+      const all = filterModelCandidates(models, rows ?? [], row.id, '', unpricedModels)
+      const index = all.findIndex((model) => model.toLowerCase() === row.model.trim().toLowerCase())
+      setModelActive(index < 0 ? 0 : index)
+    } else {
+      setModelActive(0)
+    }
+    setModelTip(null)
+  }
+
+  function toggleModelPicker(row: PriceRow) {
+    if (modelPicker?.rowId === row.id && (modelPicker.browseAll || row.model.trim() === '')) {
+      closeModelPicker()
+      return
+    }
+    const input = modelInputs.current.get(row.id)
+    if (input && input.ownerDocument.activeElement !== input) focusModelInput(input, true)
+    openModelPicker(row, true)
+  }
+
+  function selectModel(row: PriceRow, model: string) {
+    edit(row.id, (item) => ({ ...item, model }))
+    caretRow.current = row.id
+    hideModelPicker()
+  }
+
+  function changeModel(row: PriceRow, value: string) {
+    edit(row.id, (item) => ({ ...item, model: value }))
+    if (modelPicker?.rowId === row.id && !modelPicker.browseAll) {
+      setModelActive(0)
+      setModelTip(null)
+      return
+    }
+    openModelPicker(row, false)
+  }
+
+  function blurModelRow(row: PriceRow) {
+    if (modelPicker?.rowId === row.id) closeModelPicker(false)
+    if (!row.isNew) return
+    const typed = row.model.trim()
+    if (!typed) return
+    const canonical = allowedModelNames(models).get(typed.toLowerCase())
+    if (!canonical) {
+      setError(`模型 ${typed} 未在用量记录中出现，请从下拉列表选择。`)
+      return
+    }
+    const taken = new Set((rows ?? [])
+      .filter((item) => item.id !== row.id)
+      .map((item) => item.model.trim().toLowerCase())
+      .filter(Boolean))
+    if (taken.has(typed.toLowerCase())) {
+      setError(`模型 ${typed} 已在其他行中使用，请选择其他模型。`)
+      return
+    }
+    if (canonical !== row.model) {
+      setRows((list) => list?.map((item) => item.id === row.id ? { ...item, model: canonical } : item) ?? null)
+      setChanged(true)
+    }
+    setError('')
+  }
+
+  const dismissModelPickerOutside = useEffectEvent((event: PointerEvent) => {
+    if (!pickerModelRow) return
+    const path = event.composedPath()
+    const combobox = modelInputs.current.get(pickerModelRow.id)?.closest('.price-model-combobox')
+    if ((combobox && path.includes(combobox)) || (modelMenu.current && path.includes(modelMenu.current))) return
+    blurModelRow(pickerModelRow)
+  })
+
+  const modelPickerOpen = modelPicker !== null
+  useLayoutEffect(() => {
+    if (!modelPickerOpen) return
+    const onPointerDown = (event: PointerEvent) => dismissModelPickerOutside(event)
+    window.addEventListener('pointerdown', onPointerDown, true)
+    return () => window.removeEventListener('pointerdown', onPointerDown, true)
+  }, [modelPickerOpen])
+
+  function onModelKeyDown(event: ReactKeyboardEvent<HTMLInputElement>, row: PriceRow) {
+    if (event.nativeEvent?.isComposing) return
+    const open = modelPicker?.rowId === row.id
+    if (event.key === 'Escape') {
+      if (!open) return
+      event.preventDefault()
+      event.stopPropagation()
+      closeModelPicker()
+      return
+    }
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault()
+      if (!open) { openModelPicker(row, false); return }
+      if (modelCandidates.length === 0) return
+      const step = event.key === 'ArrowDown' ? 1 : -1
+      setModelActive((index) => (index + step + modelCandidates.length) % modelCandidates.length)
+      setModelTip(null)
+      return
+    }
+    // Enter belongs to the picker or to the 保存 button, never to an implicit
+    // submit right after a selection.
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      if (!open) return
+      const chosen = modelCandidates[activeModelIndex]
+      if (chosen) selectModel(row, chosen)
+    }
+  }
 
   useLayoutEffect(() => {
     const panel = presetMenu.current
@@ -504,16 +810,50 @@ export function PriceOverridesDialog({ initialModel, models, onClose, onSaved }:
   }, [activePreset, pickerRowId, filteredPresets])
 
   useLayoutEffect(() => {
+    const panel = modelMenu.current
+    const anchor = modelAnchor.current
+    if (modelPicker === null || !panel || !anchor) return
+    if (!panel.matches(':popover-open')) panel.showPopover()
+    placeModelMenu(panel, anchor)
+    const clearTip = () => setModelTip(null)
+    const reposition = () => {
+      clearTip()
+      if (!panel.matches(':popover-open') || !modelAnchor.current) return
+      placeModelMenu(panel, modelAnchor.current)
+    }
+    const scroller = tableWrap.current
+    const bodyScroller = dialogBody.current
+    window.addEventListener('resize', reposition)
+    window.addEventListener('blur', clearTip)
+    scroller?.addEventListener('scroll', reposition, { passive: true })
+    bodyScroller?.addEventListener('scroll', reposition, { passive: true })
+    return () => {
+      window.removeEventListener('resize', reposition)
+      window.removeEventListener('blur', clearTip)
+      scroller?.removeEventListener('scroll', reposition)
+      bodyScroller?.removeEventListener('scroll', reposition)
+    }
+  }, [modelPicker])
+
+  useLayoutEffect(() => {
+    if (modelPicker !== null) activeModelOption.current?.scrollIntoView({ block: 'nearest' })
+  }, [activeModelIndex, modelPicker, modelCandidates.length])
+
+  // Filtering changes how tall the list is, so an above-flip has to be measured
+  // again: otherwise it keeps the position of the previous row count and either
+  // floats away from the field or creeps over it.
+  useLayoutEffect(() => {
+    if (modelPicker === null) return
+    const panel = modelMenu.current
+    const anchor = modelAnchor.current
+    if (!panel || !anchor || !panel.matches(':popover-open')) return
+    placeModelMenu(panel, anchor)
+  }, [modelPicker, modelCandidates.length])
+
+  useLayoutEffect(() => {
     const tip = presetTipRef.current
     if (!presetTip || !tip) return
-    const tipWidth = tip.offsetWidth
-    const tipHeight = tip.offsetHeight
-    const left = Math.round(Math.min(
-      Math.max(8, presetTip.rect.left),
-      Math.max(8, window.innerWidth - tipWidth - 8)
-    ))
-    const below = presetTip.rect.top - tipHeight - 4 < 8
-    const top = Math.round(below ? presetTip.rect.bottom + 4 : presetTip.rect.top - tipHeight - 4)
+    const { left, top, below } = placeTip(tip, presetTip.rect, 4)
     if (presetTip.left !== left || presetTip.top !== top || presetTip.below !== below) {
       setPresetTip((current) => current?.key === presetTip.key && current.kind === presetTip.kind
         ? { ...current, left, top, below } : current)
@@ -521,14 +861,28 @@ export function PriceOverridesDialog({ initialModel, models, onClose, onSaved }:
   }, [presetTip])
 
   useLayoutEffect(() => {
+    const tip = modelTipRef.current
+    if (!modelTip || !tip) return
+    const { left, top, below } = placeTip(tip, modelTip.rect, 4)
+    if (modelTip.left !== left || modelTip.top !== top || modelTip.below !== below) {
+      setModelTip((current) => current?.key === modelTip.key ? { ...current, left, top, below } : current)
+    }
+  }, [modelTip])
+
+  // A picked model keeps focus and the caret at the end of the input, so the
+  // user can keep typing instead of being thrown into the rate fields.
+  useEffect(() => {
+    const rowId = caretRow.current
+    if (rowId === null) return
+    caretRow.current = null
+    const input = modelInputs.current.get(rowId)
+    if (input) focusModelInput(input, true)
+  }, [focusModelInput, rows])
+
+  useLayoutEffect(() => {
     const tip = peakTipRef.current
     if (!peakTip || !tip) return
-    const left = Math.round(Math.min(
-      Math.max(8, peakTip.rect.left),
-      Math.max(8, window.innerWidth - tip.offsetWidth - 8)
-    ))
-    const below = peakTip.rect.top - tip.offsetHeight - 6 < 8
-    const top = Math.round(below ? peakTip.rect.bottom + 6 : peakTip.rect.top - tip.offsetHeight - 6)
+    const { left, top, below } = placeTip(tip, peakTip.rect, 6)
     if (peakTip.left !== left || peakTip.top !== top || peakTip.below !== below) {
       setPeakTip((current) => current?.rowId === peakTip.rowId
         ? { ...current, left, top, below } : current)
@@ -578,6 +932,7 @@ export function PriceOverridesDialog({ initialModel, models, onClose, onSaved }:
   }
   function removeRow(row: PriceRow) {
     if (pickerRowId === row.id) closePicker(false)
+    if (modelPicker?.rowId === row.id) hideModelPicker()
     if (peakTip?.rowId === row.id) setPeakTip(null)
     setRows((list) => list?.filter(({ id }) => row.id !== id) ?? null)
     if (!row.isNew) setChanged(true)
@@ -619,6 +974,7 @@ export function PriceOverridesDialog({ initialModel, models, onClose, onSaved }:
     selectSearchOnOpen.current = initialQuery !== ''
     setPresetTip(null)
     setPeakTip(null)
+    if (modelPicker !== null) hideModelPicker()
     setPresetQuery(initialQuery)
     setActivePreset(0)
     setPickerRowId(row.id)
@@ -652,7 +1008,7 @@ export function PriceOverridesDialog({ initialModel, models, onClose, onSaved }:
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (rows === null || saving || !changed) return
-    const result = parseRows(rows)
+    const result = parseRows(rows, models)
     if (result.error !== undefined) { setError(result.error); return }
     setSaving(true)
     setError('')
@@ -667,13 +1023,23 @@ export function PriceOverridesDialog({ initialModel, models, onClose, onSaved }:
   }
 
   return (
-    <UsageDialog title="自定义模型价格" wide busy={saving} onClose={onClose}>
+    <UsageDialog title="自定义模型价格" wide busy={saving} onBack={onBack} onClose={onClose}>
       <form className="dialog-form" onSubmit={(event) => void save(event)} aria-busy={saving}
         onKeyDownCapture={(event) => {
-          if (event.key !== 'Escape' || !presetMenu.current?.matches(':popover-open')) return
-          event.preventDefault()
-          event.stopPropagation()
-          closePicker()
+          if (event.key !== 'Escape') return
+          if (presetMenu.current?.matches(':popover-open')) {
+            event.preventDefault()
+            event.stopPropagation()
+            closePicker()
+            return
+          }
+          // The model menu lives in the top layer, so Escape must only collapse
+          // it: the dialog's own cancel step is handled after it is gone.
+          if (modelMenu.current?.matches(':popover-open')) {
+            event.preventDefault()
+            event.stopPropagation()
+            closeModelPicker()
+          }
         }}>
         <div className="dialog-body price-dialog-body" ref={dialogBody}>
           {rows === null ? (
@@ -709,6 +1075,7 @@ export function PriceOverridesDialog({ initialModel, models, onClose, onSaved }:
                     {rows.map((row) => {
                       const model = row.model || '新模型'
                       const pickingHere = pickerRowId === row.id
+                      const pickingModelHere = modelPicker?.rowId === row.id
                       const enabled = row.multipliersEnabled !== false
                       const peaks = timeScheduleMultipliers(row.multipliers)
                       return (
@@ -716,10 +1083,36 @@ export function PriceOverridesDialog({ initialModel, models, onClose, onSaved }:
                           <td>
                             <div className="price-model-line">
                               {row.isNew ? (
-                                <input className="price-field price-model-input" aria-label="模型 ID"
-                                  placeholder="模型 ID" value={row.model} list={listId} spellCheck={false} disabled={saving}
-                                  ref={(node) => { if (node && focusRow.current === row.id && !row.model) { node.focus(); focusRow.current = null } }}
-                                  onChange={(event) => edit(row.id, (item) => ({ ...item, model: event.target.value }))} />
+                                <div className="price-model-combobox" onBlur={(event) => {
+                                  const next = event.relatedTarget as Node | null
+                                  if (next && (event.currentTarget.contains(next) ||
+                                      modelMenu.current?.contains(next))) return
+                                  blurModelRow(row)
+                                }}>
+                                  <input className="price-field price-model-input" aria-label="模型 ID"
+                                    role="combobox" aria-autocomplete="list" aria-expanded={pickingModelHere}
+                                    aria-controls={modelListId}
+                                    aria-activedescendant={pickingModelHere && modelCandidates.length > 0
+                                      ? modelOptionId(activeModelIndex) : undefined}
+                                    autoComplete="off"
+                                    placeholder="模型 ID" value={row.model} spellCheck={false} disabled={saving}
+                                    ref={(node) => {
+                                      if (node) modelInputs.current.set(row.id, node)
+                                      else modelInputs.current.delete(row.id)
+                                      if (node && focusRow.current === row.id && !row.model) { node.focus(); focusRow.current = null }
+                                    }}
+                                    onFocus={() => {
+                                      if (!restoringModelFocus.current && modelPicker?.rowId !== row.id) openModelPicker(row, false)
+                                    }}
+                                    onChange={(event) => changeModel(row, event.target.value)}
+                                    onKeyDown={(event) => onModelKeyDown(event, row)} />
+                                  <button type="button" className="price-model-chevron" tabIndex={-1}
+                                    aria-label="浏览全部已出现模型" disabled={saving}
+                                    onPointerDown={(event) => event.preventDefault()}
+                                    onClick={() => toggleModelPicker(row)}>
+                                    <ChevronDown size={13} aria-hidden="true" />
+                                  </button>
+                                </div>
                               ) : (
                                 <span className="price-model-name wrap-anywhere">{row.model}</span>
                               )}
@@ -864,6 +1257,59 @@ export function PriceOverridesDialog({ initialModel, models, onClose, onSaved }:
                   </span>
                 )}
               </div>
+              <div ref={modelMenu} id={modelMenuId} popover="manual" className="model-picker-menu"
+                role="dialog" aria-label="选择已出现的模型"
+                onPointerDown={(event) => event.preventDefault()}>
+                <div id={modelListId} className="model-picker-list" role="listbox" aria-label="已出现模型列表"
+                  onScroll={() => setModelTip(null)}
+                  onPointerLeave={() => setModelTip(null)}>
+                  {modelCandidates.length === 0 ? (
+                    <p className="model-picker-empty">未找到已出现的模型</p>
+                  ) : modelCandidates.map((candidate, index) => {
+                    const active = index === activeModelIndex
+                    return (
+                      <button key={candidate} type="button" role="option" aria-selected={active}
+                        id={modelOptionId(index)}
+                        tabIndex={-1} ref={active ? activeModelOption : undefined}
+                        className="model-picker-option" data-active={active}
+                        onPointerDown={(event) => event.preventDefault()}
+                        onPointerEnter={(event) => {
+                          setModelActive(index)
+                          const name = event.currentTarget.querySelector?.<HTMLElement>('.model-picker-name')
+                          if (!name || name.scrollWidth <= name.clientWidth) {
+                            setModelTip(null)
+                            return
+                          }
+                          setModelTip({
+                            key: candidate,
+                            text: candidate,
+                            kind: 'name',
+                            rect: event.currentTarget.getBoundingClientRect(),
+                            below: false
+                          })
+                        }}
+                        onPointerLeave={() => setModelTip(null)}
+                        onClick={() => { if (pickerModelRow) selectModel(pickerModelRow, candidate) }}>
+                        <span className="model-picker-name">{candidate}</span>
+                        {unpricedModels?.has(candidate.toLowerCase()) && (
+                          <span className="model-picker-badge">未定价</span>
+                        )}
+                      </button>
+                    )
+                  })}
+                </div>
+                {modelTip && (
+                  <span ref={modelTipRef} className="preset-picker-tip" role="tooltip"
+                    data-placement={modelTip.below ? 'below' : 'above'}
+                    style={{
+                      left: modelTip.left ?? Math.max(8, modelTip.rect.left),
+                      top: modelTip.top ?? Math.max(8, modelTip.rect.top),
+                      visibility: modelTip.left === undefined ? 'hidden' : 'visible'
+                    }}>
+                    {modelTip.text}
+                  </span>
+                )}
+              </div>
               {peakTip && (
                 <span ref={peakTipRef} className="price-peak-tip" role="tooltip"
                   data-placement={peakTip.below ? 'below' : 'above'}
@@ -881,16 +1327,13 @@ export function PriceOverridesDialog({ initialModel, models, onClose, onSaved }:
                   ))}
                 </span>
               )}
-              <datalist id={listId}>
-                {[...new Set([...models, ...rows.filter((row) => !row.isNew).map((row) => row.model)])].sort()
-                  .map((name) => <option key={name} value={name} />)}
-              </datalist>
               {error && <p role="alert" className="text-sm text-error">{error}</p>}
             </>
           )}
         </div>
         <footer className="dialog-footer">
-          <button type="button" className="action-button" disabled={saving} onClick={onClose}>取消</button>
+          <button type="button" className="action-button" disabled={saving}
+            onClick={() => (onBack ?? onClose)()}>取消</button>
           <button type="submit" className="action-button primary-action" disabled={saving || rows === null || !changed}>
             {saving ? '正在保存…' : '保存'}
           </button>

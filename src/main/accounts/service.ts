@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import type { AccountChanges, AccountsReport, AddManualAccount } from '../../shared/limitsTypes'
+import { accountProviderOrder, type AccountChanges, type AccountsReport, type AddManualAccount } from '../../shared/limitsTypes'
 import type { AccountConfig, DiscoveredAccount, UsageProviderKind } from '../../shared/types'
 import { readConfig, updateConfig, type AppConfig } from '../configStore'
 import { hasOpenCodeDbCredential } from '../limits/probes/opencode'
-import { discoverAccounts, pathKey, providerNames, providers } from './discovery'
+import { discoverAccounts, pathKey, providerNames } from './discovery'
 import { createIdentityStore, credentialEmail, field, identityKey, normalizeEmail } from './identities'
 import { cliToken } from '../limits/probes/agyRenewal'
 import { credentialCandidates } from '../limits/probes/cli'
@@ -163,7 +163,7 @@ export function createAccountService({
       return [{ account: representative, hasCredential: Boolean(source.hasCredential) }]
     })
     visible.sort((a, b) =>
-      providers.indexOf(a.account.provider) - providers.indexOf(b.account.provider) ||
+      accountProviderOrder.indexOf(a.account.provider) - accountProviderOrder.indexOf(b.account.provider) ||
       Number(Boolean(b.account.current)) - Number(Boolean(a.account.current)) ||
       a.account.displayName.localeCompare(b.account.displayName, 'zh-CN'))
     return { visible, hiddenAutoCount: candidates.filter(isHidden).length }

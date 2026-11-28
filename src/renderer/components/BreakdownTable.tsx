@@ -10,13 +10,20 @@ import { ProviderMark } from './ProviderMark'
 import { Segmented } from './TopBar'
 
 type Sort = { key: UsageMetric; direction: 'ascending' | 'descending' }
-export function BreakdownTable({ buckets, query, values, metric, activeProviders, onModel }: {
+
+/** A drill-down target: one elapsed hour slot or one IANA-local calendar day. */
+export type UsagePeriod =
+  | { kind: 'hour'; hourStart: string }
+  | { kind: 'day'; day: string }
+
+export function BreakdownTable({ buckets, query, values, metric, activeProviders, onModel, onPeriod }: {
   buckets: readonly UsageBucket[]
   query: UsageSummaryInput
   values: UsageFigures
   metric: UsageMetric
   activeProviders: readonly UsageProviderKind[]
   onModel: (model: UsageModel) => void
+  onPeriod: (period: UsagePeriod) => void
 }) {
   const [breakdown, setBreakdown] = useState<'model' | 'time'>('model')
   const breakdownOptions = [{ value: 'model', label: '模型' }, { value: 'time', label: query.resolution === 'hour' ? '小时' : '天' }] as const
@@ -27,13 +34,13 @@ export function BreakdownTable({ buckets, query, values, metric, activeProviders
         <Segmented label="明细分组" value={breakdown} options={breakdownOptions} onChange={setBreakdown} />
       </div>
       {breakdown === 'model'
-        ? <ModelTable key={metric} buckets={buckets} values={values} metric={metric} onModel={onModel} />
-        : <TimeTable buckets={buckets} activeProviders={activeProviders} metric={metric} query={query} />}
+        ? <ModelBreakdownTable key={metric} buckets={buckets} values={values} metric={metric} onModel={onModel} />
+        : <TimeTable buckets={buckets} activeProviders={activeProviders} metric={metric} query={query} onPeriod={onPeriod} />}
     </section>
   )
 }
 
-function ModelTable({ buckets, values, metric, onModel }: {
+export function ModelBreakdownTable({ buckets, values, metric, onModel }: {
   buckets: readonly UsageBucket[]; values: UsageFigures; metric: UsageMetric; onModel: (model: UsageModel) => void
 }) {
   const [sort, setSort] = useState<Sort>({ key: metric, direction: 'descending' })
@@ -116,8 +123,9 @@ export function timeBreakdown(buckets: readonly UsageBucket[], hourly: boolean) 
     }))
 }
 
-function TimeTable({ buckets, activeProviders, metric, query }: {
-  buckets: readonly UsageBucket[]; activeProviders: readonly UsageProviderKind[]; metric: UsageMetric; query: UsageSummaryInput
+export function TimeTable({ buckets, activeProviders, metric, query, onPeriod }: {
+  buckets: readonly UsageBucket[]; activeProviders: readonly UsageProviderKind[]; metric: UsageMetric
+  query: UsageSummaryInput; onPeriod: (period: UsagePeriod) => void
 }) {
   const hourly = query.resolution === 'hour'
   const timeLabel = hourly ? '小时' : '天'
@@ -139,9 +147,12 @@ function TimeTable({ buckets, activeProviders, metric, query }: {
         <tbody>
           {rows.length === 0 ? <tr><td colSpan={activeProviders.length + 3} className="empty-cell">这段时间暂无用量</td></tr> :
             rows.map(({ period, values, byProvider }) => (
-              <tr key={period}>
+              <tr className="model-row" key={period}>
                 <th scope="row" title={hourly ? hourDetail.format(new Date(period)) : undefined}>
-                  <time dateTime={period}>{(hourly ? hourFormat : usageDayFormat).format(new Date(period))}</time>
+                  <button type="button" className="model-row-button period-row-button" aria-haspopup="dialog"
+                    onClick={() => onPeriod(hourly ? { kind: 'hour', hourStart: period } : { kind: 'day', day: period })}>
+                    <time dateTime={period}>{(hourly ? hourFormat : usageDayFormat).format(new Date(period))}</time>
+                  </button>
                 </th>
                 {activeProviders.map((provider) => {
                   const value = byProvider.get(provider)

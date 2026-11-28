@@ -1,7 +1,14 @@
-import type { RateMultiplier, UsageCategoryCost } from "../../shared/types";
+import type { RateMultiplier } from "../../shared/types";
 import { normalizeMultipliers } from "../../shared/pricingMultipliers";
 
-export type TokenRates = UsageCategoryCost & { cacheWrite1h: number };
+/** Cache prices are optional: only a declared upstream value is carried through. */
+export interface TokenRates {
+  input: number;
+  output: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  cacheWrite1h?: number;
+}
 export type ModelRate = {
   readonly standard: TokenRates;
   readonly tiers: readonly { threshold: number; rates: { standard: TokenRates } }[];
@@ -20,18 +27,18 @@ type CacheShape = { read?: unknown; write?: unknown; explicit?: unknown };
 
 function baseRates(input: number, output: number, cache?: CacheShape): TokenRates {
   const explicit = object(cache?.explicit) as CacheShape | undefined;
-  const read = amount(cache?.read) ?? amount(explicit?.read) ?? input;
+  const read = amount(cache?.read) ?? amount(explicit?.read);
   const write = cache?.write ?? explicit?.write;
   const scalar = amount(write);
   const writeRow = object(write);
-  const short = scalar ?? amount(writeRow?.["5m"]) ?? amount(writeRow?.["30m"]) ?? input;
+  const short = scalar ?? amount(writeRow?.["5m"]) ?? amount(writeRow?.["30m"]);
   const long = scalar ?? amount(writeRow?.["1h"]) ?? amount(writeRow?.["12h"]) ?? short;
   return {
     input: input / 1e6,
     output: output / 1e6,
-    cacheRead: read / 1e6,
-    cacheWrite: short / 1e6,
-    cacheWrite1h: long / 1e6,
+    ...(read === undefined ? {} : { cacheRead: read / 1e6 }),
+    ...(short === undefined ? {} : { cacheWrite: short / 1e6 }),
+    ...(long === undefined ? {} : { cacheWrite1h: long / 1e6 }),
   };
 }
 

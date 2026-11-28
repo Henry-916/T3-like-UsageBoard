@@ -2,6 +2,8 @@ import { z } from 'zod'
 import { providerSchema } from './types'
 import type { UsageProviderKind } from './types'
 
+export const accountProviderOrder = ['codex', 'claude', 'opencode', 'antigravity'] as const
+
 export interface LimitWindow {
   id: string
   kind: 'session' | 'weekly' | 'monthly' | 'other'

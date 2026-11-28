@@ -44,8 +44,8 @@ function extractedCost(rate: ModelRate): ExtractedCost {
   return {
     input: perMillion(rate.standard.input),
     output: perMillion(rate.standard.output),
-    cacheRead: perMillion(rate.standard.cacheRead),
-    cacheWrite: perMillion(rate.standard.cacheWrite),
+    ...(rate.standard.cacheRead === undefined ? {} : { cacheRead: perMillion(rate.standard.cacheRead) }),
+    ...(rate.standard.cacheWrite === undefined ? {} : { cacheWrite: perMillion(rate.standard.cacheWrite) }),
     ...(multipliers.length ? { multipliers } : {}),
   };
 }

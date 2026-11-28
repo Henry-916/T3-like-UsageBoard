@@ -1,0 +1,503 @@
+import { createElement, isValidElement, type ReactElement, type ReactNode } from 'react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { TimeTable, type UsagePeriod } from '../src/renderer/components/BreakdownTable'
+import { UsageDialog } from '../src/renderer/components/UsageDialog'
+import {
+  dayHourlyQuery, localDayStart, periodTitle, UsagePeriodDialog
+} from '../src/renderer/components/UsagePeriodDialog'
+import { UsageModelDialog } from '../src/renderer/components/UsageModelDialog'
+import { buildUsageChartColumns, UsageProviderChart } from '../src/renderer/components/UsageProviderChart'
+import { useUsageData } from '../src/renderer/hooks/useUsageData'
+import { aggregateUsage } from '../src/main/usage/aggregation'
+import {
+  EMPTY_TOTALS, type UsageBucket, type UsageProviderKind, type UsageRecord, type UsageSummary,
+  type UsageSummaryInput
+} from '../src/shared/types'
+
+// No DOM environment is installed: run component functions directly and commit
+// hook slots between renders, as the renderer would.
+vi.mock('react', async (importOriginal) => ({
+  ...await importOriginal<typeof import('react')>(),
+  useState: <T,>(initial: T) => {
+    const slot = useSlot(() => ({ value: initial }))
+    return [slot.value, (next: T | ((value: T) => T)) => {
+      slot.value = typeof next === 'function' ? (next as (value: T) => T)(slot.value) : next
+    }]
+  },
+  useRef: <T,>(current: T) => useSlot(() => ({ current })),
+  useId: () => `test-${cursor++}`,
+  useCallback: <T,>(callback: T, deps: readonly unknown[]) => {
+    const slot = useSlot(() => ({ value: callback, deps }))
+    if (depsChanged(slot.deps, deps)) {
+      slot.value = callback
+      slot.deps = deps
+    }
+    return slot.value
+  },
+  useEffectEvent: <T extends (...args: any[]) => any>(callback: T) => {
+    const callbackSlot = useSlot(() => ({ current: callback }))
+    callbackSlot.current = callback
+    const fnSlot = useSlot(() => ({ fn: (...args: any[]) => callbackSlot.current(...args) }))
+    return fnSlot.fn as T
+  },
+  useMemo: <T,>(compute: () => T, deps: readonly unknown[]) => {
+    const slot = useSlot(() => ({ value: compute(), deps }))
+    if (depsChanged(slot.deps, deps)) {
+      slot.value = compute()
+      slot.deps = deps
+    }
+    return slot.value
+  },
+  useEffect: (effect: () => void, deps: readonly unknown[]) => queueEffect(effects, effect, deps),
+  useLayoutEffect: (effect: () => void, deps: readonly unknown[]) => queueEffect(layoutEffects, effect, deps)
+}))
+
+let cursor = 0
+const slots: unknown[] = []
+const effects: (() => void)[] = []
+const layoutEffects: (() => void)[] = []
+
+function useSlot<T>(init: () => T): T {
+  const index = cursor++
+  if (!(index in slots)) slots[index] = init()
+  return slots[index] as T
+}
+
+function depsChanged(previous: readonly unknown[], next: readonly unknown[]) {
+  return next.length !== previous.length || next.some((dep, index) => !Object.is(dep, previous[index]))
+}
+
+function queueEffect(queue: (() => void)[], effect: () => void, deps: readonly unknown[]) {
+  const slot = useSlot(() => ({ deps: undefined as readonly unknown[] | undefined }))
+  if (!slot.deps || depsChanged(slot.deps, deps)) {
+    slot.deps = deps
+    queue.push(effect)
+  }
+}
+
+type TestProps = {
+  children?: ReactNode
+  className?: string
+  type?: string
+  title?: string
+  subtitle?: ReactNode
+  disabled?: boolean
+  wide?: boolean
+  busy?: boolean
+  period?: unknown
+  label?: string
+  headerActions?: ReactNode
+  buckets?: readonly UsageBucket[]
+  query?: UsageSummaryInput
+  metric?: string
+  onBack?: () => void
+  onClose?: () => void
+  onClick?: () => void
+  onRefresh?: () => Promise<void> | void
+  onSelectModel?: (model: unknown) => void
+  onCancel?: (event: { preventDefault: () => void }) => void
+  'aria-label'?: string
+  'aria-haspopup'?: string
+  'aria-busy'?: boolean
+}
+
+function elements(node: ReactNode): ReactElement<TestProps>[] {
+  if (Array.isArray(node)) return node.flatMap(elements)
+  if (!isValidElement<TestProps>(node)) return []
+  return [node, ...elements(node.props.children)]
+}
+
+function renderView(view: () => ReactNode): ReactElement<TestProps>[] {
+  cursor = 0
+  const nodes = elements(view())
+  layoutEffects.splice(0).forEach((effect) => effect())
+  effects.splice(0).forEach((effect) => effect())
+  return nodes
+}
+
+function renderHook<T>(hook: () => T): T {
+  cursor = 0
+  const result = hook()
+  layoutEffects.splice(0).forEach((effect) => effect())
+  effects.splice(0).forEach((effect) => effect())
+  return result
+}
+
+function byClass(nodes: ReactElement<TestProps>[], name: string) {
+  return nodes.find(({ props }) => typeof props.className === 'string' && props.className.split(' ').includes(name))
+}
+
+function byType(nodes: ReactElement<TestProps>[], type: unknown) {
+  return nodes.find((node) => node.type === type)
+}
+
+function stubWindow(getSummary?: (query: UsageSummaryInput, refresh?: boolean) => Promise<UsageSummary>) {
+  const listeners: ((event: KeyboardEvent) => void)[] = []
+  let requestRefresh: (() => void) | undefined
+  const windowStub = {
+    innerWidth: 1280, innerHeight: 800,
+    usageApi: {
+      getSummary: getSummary ?? vi.fn(),
+      onRefreshRequested: vi.fn((listener: () => void) => {
+        requestRefresh = listener
+        return () => { if (requestRefresh === listener) requestRefresh = undefined }
+      })
+    },
+    addEventListener: vi.fn((type: string, listener: (event: KeyboardEvent) => void) => {
+      if (type === 'keydown') listeners.push(listener)
+    }),
+    removeEventListener: vi.fn()
+  }
+  vi.stubGlobal('window', windowStub)
+  vi.stubGlobal('HTMLElement', class {})
+  return {
+    getSummary: windowStub.usageApi.getSummary,
+    listeners,
+    requestRefresh: () => requestRefresh?.()
+  }
+}
+
+afterEach(() => {
+  slots.length = 0
+  effects.length = 0
+  layoutEffects.length = 0
+  vi.unstubAllGlobals()
+})
+
+const bucket = (patch: Partial<UsageBucket> = {}): UsageBucket => ({
+  day: '2026-11-28', provider: 'codex', model: 'gpt-5', costUsd: 1, cacheSavingsUsd: 0,
+  costSource: 'modelPriced',
+  totals: { ...EMPTY_TOTALS, uncachedInputTokens: 1000, cachedInputTokens: 500, outputTokens: 500 },
+  unpricedRecords: 0, records: 1, sessions: 1,
+  categoryCostUsd: { input: 0.25, cacheRead: 0.25, cacheWrite: 0.25, output: 0.25 },
+  ...patch
+})
+
+function summary(buckets: UsageBucket[]): UsageSummary {
+  return {
+    readAt: '2026-11-28T08:00:00.000Z', timeZone: 'Asia/Shanghai',
+    sinceDay: '2026-11-20', untilDay: '2026-11-28', scanDurationMs: 1, buckets,
+    modelPrices: {}, pricing: { status: 'fresh', source: 'test', fetchedAt: null, knownModels: 1 },
+    sources: [{ provider: 'codex', status: 'ok', distinctSessions: 1, scannedFiles: 0, skippedFiles: 0 }]
+  }
+}
+
+const dayQuery: UsageSummaryInput = {
+  sinceDay: '2026-11-20', untilDay: '2026-11-28', timeZone: 'Asia/Shanghai'
+}
+
+describe('usage period titles and local day bounds', () => {
+  it('formats an hour inside one local day and across local midnight', () => {
+    expect(periodTitle({ kind: 'hour', hourStart: '2026-11-28T06:53:00.000Z' }, 'Asia/Shanghai'))
+      .toBe('11月28日 14:53–15:53')
+    expect(periodTitle({ kind: 'hour', hourStart: '2026-11-27T15:53:00.000Z' }, 'Asia/Shanghai'))
+      .toBe('11月27日 23:53 – 11月28日 00:53')
+    expect(periodTitle({ kind: 'day', day: '2026-11-28' }, 'Asia/Shanghai')).toBe('2026年11月28日')
+  })
+
+  it('resolves exact local midnights for 23h/25h days', () => {
+    expect(localDayStart('2026-11-28', 'Asia/Shanghai')).toBe(Date.parse('2026-11-27T16:00:00.000Z'))
+    expect(localDayStart('2026-03-08', 'America/New_York')).toBe(Date.parse('2026-03-08T05:00:00.000Z'))
+    expect(localDayStart('2026-11-01', 'America/New_York')).toBe(Date.parse('2026-11-01T04:00:00.000Z'))
+    // Santiago skips local midnight on 2026-09-06: the day starts at 01:00 -03.
+    expect(localDayStart('2026-09-06', 'America/Santiago')).toBe(Date.parse('2026-09-06T04:00:00.000Z'))
+    expect(dayHourlyQuery('2026-11-28', 'Asia/Shanghai')).toEqual({
+      sinceDay: '2026-11-28', untilDay: '2026-11-28', timeZone: 'Asia/Shanghai', resolution: 'hour',
+      sinceTime: '2026-11-27T16:00:00.000Z', untilTime: '2026-11-28T16:00:00.000Z'
+    })
+  })
+})
+
+describe('period rows open the dialog', () => {
+  const hourlyQuery: UsageSummaryInput = {
+    sinceDay: '2026-11-27', untilDay: '2026-11-28', timeZone: 'Asia/Shanghai', resolution: 'hour',
+    sinceTime: '2026-11-27T06:53:00.000Z', untilTime: '2026-11-28T06:53:00.000Z'
+  }
+
+  it('makes an hour row a whole-row dialog trigger with the hour payload', () => {
+    const onPeriod = vi.fn()
+    const nodes = renderView(() => TimeTable({
+      buckets: [bucket({ hourStart: '2026-11-28T06:53:00.000Z' })],
+      activeProviders: ['codex'], metric: 'cost', query: hourlyQuery, onPeriod
+    }))
+    const row = nodes.find(({ type, props }) => type === 'tr' && props.className === 'model-row')!
+    expect(row.props.className).toBe('model-row')
+    const button = byClass(nodes, 'period-row-button')!
+    expect(button.type).toBe('button')
+    expect(button.props.className).toBe('model-row-button period-row-button')
+    expect(button.props['aria-haspopup']).toBe('dialog')
+    button.props.onClick!()
+    expect(onPeriod).toHaveBeenCalledWith({ kind: 'hour', hourStart: '2026-11-28T06:53:00.000Z' })
+  })
+
+  it('makes a day row a whole-row dialog trigger with the day payload', () => {
+    const onPeriod = vi.fn()
+    const nodes = renderView(() => TimeTable({
+      buckets: [bucket()], activeProviders: ['codex'], metric: 'cost', query: dayQuery, onPeriod
+    }))
+    byClass(nodes, 'period-row-button')!.props.onClick!()
+    expect(onPeriod).toHaveBeenCalledWith({ kind: 'day', day: '2026-11-28' })
+  })
+})
+
+describe('UsagePeriodDialog hour detail', () => {
+  const period: UsagePeriod = { kind: 'hour', hourStart: '2026-11-28T06:53:00.000Z' }
+  const hourlyQuery: UsageSummaryInput = {
+    sinceDay: '2026-11-27', untilDay: '2026-11-28', timeZone: 'Asia/Shanghai', resolution: 'hour',
+    sinceTime: '2026-11-27T06:53:00.000Z', untilTime: '2026-11-28T06:53:00.000Z'
+  }
+  const hourData = summary([
+    bucket({ hourStart: '2026-11-28T06:53:00.000Z' }),
+    bucket({ hourStart: '2026-11-28T05:53:00.000Z', costUsd: 1 })
+  ])
+
+  function mount(metric: 'cost' | 'tokens', data = hourData,
+    onRefresh = vi.fn().mockResolvedValue(undefined)) {
+    const props = {
+      period, summary: data, query: hourlyQuery, metric,
+      hiddenProviders: new Set<UsageProviderKind>(), onRefresh, onSelectModel: vi.fn(), onClose: vi.fn()
+    }
+    const { getSummary, listeners } = stubWindow()
+    const nodes = renderView(() => UsagePeriodDialog(props))
+    return { nodes, getSummary, listeners, onRefresh }
+  }
+
+  it('shows the title, cost share, four stats and the hour model table without a chart', () => {
+    const { nodes, getSummary } = mount('cost')
+    const dialog = byType(nodes, UsageDialog)!
+    expect(dialog.props.title).toBe('11月28日 14:53–15:53')
+    expect(dialog.props.subtitle).toBe('占费用的 50.0%')
+    expect(dialog.props.wide).toBe(true)
+    expect(getSummary).not.toHaveBeenCalled()
+    expect(nodes.some(({ type }) => type === UsageProviderChart)).toBe(false)
+    expect(nodes.filter(({ type }) => type === 'dd').map(({ props }) => props.children))
+      .toEqual(['US$1.00', '2K', 'US$500.00', '33.3%'])
+    expect(nodes.filter(({ props }) => props.label).map(({ props }) => props.label))
+      .toEqual(['按费用类型统计', '按 token 类型统计'])
+    const table = nodes.find(({ props }) => Array.isArray(props.buckets))!
+    expect(table.props.buckets).toHaveLength(1)
+    expect(table.props.metric).toBe('cost')
+  })
+
+  it('uses the token share while keeping both category bars for priced usage', () => {
+    const { nodes } = mount('tokens')
+    expect(byType(nodes, UsageDialog)!.props.subtitle).toBe('占 token 的 50.0%')
+    expect(nodes.filter(({ props }) => props.label).map(({ props }) => props.label))
+      .toEqual(['按费用类型统计', '按 token 类型统计'])
+  })
+
+  it('shows only the token bar and 未定价 when every record is unpriced', () => {
+    const unpriced = summary([bucket({
+      hourStart: '2026-11-28T06:53:00.000Z', costUsd: 0, costSource: 'unpriced',
+      unpricedRecords: 1, categoryCostUsd: undefined
+    })])
+    const { nodes } = mount('cost', unpriced)
+    expect(nodes.filter(({ props }) => props.label).map(({ props }) => props.label))
+      .toEqual(['按 token 类型统计'])
+    expect(nodes.filter(({ type }) => type === 'dd').map(({ props }) => props.children)[0]).toBe('未定价')
+  })
+
+  it('refreshes from the header button and the R key without overlapping', async () => {
+    const { nodes, listeners, onRefresh } = mount('cost')
+    const dialog = byType(nodes, UsageDialog)!
+    const refresh = elements(dialog.props.headerActions as ReactNode)
+      .find(({ props }) => props['aria-label'] === '刷新用量')!
+    expect(refresh.props.title).toBe('刷新用量 (R)')
+    refresh.props.onClick!()
+    expect(onRefresh).toHaveBeenCalledOnce()
+    await Promise.resolve()
+    const handler = listeners.at(-1)!
+    const preventDefault = vi.fn()
+    handler({ key: 'r', preventDefault, target: null } as unknown as KeyboardEvent)
+    expect(preventDefault).toHaveBeenCalledOnce()
+    expect(onRefresh).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('UsagePeriodDialog day detail', () => {
+  const period: UsagePeriod = { kind: 'day', day: '2026-11-28' }
+  const data = summary([
+    bucket({ provider: 'codex' }),
+    bucket({ provider: 'claude', costUsd: 1 }),
+    bucket({ day: '2026-11-27', costUsd: 1 })
+  ])
+  const hourly = { ...dayHourlyQuery('2026-11-28', 'Asia/Shanghai') }
+
+  it('fetches the exact local day hourly snapshot and renders the 24-hour chart', async () => {
+    const daySummary = summary([
+      bucket({ day: '2026-11-28', hourStart: '2026-11-27T16:30:00.000Z' }),
+      bucket({ day: '2026-11-28', hourStart: '2026-11-28T05:00:00.000Z', provider: 'claude' })
+    ])
+    const getSummary = vi.fn().mockResolvedValue(daySummary)
+    stubWindow(getSummary)
+    const props = {
+      period, summary: data, query: dayQuery, metric: 'cost' as const,
+      hiddenProviders: new Set<UsageProviderKind>(['claude']), onRefresh: vi.fn().mockResolvedValue(undefined),
+      onSelectModel: vi.fn(), onClose: vi.fn()
+    }
+    let nodes = renderView(() => UsagePeriodDialog(props))
+    expect(byType(nodes, UsageDialog)!.props.title).toBe('2026年11月28日')
+    expect(byType(nodes, UsageDialog)!.props.subtitle).toBe('占费用的 50.0%')
+    expect(getSummary).toHaveBeenCalledWith(hourly)
+    expect(byClass(nodes, 'skeleton-chart')).toBeTruthy()
+    expect(nodes.some(({ type }) => type === UsageProviderChart)).toBe(false)
+
+    await Promise.resolve()
+    nodes = renderView(() => UsagePeriodDialog(props))
+    expect(byClass(nodes, 'skeleton-chart')).toBeUndefined()
+    const chart = byType(nodes, UsageProviderChart)!
+    expect(chart.props.query).toEqual(hourly)
+    expect(chart.props.metric).toBe('cost')
+    expect(chart.props.buckets).toHaveLength(1)
+    expect(chart.props.buckets![0]!.provider).toBe('codex')
+    expect(nodes.filter(({ type }) => type === 'h3').map(({ props }) => props.children))
+      .toContain('每小时费用')
+    expect(nodes.some(({ type, props }) => type === 'h3' && props.children === '模型明细')).toBe(true)
+  })
+
+  it('re-queries the day when the parent summary identity changes', async () => {
+    const first = summary([bucket({ day: '2026-11-28', hourStart: '2026-11-27T16:30:00.000Z' })])
+    const second = summary([bucket({ day: '2026-11-28', hourStart: '2026-11-28T01:00:00.000Z', costUsd: 5 })])
+    const getSummary = vi.fn()
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(second)
+    stubWindow(getSummary)
+    const base = {
+      period, query: dayQuery, metric: 'cost' as const,
+      hiddenProviders: new Set<never>(), onRefresh: vi.fn().mockResolvedValue(undefined),
+      onSelectModel: vi.fn(), onClose: vi.fn()
+    }
+    let nodes = renderView(() => UsagePeriodDialog({ ...base, summary: data }))
+    await Promise.resolve()
+    nodes = renderView(() => UsagePeriodDialog({ ...base, summary: data }))
+    expect(byType(nodes, UsageProviderChart)!.props.buckets).toHaveLength(1)
+
+    const refreshed = summary([...data.buckets])
+    nodes = renderView(() => UsagePeriodDialog({ ...base, summary: refreshed }))
+    expect(getSummary).toHaveBeenCalledTimes(2)
+    await Promise.resolve()
+    nodes = renderView(() => UsagePeriodDialog({ ...base, summary: refreshed }))
+    expect(byType(nodes, UsageProviderChart)!.props.buckets![0]!.costUsd).toBe(5)
+  })
+})
+
+describe('UsageDialog back-step and close distinction', () => {
+  const body = createElement('p', null, 'body')
+
+  it('steps back on Escape and on the back button, and closes only with the X', () => {
+    const onBack = vi.fn()
+    const onClose = vi.fn()
+    let nodes = renderView(() => UsageDialog({ title: '时段', onBack, onClose, children: body }))
+    const dialog = byType(nodes, 'dialog')!
+    const back = byClass(nodes, 'dialog-back')!
+    expect(back.props['aria-label']).toBe('返回上一层')
+    expect(back.props.title).toBe('返回 (Esc)')
+    expect(byClass(nodes, 'dialog-close')!.props.title).toBe('关闭')
+    back.props.onClick!()
+    expect(onBack).toHaveBeenCalledOnce()
+    expect(onClose).not.toHaveBeenCalled()
+
+    dialog.props.onCancel!({ preventDefault: vi.fn() })
+    expect(onBack).toHaveBeenCalledTimes(2)
+    expect(onClose).not.toHaveBeenCalled()
+
+    byClass(nodes, 'dialog-close')!.props.onClick!()
+    expect(onClose).toHaveBeenCalledOnce()
+  })
+
+  it('ignores Escape while busy and falls back to closing without a back step', () => {
+    const onBack = vi.fn()
+    const onClose = vi.fn()
+    let nodes = renderView(() => UsageDialog({ title: '时段', onBack, onClose, busy: true, children: body }))
+    byType(nodes, 'dialog')!.props.onCancel!({ preventDefault: vi.fn() })
+    expect(onBack).not.toHaveBeenCalled()
+    expect(onClose).not.toHaveBeenCalled()
+
+    nodes = renderView(() => UsageDialog({ title: '模型', onClose, children: body }))
+    expect(byClass(nodes, 'dialog-back')).toBeUndefined()
+    expect(byClass(nodes, 'dialog-close')!.props.title).toBe('关闭 (Esc)')
+    byType(nodes, 'dialog')!.props.onCancel!({ preventDefault: vi.fn() })
+    expect(onClose).toHaveBeenCalledOnce()
+  })
+})
+
+describe('model detail back wiring', () => {
+  it('passes onBack through to UsageDialog so Escape returns to the period', () => {
+    stubWindow()
+    const onBack = vi.fn()
+    const onClose = vi.fn()
+    const nodes = renderView(() => UsageModelDialog({
+      model: { provider: 'codex', model: 'gpt-5' }, buckets: [bucket()], query: dayQuery, metric: 'cost',
+      hiddenProviders: new Set<never>(), onRefresh: vi.fn(), onPrice: vi.fn(), onBack, onClose
+    }))
+    const dialog = byType(nodes, UsageDialog)!
+    expect(dialog.props.onBack).toBe(onBack)
+    expect(dialog.props.onClose).toBe(onClose)
+  })
+})
+
+describe('useUsageData period refresh', () => {
+  it('keeps the rolling hour anchor, forces the scan once, and ignores reentry', async () => {
+    const data = summary([bucket()])
+    const getSummary = vi.fn().mockResolvedValue(data)
+    stubWindow(getSummary)
+    renderHook(() => useUsageData('24h'))
+    await Promise.resolve()
+    const hook = renderHook(() => useUsageData('24h'))
+    const firstQuery = getSummary.mock.calls[0]![0] as UsageSummaryInput
+    expect(firstQuery.resolution).toBe('hour')
+    expect(getSummary.mock.calls[0]![1]).toBeUndefined()
+
+    const task = hook.refreshPeriod()
+    void hook.refreshPeriod()
+    expect(getSummary).toHaveBeenCalledTimes(2)
+    expect(getSummary.mock.calls[1]![0]).toEqual(firstQuery)
+    expect(getSummary.mock.calls[1]![1]).toBe(true)
+    await task
+    await Promise.resolve()
+    renderHook(() => useUsageData('24h'))
+  })
+
+  it('reads the latest preserveHourlyAnchor flag for external refresh requests', async () => {
+    const data = summary([bucket()])
+    const getSummary = vi.fn().mockResolvedValue(data)
+    const channel = stubWindow(getSummary)
+    renderHook(() => useUsageData('24h', false))
+    await Promise.resolve()
+    // The flag turns on after subscribing, as when a period modal opens.
+    renderHook(() => useUsageData('24h', true))
+    const firstQuery = getSummary.mock.calls[0]![0] as UsageSummaryInput
+    channel.requestRefresh()
+    expect(getSummary).toHaveBeenCalledTimes(2)
+    expect(getSummary.mock.calls[1]![0]).toEqual(firstQuery)
+    expect(getSummary.mock.calls[1]![1]).toBe(true)
+    await Promise.resolve()
+  })
+})
+
+describe('day chart bins', () => {
+  const pricing = {
+    rates: new Map(), status: { status: 'unavailable', source: 'test', fetchedAt: null, knownModels: 0 }
+  } as const
+  const record = (timestamp: string): UsageRecord => ({
+    provider: 'codex', model: 'test', timestampMs: Date.parse(timestamp), sessionId: 'test',
+    speed: 'standard', dedupeKey: null, reportedCostUsd: 0.01,
+    totals: { ...EMPTY_TOTALS, uncachedInputTokens: 10 }
+  })
+
+  it('keeps 24 / 23 / 25 columns aligned with the aggregation hour slots', () => {
+    const query = dayHourlyQuery('2026-11-28', 'Asia/Shanghai')
+    const buckets = aggregateUsage([record('2026-11-27T16:30:00.000Z'), record('2026-11-28T03:00:00.000Z')],
+      query, pricing, {})
+    const chart = buildUsageChartColumns(buckets, query, 'tokens')
+    expect(chart.columns).toHaveLength(24)
+    expect(buckets.map(({ hourStart }) => hourStart)).toEqual(
+      chart.columns.filter(({ total }) => total > 0).map(({ period }) => period)
+    )
+    expect(chart.columns[0]!.period).toBe('2026-11-27T16:00:00.000Z')
+    expect(buildUsageChartColumns([], dayHourlyQuery('2026-03-08', 'America/New_York'), 'cost').columns)
+      .toHaveLength(23)
+    expect(buildUsageChartColumns([], dayHourlyQuery('2026-11-01', 'America/New_York'), 'cost').columns)
+      .toHaveLength(25)
+  })
+})

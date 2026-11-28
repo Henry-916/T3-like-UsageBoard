@@ -126,20 +126,21 @@ describe("loadPricePresets", () => {
         inputCostPerMillionTokens: 0.28,
         outputCostPerMillionTokens: 0.42,
       });
-      expect(flash.cacheReadCostPerMillionTokens).toBe(0.28);
-      expect(flash.cacheWriteCostPerMillionTokens).toBe(0.28);
+      // The synthetic deepseek row declares no cache prices, so none are invented.
+      expect(flash.cacheReadCostPerMillionTokens).toBeUndefined();
+      expect(flash.cacheWriteCostPerMillionTokens).toBeUndefined();
 
       const gpt = presets.find(({ modelId }) => modelId === "openai/gpt-5")!;
       expect(gpt).toMatchObject({
         label: "openai/gpt-5",
         cacheReadCostPerMillionTokens: 0.125,
-        cacheWriteCostPerMillionTokens: 1.25,
       });
+      expect(gpt).not.toHaveProperty("cacheWriteCostPerMillionTokens");
 
       // The cache stores only the projected canonical ID, release metadata and rates.
       const cacheFile = await readFile(join(userData, "models-dev-cache.json"), "utf8");
       const cache = JSON.parse(cacheFile);
-      expect(cache.version).toBe(6);
+      expect(cache.version).toBe(7);
       expect(cache.adoption["deepseek/deepseek-v4.1-flash-1017"]).toBe(1);
       expect(cacheFile).not.toMatch(/Daybreak Red|SHOULD-NOT-BE-DECODED|SECRET-KEY|example\.invalid/);
       expect(cache.catalog.deepseek.models["deepseek-flash"].c).toBe("deepseek/deepseek-v4.1-flash-1017");;
@@ -190,7 +191,7 @@ describe("loadPricePresets", () => {
       expect(presets[0]?.multipliers).toHaveLength(1);
       expect(presets[0]?.multipliers?.[0]?.factor).toBe(2);
       const cache = JSON.parse(await readFile(join(userData, "models-dev-cache.json"), "utf8"));
-      expect(cache.version).toBe(6);
+      expect(cache.version).toBe(7);
     } finally {
       fetchMock.mockRestore();
     }
@@ -479,7 +480,7 @@ it("collects Tier A + Tier B channels, collapses regional copies, keeps price va
       expect(ids).not.toContain("openai/text-embedding-3");
 
       const cache = JSON.parse(await readFile(join(userData, "models-dev-cache.json"), "utf8"));
-      expect(cache.version).toBe(6);
+      expect(cache.version).toBe(7);
       expect(cache.adoption["deepseek/deepseek-hot"]).toBe(5);
     } finally {
       fetchMock.mockRestore();

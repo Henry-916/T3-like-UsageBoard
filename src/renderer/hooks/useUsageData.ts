@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react'
 import type { UsageProviderKind, UsageSummary, UsageSummaryInput } from '../../shared/types'
 import { makeUsageQuery, type UsageRange } from '../usagePresentation'
 
@@ -11,35 +11,45 @@ interface UsageData {
   failed: boolean
 }
 
-export function useUsageData(range: UsageRange) {
+/**
+ * @param preserveHourlyAnchor keep an open hourly period's exact bin anchor for
+ * external refresh requests (for example the app menu), so its hourStart keys
+ * do not move under the open period/model/prices stack.
+ */
+export function useUsageData(range: UsageRange, preserveHourlyAnchor = false) {
   const [data, setData] = useState<UsageData>({
     range, summary: null, query: null, pending: true, refreshing: false, failed: false
   })
   const sequence = useRef(0)
   const latest = useRef<{ range: UsageRange; query: UsageSummaryInput } | null>(null)
   const scanning = useRef<Promise<UsageSummary> | null>(null)
+  const forcing = useRef<Promise<void> | null>(null)
 
-  const read = useCallback(async (reason: 'range' | 'refresh' | 'pricing') => {
+  const read = useCallback(async (reason: 'range' | 'refresh' | 'pricing' | 'period') => {
     const id = ++sequence.current
     const keep = reason !== 'range'
-    const query = reason === 'pricing' && latest.current?.range === range
-      ? latest.current.query
+    const previous = latest.current?.range === range ? latest.current : null
+    // A period refresh must keep the exact rolling-hour anchor, otherwise every
+    // hourStart key would move and the open period would match no bucket.
+    const query = reason === 'pricing' || (reason === 'period' && previous?.query.resolution === 'hour')
+      ? previous?.query ?? makeUsageQuery(range)
       : makeUsageQuery(range)
+    const force = reason === 'refresh' || reason === 'period'
     latest.current = { range, query }
-    setData((previous) => ({
-      range, query: keep && previous.range === range ? previous.query : null,
-      summary: keep && previous.range === range ? previous.summary : null,
-      pending: true, refreshing: reason === 'refresh', failed: false
+    setData((current) => ({
+      range, query: keep && current.range === range ? current.query : null,
+      summary: keep && current.range === range ? current.summary : null,
+      pending: true, refreshing: force, failed: false
     }))
     let request: Promise<UsageSummary> | undefined
     try {
-      if (reason !== 'refresh' && scanning.current) {
+      if (!force && scanning.current) {
         // Use the completed scan snapshot, not the older snapshot returned by an overlapping cached query.
         await scanning.current.catch(() => undefined)
         if (id !== sequence.current) return
       }
-      request = window.usageApi.getSummary(query, reason === 'refresh' ? true : undefined)
-      if (reason === 'refresh') scanning.current = request
+      request = window.usageApi.getSummary(query, force ? true : undefined)
+      if (force) scanning.current = request
       const summary = await request
       if (id === sequence.current) setData({ range, summary, query, pending: false, refreshing: false, failed: false })
     } catch {
@@ -49,14 +59,32 @@ export function useUsageData(range: UsageRange) {
     }
   }, [range])
 
-  useEffect(() => {
-    void read('range')
-    const unsubscribe = window.usageApi.onRefreshRequested(() => void read('refresh'))
-    return () => { sequence.current++; unsubscribe() }
+  // Forced scans share one in-flight task so a double click cannot start a second scan.
+  const forced = useCallback(async (reason: 'refresh' | 'period') => {
+    if (forcing.current) return forcing.current
+    const task = read(reason)
+    forcing.current = task
+    try {
+      await task
+    } finally {
+      if (forcing.current === task) forcing.current = null
+    }
   }, [read])
 
-  const refresh = useCallback(() => void read('refresh'), [read])
-  const reprice = useCallback(() => void read('pricing'), [read])
+  const refresh = useCallback(() => forced('refresh'), [forced])
+  const refreshPeriod = useCallback(() => forced('period'), [forced])
+  const reprice = useCallback(() => read('pricing'), [read])
+
+  // Reads the freshest flag without resubscribing the external refresh channel.
+  const externalRefresh = useEffectEvent(() => {
+    void forced(preserveHourlyAnchor ? 'period' : 'refresh')
+  })
+
+  useEffect(() => {
+    void read('range')
+    const unsubscribe = window.usageApi.onRefreshRequested(externalRefresh)
+    return () => { sequence.current++; unsubscribe() }
+  }, [read])
 
   /**
    * Two-stage model refresh: one provider answers the dialog immediately, then
@@ -84,5 +112,5 @@ export function useUsageData(range: UsageRange) {
 
   return { ...(data.range === range ? data : {
     range, summary: null, query: null, pending: true, refreshing: false, failed: false
-  }), refresh, reprice, refreshProvider }
+  }), refresh, refreshPeriod, reprice, refreshProvider }
 }

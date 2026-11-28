@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   describeMultiplierRules, describePeakSchedules, multiplierFactor, normalizeMultipliers,
-  peakScheduleHeading, timeScheduleMultipliers, timeZoneOffsetMinutes
+  peakScheduleHeading, scaleTokenRates, timeScheduleMultipliers, timeZoneOffsetMinutes
 } from '../src/shared/pricingMultipliers'
 
 const deepseekRules = normalizeMultipliers([{
@@ -146,5 +146,13 @@ describe('pricing multipliers', () => {
     }])
     expect(multiplierFactor(rules, Date.parse('2026-11-27T00:00:00Z'))).toBe(1.25)
     expect(multiplierFactor(rules, Date.parse('2027-02-01T00:00:00Z'))).toBe(1)
+  })
+
+  it('scales only declared token rates and keeps a missing cache price missing', () => {
+    expect(scaleTokenRates({ input: 1, output: 2 }, 2)).toEqual({ input: 2, output: 4 })
+    expect(scaleTokenRates({ input: 1, output: 2, cacheRead: 0.5, cacheWrite: 3, cacheWrite1h: 6 }, 2))
+      .toEqual({ input: 2, output: 4, cacheRead: 1, cacheWrite: 6, cacheWrite1h: 12 })
+    const rates = { input: 1, output: 2, cacheRead: 0 }
+    expect(scaleTokenRates(rates, 1)).toBe(rates)
   })
 })
