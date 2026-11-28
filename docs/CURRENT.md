@@ -12,8 +12,8 @@
   1. **方案阶段（Antigravity）**：Henry 提需求，Antigravity 对照参考图与源码编写/累加方案（`docs/specs/NNN-vX.Y.Z-<slug>.md`），期间不直接修改业务代码；
   2. **执行阶段（GPT）**：Henry 确认开始执行方案后，交由 GPT 按定稿方案完成代码实现与单元测试；
   3. **独立验收与返工（Antigravity ↔ GPT）**：Antigravity 独立审阅代码并跑校验，发现问题则整理返工项交由 GPT 修正，直至验收通过；
-  4. **本地提交与打包实测（Antigravity → Henry）**：验收通过后先完成本地 `git commit`（暂不推送/打标），汇总提醒本次改动内容并构建 `dist/` Windows 双包供 Henry 实机验收；
-  5. **发布收口（Antigravity）**：Henry 实机验收确认 OK 后，执行 `git push` 推送代码、打 `vX.Y.Z` 标签并发布 GitHub Release。
+  4. **本地提交与实机验收（Antigravity → Henry）**：验收通过后仅完成本地 `git commit`（暂不推送、不打标、**不打包**），汇总提醒本次改动内容供 Henry 实机验收；
+  5. **打包与发布收口（Antigravity）**：待 Henry 实机验收确认定版发 Release 前，再执行 `pnpm package:win` 构建 `dist/` Windows 双包、`git push` 推送代码、打 `vX.Y.Z` 标签并发布 GitHub Release。
 
 ---
 
