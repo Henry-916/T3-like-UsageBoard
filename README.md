@@ -1,44 +1,128 @@
-# T3-like UsageBoard
+<div align="center">
+  <img src="resources/logo.svg" alt="T3-like UsageBoard" width="72" height="72" />
+  <h1>T3-like UsageBoard</h1>
+  <p>独立的 Windows 桌面 AI 用量与多账号实时额度看板，支持 <strong>Codex</strong>、<strong>Claude Code</strong>、<strong>OpenCode</strong> 与 <strong>Antigravity</strong>。</p>
+  <p>
+    <a href="https://github.com/Henry-916/T3-like-UsageBoard/releases/latest">
+      <img src="https://img.shields.io/github/v/release/Henry-916/T3-like-UsageBoard?style=flat-square&color=18181b" alt="Latest Release" />
+    </a>
+    <img src="https://img.shields.io/badge/platform-Windows%20x64-18181b?style=flat-square" alt="Windows x64" />
+    <a href="LICENSE">
+      <img src="https://img.shields.io/github/license/Henry-916/T3-like-UsageBoard?style=flat-square&color=18181b" alt="MIT License" />
+    </a>
+  </p>
+  <p><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
+</div>
 
-独立的 Windows 桌面用量看板，读取本机 Antigravity、OpenCode、Codex 和 Claude Code 的用量历史。
-界面与用量解析改编自 MIT 协议的 [T3 Code](https://github.com/pingdotgg/t3code)；本项目不是官方发行版。
+<p align="center">
+  <img src="docs/assets/preview-hero.png" alt="T3-like UsageBoard 主看板与托盘额度小面板预览" width="100%" />
+</p>
 
-## 开发
+## 项目定位
+
+界面风格、本地用量解析与多账号额度监控的基础设计改编自 MIT 协议开源项目 [T3 Code](https://github.com/pingdotgg/t3code)（本项目不是官方发行版）。
+
+如果你在 Windows 上日常同时使用 **Codex / Claude Code / OpenCode / Antigravity**，但不想为了看用量和额度专门开着整套 IDE，本项目把看板独立拆成了一个常驻系统托盘的轻量桌面工具，并补充了 Windows 桌面端与多账号日常工作流所需的扩展能力。
+
+### 独立桌面端与增量特性
+
+- **Windows 托盘常驻与实时额度小面板**：关闭窗口自动隐藏到托盘，支持开机自启；左键单击托盘贴边弹出 360px 紧凑小面板，直接看多账号余量、匀速消耗刻度、本地重置时刻与重置券数量，不用切主窗口。
+- **多账号一键快捷切号**：支持 **Codex** 与 **Antigravity** 在托盘小面板、主面板「账号」页及「账号管理」内一键切换当前激活账号（二次确认防误触、自动加密快照备份防 refresh token 互挤，并精准重启对应客户端而不误杀终端 CLI）。
+- **应用内隔离多账号登录**：除自动发现本机已登录账号外，还支持在应用内隔离登录更多账号（OAuth 链接自动复制、不强行拉起浏览器，OpenCode 支持输入 Go API Key），凭证经 Windows 原生 `safeStorage` 加密存储，不改动原机工具目录；Antigravity 支持通过本机 `agy` CLI 隔离自动续期。
+- **渠道隔离计价与峰谷单价预设**：按 `<provider>/<model>` 区分上游渠道；内置 `models.dev` 费率快照并后台热更，支持原厂价格预设与峰谷倍率开关，可只读热加载本机 `opencode.json` / `opencode.jsonc` 中的自定义单价；未知中转渠道统一标记为「未定价」而非盲目估算。
+- **原生简体中文体验**：全简体中文界面，随包内置思源宋体可变字体，消除不同 Windows 机器字体回退差异；提供安装版与便携版双通道，并支持通过 GitHub Releases 应用内检查与下载更新。
+
+### 继承自 T3 Code 的核心能力
+
+- **OLED 纯黑用量总览**：支持按 `过去 24 小时 / 7 天 / 30 天 / 90 天` 查看费用与 Token 趋势，按提供方筛选，按 `缓存读取 / 缓存创建 / 输入 / 输出` 四段拆解，以及按模型 / 按天明细与模型单价详情。
+- **四家多账号实时额度与重置券**：多账号横向对齐展示剩余百分比、匀速刻度、回血预期与倒计时，支持 Codex 重置券余量展示与二次确认兑换。
+
+---
+
+## 下载与使用
+
+前往 [**GitHub Releases**](https://github.com/Henry-916/T3-like-UsageBoard/releases/latest) 下载 Windows x64 构建：
+
+| 安装包 | 说明 |
+| --- | --- |
+| `*-setup-x64.exe` | **安装版（推荐）**：支持开机自启与应用内自动下载更新 |
+| `*-portable-x64.exe` | **便携版**：免安装直接运行，支持应用内检查并下载新版安装包 |
+
+> [!NOTE]
+> 两个构建目前均为**未签名**的个人开源版本，首次启动可能触发 Windows SmartScreen 提示，点击「更多信息 → 仍要运行」即可；如更偏好自行验证，可直接拉取源码本地构建。
+
+### 常用交互与快捷键
+
+- **系统托盘**：左键单击打开/收起实时额度小面板；右键菜单可打开主面板、开启「开机自启」、检查更新或退出。
+- **窗口快捷键**：`C` 费用 / `T` Token / `A` 账号，`Ctrl+Shift+1` 至 `4` 切时间范围，`R` 刷新，`Esc` 关闭弹层或隐藏到托盘。
+
+---
+
+## 更多界面预览
+
+<p align="center">
+  <img src="docs/assets/preview-accounts.png" alt="账号实时额度页预览" width="88%" />
+</p>
+
+> 以上截图均使用虚构演示数据生成。
+
+---
+
+## 隐私与安全
+
+- **无自有后端**：应用完全在本地运行，不会上传你的对话正文、用量日志、账号邮箱或 API Key。
+- **仅发起必要官方请求**：对外网络请求仅包括向对应提供方官方接口查询实时额度、从 `models.dev` 拉取公开定价表，以及从 GitHub Releases 检查更新。
+- **凭证本机加密**：应用内登录或手动导入的凭证使用 Windows 本机 `safeStorage` 加密存储于 `%APPDATA%\t3-like-usageboard`，读取 `opencode.json` 仅投影模型单价字段，不读取或缓存任何密钥。
+- **Codex 重置券防误触**：兑换操作默认聚焦「取消」，需二次确认才会执行（消耗后无法撤销）。
+
+---
+
+## 常见问题
+
+<details>
+<summary><strong>为什么部分模型显示「未定价」？</strong></summary>
+
+对于未知或私有中转前缀的模型，看板不会套用其他渠道价格盲目估算，而是直接标记为「未定价」。你可以在右上角设置 →「自定义模型价格」中直接选择对应原厂预设，或手填单价。
+</details>
+
+<details>
+<summary><strong>Antigravity 账号提示缺少 agy CLI 怎么办？</strong></summary>
+
+Antigravity 桌面端登录令牌约每小时过期，需通过官方 `agy` CLI 刷新。安装官方 [Antigravity CLI](https://antigravity.google/product/antigravity-cli) 后，看板会在隔离临时目录中自动调用其完成续期，不修改原机配置。
+</details>
+
+<details>
+<summary><strong>支持 macOS 或 Linux 吗？</strong></summary>
+
+当前版本专注 Windows x64 的桌面窗口、系统托盘与本地凭证加密体验，暂未提供 macOS / Linux 构建。
+</details>
+
+---
+
+<details>
+<summary><strong>从源码构建与本地开发</strong></summary>
+
+环境要求：Windows 10/11 x64、Node.js 24+、pnpm。
 
 ```powershell
 pnpm install
 pnpm dev
 ```
 
-关闭按钮会把窗口隐藏到托盘。单击托盘图标打开额度小面板；右键菜单可显示主面板或退出。
-
-快捷键：`C` / `T` / `A` 切页，`Ctrl+Shift+1` 至 `4` 切时间范围，`R` 刷新，`Esc` 关闭弹层或隐藏窗口。右键托盘可开启「开机自启」，下次登录 Windows 时应用会在托盘启动。
+校验与打包：
 
 ```powershell
 pnpm typecheck
 pnpm test
 pnpm build
-```
-
-## Windows 打包
-
-```powershell
 pnpm package:win
 ```
 
-`dist/` 中的 `*-setup-x64.exe` 是安装包，`*-portable-x64.exe` 可直接运行。两个版本都是未签名的 Windows x64 构建。
+`pnpm package:win` 会在 `dist/` 生成 `*-setup-x64.exe` 与 `*-portable-x64.exe`。
 
-旧用户升级前先从托盘退出 Usage Dashboard。新版首次启动会把旧配置和加密相关的 `Local State` 复制到 `%APPDATA%\t3-like-usageboard`，保留旧目录。
+#### 本机扫描冒烟验证
 
-维护本工作区和会话索引时，可先运行 `python -B scripts/ops/rename-workspace.py -DryRun`（需要 Python 3.12+）。正式改名仅在发版后手动执行：把脚本复制到工作区外，退出 Antigravity、OpenChamber 和 OpenCode，再在工作区外运行脚本副本，不带 `-DryRun`。会保留数据库备份和旧路径联接。
-
-## 实时额度
-
-额度需要提供方的有效本机登录或订阅。Antigravity 可通过已安装的 `agy` 自动续期，无法续期时才需要重新登录。手动导入的凭证用 Windows 本机加密存储；不会写回 T3 目录。Codex 重置券可从额度详情使用，确认后消耗一张，无法撤销。
-
-## 本机扫描验证
-
-按需运行以下命令验证本机过去 90 天的数据。它使用临时应用缓存，不修改数据源设置；输出是包含模型用量与费用的聚合 JSON，不含日志正文或凭证。
+验证本机过去 90 天的本地扫描结果（使用临时缓存，不修改数据源设置；输出仅含模型用量与费用聚合 JSON，不含日志正文或凭证）：
 
 ```powershell
 $env:USAGE_SMOKE_SUMMARY = Join-Path $env:TEMP 'usage-summary.json'
@@ -46,4 +130,14 @@ pnpm exec vitest run tests/usageService.test.ts
 Remove-Item Env:USAGE_SMOKE_SUMMARY
 ```
 
-许可见 [LICENSE](LICENSE) 和 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。当前架构与规范索引见 [docs/CURRENT.md](docs/CURRENT.md)，历次迭代工单归档于 `docs/specs/`。
+架构与历次规范记录见 [docs/CURRENT.md](docs/CURRENT.md)。
+
+</details>
+
+---
+
+## 致谢与许可
+
+- 界面与用量解析改编自 MIT 协议开源项目 [T3 Code](https://github.com/pingdotgg/t3code)，本项目为独立社区衍生版本，与 T3 官方无关。
+- 定价目录与费率数据来源：[models.dev](https://models.dev)。
+- 许可声明见 [LICENSE](LICENSE) 与 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)（含内置思源宋体的 OFL-1.1 许可）。
