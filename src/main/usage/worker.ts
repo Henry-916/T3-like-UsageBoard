@@ -31,6 +31,9 @@ port.on('message', async (message: UsageWorkerRequest | UsageWorkerMessage | Usa
   try {
     if (request.type === 'presets') {
       result = { id: request.id, presets: await service.getPricePresets() }
+    } else if (request.type === 'warmup') {
+      await service.warmup()
+      result = { id: request.id, warmed: true }
     } else {
       result = {
         id: request.id,
@@ -38,7 +41,8 @@ port.on('message', async (message: UsageWorkerRequest | UsageWorkerMessage | Usa
       }
     }
   } catch {
-    result = { id: request.id, error: request.type === 'presets' ? 'Unable to load price presets' : 'Unable to read usage summary' }
+    result = { id: request.id, error: request.type === 'presets' ? 'Unable to load price presets' :
+      request.type === 'warmup' ? 'Unable to prewarm usage scanner' : 'Unable to read usage summary' }
   }
   port.postMessage(result)
 })

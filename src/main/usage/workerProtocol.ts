@@ -9,6 +9,9 @@ export type UsageWorkerRequest = {
 } | {
   id: number
   type: 'presets'
+} | {
+  id: number
+  type: 'warmup'
 }
 
 /** Main-process answer to a worker catalog request (electron.net.fetch bridge). */
@@ -34,6 +37,9 @@ export type UsageWorkerMessage = {
 } | {
   id: number
   presets: PricePreset[]
+} | {
+  id: number
+  warmed: true
 } | {
   id: number
   error: string

@@ -51,6 +51,7 @@ export function createUsageClient(userData: string, bundledSnapshot: string) {
       pending.delete(result.id)
       if ('summary' in result) request?.resolve(result.summary)
       else if ('presets' in result) request?.resolve(result.presets)
+      else if ('warmed' in result) request?.resolve(undefined)
       else request?.reject(new Error(result.error))
     })
     const stopped = (): void => {
@@ -69,7 +70,7 @@ export function createUsageClient(userData: string, bundledSnapshot: string) {
     query: UsageSummaryInput
     refresh: boolean
     refreshProvider?: UsageProviderKind
-  } | { type: 'presets' }): Promise<T> {
+  } | { type: 'presets' } | { type: 'warmup' }): Promise<T> {
     worker ??= start()
     const instance = worker
     const message = { id: nextId++, ...payload } as UsageWorkerRequest
@@ -85,6 +86,9 @@ export function createUsageClient(userData: string, bundledSnapshot: string) {
   }
 
   return {
+    async warmup(): Promise<void> {
+      return send({ type: 'warmup' })
+    },
     getSummary(query: UsageSummaryInput, refresh = false, refreshProvider?: UsageProviderKind): Promise<UsageSummary> {
       return send({ type: 'summary', query, refresh, ...(refreshProvider ? { refreshProvider } : {}) })
     },

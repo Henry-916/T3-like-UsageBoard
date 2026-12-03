@@ -104,13 +104,20 @@ export interface UsagePriceContext {
   readonly opencodeUserRates?: RateTable;
 }
 
-interface ResolvedModelRate {
+export interface ResolvedModelRate {
   readonly rate: ModelRate;
   readonly explicit: boolean;
   readonly custom: boolean;
 }
 
-function resolveRate(
+/** Per-aggregation memo: provider+NUL+model -> rateModel -> resolution. */
+export type RateResolutionCache = Map<string, Map<string, ResolvedModelRate | null>>;
+
+function resolutionKey(record: PricedRecord): string {
+  return `${record.provider ?? ""}\u0000${keyFor(record.model)}`;
+}
+
+function resolveRateUncached(
   table: RateTable,
   record: PricedRecord,
   options?: UsagePriceContext
@@ -130,6 +137,27 @@ function resolveRate(
       lookupRate(table, record.model) ??
       (withoutSnapshotDate(key) !== key ? table.get(withoutSnapshotDate(key)) : undefined);
   return rate ? { rate, explicit: false, custom: false } : null;
+}
+
+function resolveRate(
+  table: RateTable,
+  record: PricedRecord,
+  options?: UsagePriceContext,
+  cache?: RateResolutionCache
+): ResolvedModelRate | null {
+  if (!cache) return resolveRateUncached(table, record, options);
+  const key = resolutionKey(record);
+  let group = cache.get(key);
+  if (!group) {
+    group = new Map();
+    cache.set(key, group);
+  }
+  const rateKey = record.rateModel ?? "";
+  const cached = group.get(rateKey);
+  if (cached !== undefined) return cached;
+  const resolved = resolveRateUncached(table, record, options);
+  group.set(rateKey, resolved);
+  return resolved;
 }
 
 /** One billing lookup shared with `priceUsage`; false means the record has no effective rate. */
@@ -158,10 +186,11 @@ function dateFactor(rules: readonly RateMultiplier[], timestampMs: number): numb
 export function describeRecordRate(
   table: RateTable,
   record: PricedRecord,
-  context?: RateTable | UsagePriceContext
+  context?: RateTable | UsagePriceContext,
+  cache?: RateResolutionCache
 ): UsageModelPrice | undefined {
   const options = context && "get" in context ? { overrides: context } : context;
-  const resolved = resolveRate(table, record, options);
+  const resolved = resolveRate(table, record, options, cache);
   if (!resolved) return undefined;
   const perMillion = (value: number): number => Number((value * 1e6).toPrecision(10));
   const factor = dateFactor(resolved.rate.multipliers, Date.now());
@@ -202,7 +231,12 @@ function categoryCosts(record: PricedRecord, rates: TokenRates): UsageCategoryCo
   };
 }
 
-export function priceUsage(table: RateTable, record: PricedRecord, context?: RateTable | UsagePriceContext): {
+export function priceUsage(
+  table: RateTable,
+  record: PricedRecord,
+  context?: RateTable | UsagePriceContext,
+  cache?: RateResolutionCache
+): {
   costUsd: number;
   costSource: UsageCostSource;
   categoryCostUsd: UsageCategoryCost | null;
@@ -210,7 +244,7 @@ export function priceUsage(table: RateTable, record: PricedRecord, context?: Rat
   cacheSavingsUsd: number;
 } {
   const options = context && "get" in context ? { overrides: context } : context;
-  const resolved = resolveRate(table, record, options);
+  const resolved = resolveRate(table, record, options, cache);
   const reported = resolved?.explicit ? null : amount(record.reportedCostUsd);
   if (!resolved) {
     // A provider total that cannot be split across token categories is not an estimate.

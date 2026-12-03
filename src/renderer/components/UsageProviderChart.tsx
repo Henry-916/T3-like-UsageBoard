@@ -184,11 +184,13 @@ export function UsageProviderChart({ buckets, query, metric }: Props) {
   const uid = useId()
   const plot = useRef<HTMLDivElement>(null)
   const tip = useRef<HTMLDivElement>(null)
-  const [hover, setHover] = useState<(Point & { period: string }) | null>(null)
+  const pointerRef = useRef<Point | null>(null)
+  const hoverPeriodRef = useRef<string | null>(null)
+  const [hoverPeriod, setHoverPeriod] = useState<string | null>(null)
   const [keyboard, setKeyboard] = useState<string | null>(null)
   const [focused, setFocused] = useState(false)
   const lastIndex = columns.length - 1
-  const selected = columns.findIndex(({ period }) => period === (hover?.period ?? keyboard))
+  const selected = columns.findIndex(({ period }) => period === (hoverPeriod ?? keyboard))
   const active = selected < 0 && focused ? lastIndex : selected
   const column = providers.length > 0 ? columns[active] : undefined
   const label = trendTitle(query, metric)
@@ -197,15 +199,6 @@ export function UsageProviderChart({ buckets, query, metric }: Props) {
   const axisIndices = [...new Set([0, ...(lastIndex > 2 ? [Math.floor(lastIndex / 2)] : []), lastIndex])].filter(i => columns[i])
   const activeX = x(active)
   const showTip = Boolean(column)
-
-  const trackPointer = (event: PointerEvent<HTMLDivElement>) => {
-    const box = event.currentTarget.getBoundingClientRect()
-    const x = Math.max(0, Math.min(box.width, event.clientX - box.left))
-    const y = Math.max(0, Math.min(box.height, event.clientY - box.top))
-    const index = Math.min(lastIndex, Math.max(0, Math.round((x / box.width) * lastIndex)))
-    const period = columns[index]?.period
-    setHover(period ? { x, y, period } : null)
-  }
 
   const placeTooltip = useCallback((pointer: Point | null, anchoredX: number) => {
     const plane = plot.current
@@ -218,20 +211,37 @@ export function UsageProviderChart({ buckets, query, metric }: Props) {
     tooltip.style.transform = `translate(${left}px, ${top}px)`
   }, [])
 
-  const coordinates = useRef({ hover, activeX })
+  const updateHoverPeriod = (period: string | null) => {
+    if (period === hoverPeriodRef.current) return
+    hoverPeriodRef.current = period
+    setHoverPeriod(period)
+  }
+  const clearPointer = () => {
+    pointerRef.current = null
+    updateHoverPeriod(null)
+  }
+  const trackPointer = (event: PointerEvent<HTMLDivElement>) => {
+    const box = event.currentTarget.getBoundingClientRect()
+    const x = Math.max(0, Math.min(box.width, event.clientX - box.left))
+    const y = Math.max(0, Math.min(box.height, event.clientY - box.top))
+    const index = Math.min(lastIndex, Math.max(0, Math.round((x / box.width) * lastIndex)))
+    const period = columns[index]?.period ?? null
+    pointerRef.current = period === null ? null : { x, y }
+    placeTooltip(pointerRef.current, activeX)
+    updateHoverPeriod(period)
+  }
+
+  const anchoredX = useRef(activeX)
   useLayoutEffect(() => {
-    coordinates.current = { hover, activeX }
-    placeTooltip(hover, activeX)
-  }, [activeX, column, hover, placeTooltip])
+    anchoredX.current = activeX
+    placeTooltip(pointerRef.current, activeX)
+  }, [activeX, column, hoverPeriod, placeTooltip])
   useLayoutEffect(() => {
     const plane = plot.current
     const tooltip = tip.current
     if (!showTip || !plane || !tooltip) return
     // The measured tooltip may change when narrow columns wrap or fonts load.
-    const observer = new ResizeObserver(() => {
-      const { hover, activeX } = coordinates.current
-      placeTooltip(hover, activeX)
-    })
+    const observer = new ResizeObserver(() => placeTooltip(pointerRef.current, anchoredX.current))
     observer.observe(plane)
     observer.observe(tooltip)
     return () => observer.disconnect()
@@ -249,7 +259,7 @@ export function UsageProviderChart({ buckets, query, metric }: Props) {
     if (typeof next !== 'number') return
     event.preventDefault()
     setFocused(true)
-    setHover(null)
+    clearPointer()
     setKeyboard(columns[next].period)
   }
 
@@ -268,12 +278,12 @@ export function UsageProviderChart({ buckets, query, metric }: Props) {
         aria-describedby={`${uid}-help`}
         tabIndex={0}
         onFocus={event => { if (event.currentTarget.matches(':focus-visible')) setFocused(true) }}
-        onBlur={() => { setFocused(false); setKeyboard(null); setHover(null) }}
+        onBlur={() => { setFocused(false); setKeyboard(null); clearPointer() }}
         onKeyDown={navigate}
         onPointerMove={event => { if (event.pointerType !== 'touch') trackPointer(event) }}
-        onPointerLeave={event => { if (event.pointerType !== 'touch') setHover(null) }}
+        onPointerLeave={event => { if (event.pointerType !== 'touch') clearPointer() }}
         onPointerDown={event => { if (event.pointerType === 'touch') trackPointer(event) }}
-        onPointerCancel={() => setHover(null)}
+        onPointerCancel={clearPointer}
       >
         <svg aria-hidden="true" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} preserveAspectRatio="none">
           <defs>
@@ -320,7 +330,7 @@ export function UsageProviderChart({ buckets, query, metric }: Props) {
         )}
         <span id={`${uid}-help`} className="sr-only">用左右方向键查看各时段用量。</span>
         <span className="sr-only" aria-live="polite" aria-atomic="true">
-          {focused && !hover && column && [
+          {focused && !hoverPeriod && column && [
             dateLabel,
             ...providers.map(({ id, name }) => `${name} ${amount(column.values[id])}`),
             `总计 ${amount(column.total)}`

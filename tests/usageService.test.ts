@@ -1,11 +1,94 @@
-import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
+import { existsSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { expect, test, vi } from 'vitest'
-import { createUsageService } from '../src/main/usage/service'
+import { createModelInventoryCache, createUsageService } from '../src/main/usage/service'
+import type { PricingResult } from '../src/main/usage/pricing'
 import { readConfig, writeConfig } from '../src/main/configStore'
 import { discoverAccounts } from '../src/main/accounts/discovery'
+import { EMPTY_TOTALS, type UsageProviderKind, type UsageRecord } from '../src/shared/types'
+
+/**
+ * Lets the stale-scan race test park the real Claude reader for the full scan
+ * after it has captured the older transcript content.
+ */
+const claudeGate = vi.hoisted(() => ({
+  armed: false,
+  onReached: undefined as (() => void) | undefined,
+  wait: undefined as (() => Promise<void>) | undefined,
+}))
+
+vi.mock('../src/main/usage/readers/claude', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/main/usage/readers/claude')>()
+  return {
+    ...actual,
+    async readClaudeFile(file: string, _cutoff?: number) {
+      const records = await actual.readClaudeFile(file)
+      if (!claudeGate.armed) return records
+      claudeGate.armed = false
+      claudeGate.onReached?.()
+      await claudeGate.wait?.()
+      return records
+    },
+  }
+})
+
+const shardPath = (userData: string, provider: UsageProviderKind) =>
+  join(userData, `scan-cache-${provider}.json`)
+
+function shardRecords(files: Record<string, { records: unknown[] }>): number {
+  return Object.values(files).reduce((sum, entry) => sum + entry.records.length, 0)
+}
+
+/** Background shard writes start on a macrotask, so poll instead of sleeping. */
+async function waitForShard(
+  userData: string,
+  provider: UsageProviderKind,
+  predicate: (files: Record<string, { records: unknown[] }>) => boolean = () => true
+): Promise<void> {
+  const deadline = Date.now() + 5_000
+  for (;;) {
+    try {
+      const data = JSON.parse(await readFile(shardPath(userData, provider), 'utf8'))
+      if (predicate(data.files)) return
+    } catch { /* not written yet */ }
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${provider} scan cache shard`)
+    await new Promise((done) => setTimeout(done, 10))
+  }
+}
+
+async function waitForRemoval(path: string): Promise<void> {
+  const deadline = Date.now() + 5_000
+  while (existsSync(path)) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${path} removal`)
+    await new Promise((done) => setTimeout(done, 10))
+  }
+}
+
+/** Wait until the shard shows the expected count and no queued write changes it. */
+async function waitForSettledShard(
+  userData: string,
+  provider: UsageProviderKind,
+  expectedRecords: number
+): Promise<void> {
+  const deadline = Date.now() + 5_000
+  let previous = ''
+  for (;;) {
+    let current = ''
+    try {
+      const data = JSON.parse(await readFile(shardPath(userData, provider), 'utf8'))
+      if (shardRecords(data.files) === expectedRecords) current = JSON.stringify(data)
+    } catch { /* not written yet */ }
+    if (current && current === previous) return
+    previous = current
+    if (Date.now() > deadline) {
+      throw new Error(`timed out waiting for ${provider} shard to settle at ${expectedRecords} records`)
+    }
+    await new Promise((done) => setTimeout(done, 25))
+  }
+}
 
 test('scans a shared root once, caches unchanged files, and retains auto-pruned history', async () => {
   const home = await mkdtemp(join(tmpdir(), 'usage-service-'))
@@ -51,7 +134,7 @@ test('scans a shared root once, caches unchanged files, and retains auto-pruned 
     expect((await service.getSummary(query, true)).buckets).toEqual([])
   } finally {
     fetchMock.mockRestore()
-    await rm(home, { recursive: true, force: true })
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 })
   }
 })
 
@@ -115,7 +198,7 @@ test('reprices qualified OpenCode history from edited config without rescanning 
     expect((await service.getSummary(query)).buckets[0].costUsd).toBeCloseTo(0.002, 12)
   } finally {
     fetchMock.mockRestore()
-    await rm(home, { recursive: true, force: true })
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 })
   }
 })
 
@@ -178,7 +261,7 @@ test('keeps a provider fast refresh independent from a concurrent full refresh',
     expect(settled.buckets.find(bucket => bucket.provider === 'codex')?.records).toBe(2)
   } finally {
     fetchMock.mockRestore()
-    await rm(home, { recursive: true, force: true })
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 })
   }
 })
 
@@ -218,6 +301,7 @@ test('scans a directly selected Antigravity conversations directory and keeps an
       records: 1, sessions: 0, totals: { uncachedInputTokens: 25 }
     })
     expect(first.sources.find(source => source.provider === 'opencode')?.distinctSessions).toBe(0)
+    await waitForShard(userData, 'opencode', (files) => shardRecords(files) === 1)
     const cached = await createUsageService(options).getSummary(query)
     expect(cached.sources.find(source => source.provider === 'opencode')).toMatchObject({
       scannedFiles: 0, skippedFiles: 1, distinctSessions: 0
@@ -227,7 +311,7 @@ test('scans a directly selected Antigravity conversations directory and keeps an
     expect(withNative.buckets.find(bucket => bucket.provider === 'antigravity')?.records).toBe(1)
   } finally {
     fetchMock.mockRestore()
-    await rm(home, { recursive: true, force: true })
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 })
   }
 })
 
@@ -265,7 +349,7 @@ test('scans disabled native Antigravity history but skips disabled manual direct
     })
   } finally {
     fetchMock.mockRestore()
-    await rm(home, { recursive: true, force: true })
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 })
   }
 })
 
@@ -355,6 +439,267 @@ test('inventories every retained model across providers and excludes priced ones
     expect(fullyPriced.seenModelTokens).toEqual(summary.seenModelTokens)
   } finally {
     fetchMock.mockRestore()
-    await rm(home, { recursive: true, force: true })
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 })
   }
+})
+
+type Fixture = { home: string; userData: string; transcript: string; options: Parameters<typeof createUsageService>[0] }
+
+const transcript = (lines: readonly [string, string][]): string => lines.map(([id, timestamp]) => JSON.stringify({
+  type: 'assistant', timestamp, requestId: id, sessionId: 'claude-session',
+  message: { id, model: 'claude-sonnet-4-6', usage: { input_tokens: 100, output_tokens: 10 } },
+})).join('\n') + '\n'
+
+async function claudeFixture(prefix: string): Promise<Fixture> {
+  const home = await mkdtemp(join(tmpdir(), prefix))
+  const userData = join(home, 'app')
+  const projects = join(home, '.claude', 'projects')
+  await mkdir(projects, { recursive: true })
+  const transcriptPath = join(projects, 'session.jsonl')
+  await writeFile(transcriptPath, transcript([['req-1', '2026-11-22T11:00:00Z']]))
+  const config = await readConfig(userData)
+  config.accounts = [{ id: 'claude', provider: 'claude', displayName: 'Claude', dataDir: join(home, '.claude') }]
+  await writeConfig(userData, config)
+  return {
+    home, userData, transcript: transcriptPath,
+    options: {
+      home, env: {}, userData, now: () => Date.parse('2026-11-24T00:00:00Z'),
+      bundledSnapshot: resolve('resources/models-dev-snapshot.json'),
+    },
+  }
+}
+
+test('warmup shares the first full scan with the first summary', async () => {
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'))
+  const fixture = await claudeFixture('usage-warmup-')
+  try {
+    const clock = Date.parse('2026-11-24T00:00:00Z')
+    let scans = 0
+    // Upgrade fixture: the legacy monolith must be split after the summary,
+    // not while the cold summary is being computed.
+    const monolith = join(fixture.userData, 'scan-cache.json')
+    await writeFile(monolith, JSON.stringify({ version: 4, files: {} }))
+    const service = createUsageService({ ...fixture.options, now: () => { scans++; return clock } })
+    const query = { sinceDay: '2026-11-01', untilDay: '2026-11-24', timeZone: 'UTC' }
+    const warm = service.warmup()
+    const summary = await service.getSummary(query)
+    expect(existsSync(monolith)).toBe(true)
+    await warm
+    // One scan served the prewarm and the first UI request.
+    expect(scans).toBe(1)
+    expect(summary.sources.find(source => source.provider === 'claude')).toMatchObject({ scannedFiles: 1 })
+    expect(summary.buckets).toHaveLength(1)
+    await service.getSummary(query)
+    expect(scans).toBe(1)
+    await waitForShard(fixture.userData, 'claude', (files) => shardRecords(files) === 1)
+    // The deferred legacy split retires the monolith only after the shard write.
+    await waitForRemoval(monolith)
+  } finally {
+    fetchMock.mockRestore()
+    await rm(fixture.home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 })
+  }
+})
+
+test('returns before the background shard write and then persists only dirty providers', async () => {
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'))
+  const fixture = await claudeFixture('usage-shards-')
+  try {
+    const service = createUsageService(fixture.options)
+    const query = { sinceDay: '2026-11-01', untilDay: '2026-11-24', timeZone: 'UTC' }
+    const first = await service.getSummary(query)
+    expect(first.buckets).toHaveLength(1)
+    // The write is deferred to a macrotask so the worker can post the summary
+    // first. A synchronous stat cannot observe work queued behind setImmediate.
+    expect(() => statSync(shardPath(fixture.userData, 'claude'))).toThrow()
+    await waitForShard(fixture.userData, 'claude', (files) => shardRecords(files) === 1)
+    const shard = JSON.parse(await readFile(shardPath(fixture.userData, 'claude'), 'utf8'))
+    expect(shard.version).toBe(4)
+    expect(Object.keys(shard.files)).toHaveLength(1)
+
+    // An unchanged refresh writes nothing and is served from memory.
+    const firstStat = await stat(shardPath(fixture.userData, 'claude'))
+    await service.getSummary(query, true)
+    expect((await stat(shardPath(fixture.userData, 'claude'))).mtimeMs).toBe(firstStat.mtimeMs)
+
+    await writeFile(fixture.transcript, transcript([
+      ['req-1', '2026-11-22T11:00:00Z'], ['req-2', '2026-11-22T11:01:00Z'],
+    ]))
+    const refreshed = await service.getSummary(query, true, 'claude')
+    expect(refreshed.buckets.find(bucket => bucket.provider === 'claude')?.records).toBe(2)
+    await waitForShard(fixture.userData, 'claude', (files) => shardRecords(files) === 2)
+
+    // A fresh worker reads the dirty shard and skips untouched files.
+    const fresh = await createUsageService(fixture.options).getSummary(query)
+    expect(fresh.sources.find(source => source.provider === 'claude')).toMatchObject({
+      scannedFiles: 0, skippedFiles: 1,
+    })
+    expect(fresh.buckets.find(bucket => bucket.provider === 'claude')?.records).toBe(2)
+
+    // Shard files disappearing does not force this worker to re-read disk.
+    await rm(shardPath(fixture.userData, 'claude'), { force: true })
+    const memory = await service.getSummary(query, true)
+    expect(memory.sources.find(source => source.provider === 'claude')).toMatchObject({
+      scannedFiles: 0, skippedFiles: 1,
+    })
+    expect(memory.buckets.find(bucket => bucket.provider === 'claude')?.records).toBe(2)
+  } finally {
+    fetchMock.mockRestore()
+    await rm(fixture.home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 })
+  }
+})
+
+test('coalesces overlapping provider refreshes into one newest shard write', async () => {
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'))
+  const fixture = await claudeFixture('usage-coalesce-')
+  try {
+    const service = createUsageService(fixture.options)
+    const query = { sinceDay: '2026-11-01', untilDay: '2026-11-24', timeZone: 'UTC' }
+    await service.getSummary(query)
+    await waitForShard(fixture.userData, 'claude', (files) => shardRecords(files) === 1)
+
+    await writeFile(fixture.transcript, transcript([
+      ['req-1', '2026-11-22T11:00:00Z'], ['req-2', '2026-11-22T11:01:00Z'],
+    ]))
+    await Promise.all([
+      service.getSummary(query, true, 'claude'),
+      service.getSummary(query, true, 'claude'),
+    ])
+    await waitForShard(fixture.userData, 'claude', (files) => shardRecords(files) === 2)
+    const merged = JSON.parse(await readFile(shardPath(fixture.userData, 'claude'), 'utf8'))
+    expect(Object.keys(merged.files)).toHaveLength(1)
+
+    await writeFile(fixture.transcript, transcript([
+      ['req-1', '2026-11-22T11:00:00Z'], ['req-2', '2026-11-22T11:01:00Z'], ['req-3', '2026-11-22T11:02:00Z'],
+    ]))
+    await service.getSummary(query, true, 'claude')
+    await waitForShard(fixture.userData, 'claude', (files) => shardRecords(files) === 3)
+  } finally {
+    fetchMock.mockRestore()
+    await rm(fixture.home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 })
+  }
+})
+
+test('keeps the snapshot and disk shard coherent when a stale full scan overlaps a provider refresh', async () => {
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'))
+  const fixture = await claudeFixture('usage-race-')
+  try {
+    const query = { sinceDay: '2026-11-01', untilDay: '2026-11-24', timeZone: 'UTC' }
+    await writeFile(fixture.transcript, transcript([
+      ['req-1', '2026-11-22T11:00:00Z'], ['req-2', '2026-11-22T11:01:00Z'],
+    ]))
+    const service = createUsageService(fixture.options)
+    expect((await service.getSummary(query)).buckets.find(bucket => bucket.provider === 'claude')?.records).toBe(2)
+    await waitForShard(fixture.userData, 'claude', (files) => shardRecords(files) === 2)
+
+    // Touch only the timestamp so the next full scan must re-read the same bytes.
+    await utimes(fixture.transcript, new Date(), new Date())
+
+    let onReached!: () => void
+    let release!: () => void
+    const reached = new Promise<void>((done) => { onReached = done; })
+    const released = new Promise<void>((done) => { release = done; })
+    claudeGate.onReached = onReached
+    claudeGate.wait = () => released
+    claudeGate.armed = true
+
+    // The full scan starts first and parks after capturing the older two records.
+    const full = service.getSummary(query, true)
+    await reached
+
+    // The transcript moves to three records while the full scan is parked.
+    await writeFile(fixture.transcript, transcript([
+      ['req-1', '2026-11-22T11:00:00Z'], ['req-2', '2026-11-22T11:01:00Z'],
+      ['req-3', '2026-11-22T11:02:00Z'],
+    ]))
+    const local = await service.getSummary(query, true, 'claude')
+    expect(local.buckets.find(bucket => bucket.provider === 'claude')?.records).toBe(3)
+
+    // Release the stale full scan: it must not overwrite the accepted 3-record map.
+    release()
+    const stale = await full
+    expect(stale.buckets.find(bucket => bucket.provider === 'claude')?.records).toBe(3)
+    const settled = await service.getSummary(query)
+    expect(settled.buckets.find(bucket => bucket.provider === 'claude')?.records).toBe(3)
+
+    await waitForSettledShard(fixture.userData, 'claude', 3)
+    // A fresh worker sees the same snapshot from disk, so memory and shards agree.
+    const fresh = await createUsageService(fixture.options).getSummary(query)
+    expect(fresh.buckets.find(bucket => bucket.provider === 'claude')?.records).toBe(3)
+    expect(fresh.sources.find(source => source.provider === 'claude')).toMatchObject({ scannedFiles: 0, skippedFiles: 1 })
+  } finally {
+    claudeGate.armed = false
+    claudeGate.onReached = undefined
+    claudeGate.wait = undefined
+    fetchMock.mockRestore()
+    await rm(fixture.home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 })
+  }
+})
+
+test('assembles concurrently scanned providers in canonical order', async () => {
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'))
+  const home = await mkdtemp(join(tmpdir(), 'usage-order-'))
+  try {
+    const userData = join(home, 'app')
+    const claudeHome = join(home, '.claude')
+    const projects = join(claudeHome, 'projects')
+    const codexHome = join(home, '.codex')
+    const sessions = join(codexHome, 'sessions')
+    await mkdir(projects, { recursive: true })
+    await mkdir(sessions, { recursive: true })
+    await writeFile(join(projects, 'session.jsonl'), transcript([['req-1', '2026-11-22T11:00:00Z']]))
+    await writeFile(join(sessions, 'rollout-order.jsonl'), [
+      { timestamp: '2026-11-22T10:00:00Z', type: 'session_meta', payload: { id: 'codex-session' } },
+      { timestamp: '2026-11-22T10:00:00Z', type: 'turn_context', payload: { model: 'gpt-5' } },
+      { timestamp: '2026-11-22T12:00:00Z', type: 'event_msg', payload: {
+        type: 'token_count', info: { last_token_usage: { input_tokens: 50, output_tokens: 5 } },
+      } },
+    ].map((row) => JSON.stringify(row)).join('\n') + '\n')
+    const config = await readConfig(userData)
+    // Reverse configuration order must not leak into the output order.
+    config.accounts = [
+      { id: 'codex', provider: 'codex', displayName: 'Codex', dataDir: codexHome },
+      { id: 'claude', provider: 'claude', displayName: 'Claude', dataDir: claudeHome },
+    ]
+    await writeConfig(userData, config)
+    const summary = await createUsageService({
+      home, env: {}, userData, now: () => Date.parse('2026-11-24T00:00:00Z'),
+      bundledSnapshot: resolve('resources/models-dev-snapshot.json'),
+    }).getSummary({ sinceDay: '2026-11-01', untilDay: '2026-11-24', timeZone: 'UTC' })
+    expect(summary.sources.map(source => source.provider)).toEqual([
+      'antigravity', 'opencode', 'codex', 'claude',
+    ])
+    expect(summary.buckets.map(bucket => bucket.provider)).toEqual(['claude', 'codex'])
+    await waitForShard(userData, 'claude', (files) => shardRecords(files) >= 1)
+    await waitForShard(userData, 'codex', (files) => shardRecords(files) >= 1)
+  } finally {
+    fetchMock.mockRestore()
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 })
+  }
+})
+
+test('memoizes modelInventory by snapshot, overrides and OpenCode rate identity', () => {
+  const records: UsageRecord[] = [{
+    provider: 'claude', model: 'fixture-model', timestampMs: Date.parse('2026-11-22T11:00:00Z'),
+    sessionId: 'fixture', speed: 'standard', dedupeKey: null, reportedCostUsd: null,
+    totals: { ...EMPTY_TOTALS, uncachedInputTokens: 7 },
+  }]
+  const byProvider = new Map<UsageProviderKind, UsageRecord[]>([['claude', records]])
+  const pricing: PricingResult = {
+    rates: new Map(), status: { status: 'cached', source: 'fixture', fetchedAt: null, knownModels: 0 },
+  }
+  const opencodePricing = { userRates: new Map() }
+  const memo = createModelInventoryCache()
+
+  const first = memo.get(byProvider, pricing, {}, opencodePricing)
+  expect(first.unpricedModels).toEqual(['fixture-model'])
+  expect(memo.get(byProvider, pricing, {}, opencodePricing)).toBe(first)
+
+  const repriced = memo.get(byProvider, pricing, {
+    'fixture-model': { inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 1 },
+  }, opencodePricing)
+  expect(repriced).not.toBe(first)
+  expect(repriced.unpricedModels).toEqual([])
+
+  expect(memo.get(new Map(byProvider), pricing, {}, opencodePricing)).not.toBe(repriced)
+  expect(memo.get(byProvider, pricing, {}, { userRates: new Map() })).not.toBe(repriced)
 })

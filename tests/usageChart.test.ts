@@ -1,9 +1,12 @@
-import { createElement } from 'react'
+import * as React from 'react'
+import { Children, createElement, isValidElement, type ReactElement, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { buildUsageChartColumns, chartTipOffset, smoothCurve, UsageProviderChart } from '../src/renderer/components/UsageProviderChart'
 import { aggregateUsage } from '../src/main/usage/aggregation'
 import { EMPTY_TOTALS, totalTokens, type UsageRecord, type UsageSummaryInput } from '../src/shared/types'
+
+vi.mock('react', { spy: true })
 
 const pricing = {
   rates: new Map(),
@@ -111,6 +114,53 @@ describe('usage chart tooltip positioning', () => {
     expect(chartTipOffset(280, 300, 152)).toBe(120)
     expect(chartTipOffset(70, 160, 152)).toBe(0)
     expect(chartTipOffset(30, 40, 152)).toBe(0)
+  })
+
+  it('moves the tooltip within a period without scheduling another chart render', () => {
+    const query = { sinceDay: '2026-11-18', untilDay: '2026-11-19', timeZone: 'UTC' }
+    const buckets = aggregateUsage([record('2026-11-18T12:00:00Z')], query, pricing, {})
+    const setPeriod = vi.fn()
+    const style = { transform: '' }
+    const plane = {
+      clientWidth: 300, clientHeight: 200,
+      getBoundingClientRect: () => ({ width: 300, height: 200, left: 0, top: 0 })
+    }
+    vi.mocked(React.useState)
+      .mockImplementationOnce(() => [null, setPeriod])
+      .mockImplementationOnce(() => [query.sinceDay, vi.fn()]) // Keyboard selection mounts the tip.
+      .mockImplementationOnce(() => [true, vi.fn()])
+    vi.mocked(React.useRef)
+      .mockImplementationOnce(() => ({ current: plane }))
+      .mockImplementationOnce(() => ({ current: { style, offsetWidth: 100, offsetHeight: 40 } }))
+      .mockImplementationOnce(() => ({ current: null }))
+      .mockImplementationOnce(() => ({ current: null }))
+      .mockImplementationOnce(() => ({ current: 0 }))
+    vi.mocked(React.useLayoutEffect).mockImplementationOnce(() => {}).mockImplementationOnce(() => {})
+    vi.mocked(React.useMemo).mockImplementationOnce(compute => compute())
+    vi.mocked(React.useCallback).mockImplementationOnce(callback => callback)
+    vi.mocked(React.useId).mockReturnValueOnce('test-chart')
+
+    const view = UsageProviderChart({ buckets, query, metric: 'tokens' })
+    const plot = Children.toArray(view.props.children).find(element =>
+      isValidElement<{ className?: string }>(element) && element.props.className === 'ud-usage-chart-plot'
+    ) as ReactElement<{
+      children: ReactNode
+      onPointerMove: (event: { pointerType: string; clientX: number; clientY: number; currentTarget: typeof plane }) => void
+      onPointerLeave: (event: { pointerType: string }) => void
+    }>
+    const move = (clientX: number, clientY: number) => plot.props.onPointerMove({
+      clientX, clientY, currentTarget: plane, pointerType: 'mouse'
+    })
+    move(20, 30)
+    expect(style.transform).toBe('translate(28px, 38px)')
+    move(40, 50)
+    expect(style.transform).toBe('translate(48px, 58px)')
+    expect(setPeriod.mock.calls).toEqual([['2026-11-18']])
+    move(250, 50)
+    expect(setPeriod).toHaveBeenLastCalledWith('2026-11-19')
+    plot.props.onPointerLeave({ pointerType: 'mouse' })
+    plot.props.onPointerLeave({ pointerType: 'mouse' })
+    expect(setPeriod.mock.calls).toEqual([['2026-11-18'], ['2026-11-19'], [null]])
   })
 })
 

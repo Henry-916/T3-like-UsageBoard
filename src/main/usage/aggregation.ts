@@ -9,7 +9,14 @@ import {
   type UsageRecord,
   type UsageSummaryInput,
 } from "../../shared/types";
-import { createOverrideRateTable, describeRecordRate, priceUsage, type OpenCodePriceTables, type PricingResult } from "./pricing";
+import {
+  createOverrideRateTable,
+  describeRecordRate,
+  priceUsage,
+  type OpenCodePriceTables,
+  type PricingResult,
+  type RateResolutionCache,
+} from "./pricing";
 
 const HOUR_MS = 3_600_000;
 const SLOT_MS = 900_000;
@@ -44,6 +51,32 @@ function createUsageWindow(query: UsageSummaryInput) {
   return { includes, dayAt, start };
 }
 
+export interface UsageAggregation {
+  /** The one window filter shared by the caller's record pass. */
+  includes: (timestampMs: number) => boolean;
+  /** Aggregate records the caller already filtered with `includes`. */
+  aggregate(
+    records: readonly UsageRecord[],
+    pricing: PricingResult,
+    overrides: PriceOverrides,
+    opencodePricing?: OpenCodePriceTables,
+    modelPrices?: Map<string, UsageModelPrice>,
+  ): UsageBucket[];
+}
+
+/**
+ * Build the window once so `getSummary` and the bucket aggregation share a
+ * single `Intl.DateTimeFormat` and a single filtering pass.
+ */
+export function createUsageAggregation(query: UsageSummaryInput): UsageAggregation {
+  const window = createUsageWindow(query);
+  return {
+    includes: window.includes,
+    aggregate: (records, pricing, overrides, opencodePricing, modelPrices) =>
+      aggregateRecords(records, query, window, false, pricing, overrides, opencodePricing, modelPrices),
+  };
+}
+
 export function createUsageWindowFilter(query: UsageSummaryInput): (timestampMs: number) => boolean {
   return createUsageWindow(query).includes;
 }
@@ -76,31 +109,35 @@ type MutableBucket = Omit<UsageBucket, "costSource" | "sessions"> & {
 };
 const roundUsd = (usd: number) => Math.round(usd * 1e6) / 1e6;
 
-export function aggregateUsage(
+function aggregateRecords(
   records: readonly UsageRecord[],
   query: UsageSummaryInput,
+  window: ReturnType<typeof createUsageWindow>,
+  filterRecords: boolean,
   pricing: PricingResult,
   overrides: PriceOverrides,
   opencodePricing?: OpenCodePriceTables,
   modelPrices?: Map<string, UsageModelPrice>,
 ): UsageBucket[] {
-  const window = createUsageWindow(query);
   const priceContext = {
     overrides: createOverrideRateTable(overrides),
     opencodeUserRates: opencodePricing?.userRates,
   };
+  // One resolution per provider/model pair instead of one per record.
+  const rateCache: RateResolutionCache = new Map();
   const buckets = new Map<string, MutableBucket>();
   const keyed = new Map<string, UsageRecord>();
 
   function accumulate(input: UsageRecord) {
-    if (!window.includes(input.timestampMs)) return;
+    if (filterRecords && !window.includes(input.timestampMs)) return;
     const model = normalizeModelId(input.provider, input.model);
     const record = { ...input, model };
     const day = window.dayAt(record.timestampMs);
     const hourStart = query.resolution === "hour"
       ? new Date(window.start + Math.floor((record.timestampMs - window.start) / HOUR_MS) * HOUR_MS).toISOString()
       : undefined;
-    const key = JSON.stringify([day, hourStart, record.provider, model]);
+    // Zero-serialization key instead of JSON.stringify per record.
+    const key = `${day}\u0000${hourStart ?? ""}\u0000${record.provider}\u0000${model}`;
     let bucket = buckets.get(key);
     if (!bucket) {
       bucket = {
@@ -110,11 +147,11 @@ export function aggregateUsage(
       };
       buckets.set(key, bucket);
     }
-    const priced = priceUsage(pricing.rates, record, priceContext);
+    const priced = priceUsage(pricing.rates, record, priceContext, rateCache);
     if (modelPrices) {
       const key = modelPriceKey(record.provider, model);
       if (!modelPrices.has(key)) {
-        const summary = describeRecordRate(pricing.rates, record, priceContext);
+        const summary = describeRecordRate(pricing.rates, record, priceContext, rateCache);
         if (summary) modelPrices.set(key, summary);
       }
     }
@@ -177,4 +214,15 @@ export function aggregateUsage(
   })).sort((a, b) =>
     a.day.localeCompare(b.day) || (a.hourStart ?? "").localeCompare(b.hourStart ?? "") ||
     a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model));
+}
+
+export function aggregateUsage(
+  records: readonly UsageRecord[],
+  query: UsageSummaryInput,
+  pricing: PricingResult,
+  overrides: PriceOverrides,
+  opencodePricing?: OpenCodePriceTables,
+  modelPrices?: Map<string, UsageModelPrice>,
+): UsageBucket[] {
+  return aggregateRecords(records, query, createUsageWindow(query), true, pricing, overrides, opencodePricing, modelPrices);
 }

@@ -16,7 +16,7 @@ interface UsageData {
  * external refresh requests (for example the app menu), so its hourStart keys
  * do not move under the open period/model/prices stack.
  */
-export function useUsageData(range: UsageRange, preserveHourlyAnchor = false) {
+export function useUsageData(range: UsageRange, preserveHourlyAnchor = false, enabled = true) {
   const [data, setData] = useState<UsageData>({
     range, summary: null, query: null, pending: true, refreshing: false, failed: false
   })
@@ -26,6 +26,7 @@ export function useUsageData(range: UsageRange, preserveHourlyAnchor = false) {
   const forcing = useRef<Promise<void> | null>(null)
 
   const read = useCallback(async (reason: 'range' | 'refresh' | 'pricing' | 'period') => {
+    if (!enabled) return
     const id = ++sequence.current
     const keep = reason !== 'range'
     const previous = latest.current?.range === range ? latest.current : null
@@ -57,10 +58,11 @@ export function useUsageData(range: UsageRange, preserveHourlyAnchor = false) {
     } finally {
       if (request && scanning.current === request) scanning.current = null
     }
-  }, [range])
+  }, [enabled, range])
 
   // Forced scans share one in-flight task so a double click cannot start a second scan.
   const forced = useCallback(async (reason: 'refresh' | 'period') => {
+    if (!enabled) return
     if (forcing.current) return forcing.current
     const task = read(reason)
     forcing.current = task
@@ -69,7 +71,7 @@ export function useUsageData(range: UsageRange, preserveHourlyAnchor = false) {
     } finally {
       if (forcing.current === task) forcing.current = null
     }
-  }, [read])
+  }, [enabled, read])
 
   const refresh = useCallback(() => forced('refresh'), [forced])
   const refreshPeriod = useCallback(() => forced('period'), [forced])
@@ -81,16 +83,18 @@ export function useUsageData(range: UsageRange, preserveHourlyAnchor = false) {
   })
 
   useEffect(() => {
+    if (!enabled) return
     void read('range')
     const unsubscribe = window.usageApi.onRefreshRequested(externalRefresh)
     return () => { sequence.current++; unsubscribe() }
-  }, [read])
+  }, [enabled, read])
 
   /**
    * Two-stage model refresh: one provider answers the dialog immediately, then
    * the remaining providers sync the panel quietly without re-locking it.
    */
   const refreshProvider = useCallback(async (provider: UsageProviderKind) => {
+    if (!enabled) return
     const id = ++sequence.current
     const query = latest.current?.range === range ? latest.current.query : makeUsageQuery(range)
     latest.current = { range, query }
@@ -108,9 +112,9 @@ export function useUsageData(range: UsageRange, preserveHourlyAnchor = false) {
       if (id !== sequence.current) return
       setData({ range, summary: next, query, pending: false, refreshing: false, failed: false })
     }).catch(() => undefined)
-  }, [range])
+  }, [enabled, range])
 
-  return { ...(data.range === range ? data : {
+  return { ...(enabled && data.range === range ? data : {
     range, summary: null, query: null, pending: true, refreshing: false, failed: false
   }), refresh, refreshPeriod, reprice, refreshProvider }
 }

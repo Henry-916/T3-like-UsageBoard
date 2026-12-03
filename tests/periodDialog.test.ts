@@ -625,7 +625,21 @@ describe('model switcher interaction', () => {
   })
 })
 
-describe('useUsageData period refresh', () => {
+describe('useUsageData startup and period refresh', () => {
+  it('sends one initial query for the saved range after preferences become ready', async () => {
+    const getSummary = vi.fn().mockResolvedValue(summary([bucket()]))
+    stubWindow(getSummary)
+    const waiting = renderHook(() => useUsageData('30d', false, false))
+    expect(waiting.pending).toBe(true)
+    await waiting.refresh()
+    expect(getSummary).not.toHaveBeenCalled()
+    renderHook(() => useUsageData('24h', false, true))
+    await Promise.resolve()
+    const ready = renderHook(() => useUsageData('24h', false, true))
+    expect(ready.pending).toBe(false)
+    expect(getSummary).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ resolution: 'hour' }), undefined)
+  })
+
   it('keeps the rolling hour anchor, forces the scan once, and ignores reentry', async () => {
     const data = summary([bucket()])
     const getSummary = vi.fn().mockResolvedValue(data)
