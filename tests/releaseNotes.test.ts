@@ -12,6 +12,10 @@ describe('release notes', () => {
     expect(note?.markdown).toContain('按小时和天查看明细')
     expect(note?.markdown).toContain('自定义价格联想')
     expect(note?.markdown).toContain('US$/M')
+    expect(note?.markdown).toContain('右上角 `×` 和 `Esc` 都会退回上一层')
+    expect(note?.markdown).toContain('当前筛选范围内的模型优先')
+    expect(note?.markdown).toContain('跟踪最新正式版')
+    expect(note?.markdown).toContain('Antigravity 周额度耗尽')
   })
 
   it('never falls back to an older bundled history', () => {
