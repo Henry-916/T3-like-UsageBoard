@@ -523,7 +523,8 @@ describe('model detail period scoping', () => {
     expect(nodes.some(({ type }) => type === UsageProviderChart)).toBe(true)
     expect(byType(nodes, UsageProviderChart)!.props.query).toBe(dayQuery)
     expect(byType(nodes, UsageProviderChart)!.props.showCacheHitRate).toBe(true)
-    expect(byClass(nodes, 'model-chart-legend')).toBeDefined()
+    expect(byClass(nodes, 'model-chart-legend')).toBeUndefined()
+    expect(byClass(nodes, 'model-chart-header')).toBeUndefined()
     expect(nodes.filter(({ type }) => type === 'dd').map(({ props }) => props.children)[0]).toBe('US$10.00')
   })
 
@@ -566,15 +567,18 @@ describe('model detail period scoping', () => {
     expect(chart.props.buckets).toHaveLength(1)
     expect(chart.props.buckets![0]!.model).toBe('gpt-5')
     expect(chart.props.showCacheHitRate).toBe(true)
-    expect(byClass(refreshed, 'model-chart-legend')).toBeDefined()
-    // Render the chart commit itself: the linked mini bars are real markup, not just a prop.
+    // Plain title row: the legend is gone and the bars live under the main plot.
+    expect(byClass(refreshed, 'model-chart-legend')).toBeUndefined()
+    expect(byClass(refreshed, 'model-chart-header')).toBeUndefined()
+    const headings = refreshed.filter(({ type }) => type === 'h3')
+    expect(headings.map(({ props }) => props.className)).toContain('section-title')
+    // Render the chart commit itself: the secondary axis is real markup, not just a prop.
     const chartNodes = renderChart(chart)
-    expect(byClass(chartNodes, 'ud-usage-chart-with-rate')).toBeDefined()
-    const axis = byClass(chartNodes, 'ud-usage-chart-rate-y')!
+    expect(byClass(chartNodes, 'ud-usage-chart-dual')).toBeDefined()
+    const axis = byClass(chartNodes, 'ud-usage-chart-y-right')!
     expect(elements(axis.props.children).map(({ props }) => props.children))
-      .toEqual(['0%', '50%', '100%'])
-    expect(byClass(chartNodes, 'ud-usage-chart-rate-svg')).toBeDefined()
-    expect(byClass(chartNodes, 'ud-usage-chart-y-right')).toBeUndefined()
+      .toEqual(['0%', '25%', '50%', '75%', '100%'])
+    expect(byClass(chartNodes, 'ud-usage-chart-rate-svg')).toBeUndefined()
   })
 
   it('keeps the inline retry visible when a re-read fails after a good snapshot', async () => {
@@ -609,18 +613,18 @@ describe('model detail period scoping', () => {
   })
 })
 
-describe('cache hit rate curve opt-in', () => {
+describe('cache hit rate background bars opt-in', () => {
   const model = { provider: 'codex' as const, model: 'gpt-5' }
   const buckets = [bucket({ hourStart: '2026-11-28T06:53:00.000Z' })]
 
-  it('opts the token-view model dialog into the cache hit rate curve', () => {
+  it('opts the token-view model dialog into the cache hit rate background bars', () => {
     stubWindow()
     const nodes = renderView(() => UsageModelDialog({
       model, buckets, query: dayQuery, metric: 'tokens', hiddenProviders: new Set<UsageProviderKind>(),
       onRefresh: vi.fn(), onPrice: vi.fn(), onClose: vi.fn()
     }))
     expect(byType(nodes, UsageProviderChart)!.props.showCacheHitRate).toBe(true)
-    expect(byClass(nodes, 'model-chart-legend')).toBeDefined()
+    expect(byClass(nodes, 'model-chart-legend')).toBeUndefined()
   })
 
   it('keeps the day period dialog chart single-axis', async () => {

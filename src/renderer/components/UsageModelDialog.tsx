@@ -129,14 +129,7 @@ export function UsageModelDialog({ model, buckets, query, metric, hiddenProvider
         </dl>
         {(!period || period.kind === 'day') && (
           <section className="flex min-w-0 flex-col gap-3">
-            <div className="model-chart-header">
-              <h3 className="section-title">{trendTitle(trendQuery, chartMetric)}</h3>
-              {!(dayQuery && day.failed) && (
-                <span className="model-chart-legend" aria-hidden="true">
-                  <span className="ud-usage-chart-swatch" />缓存命中率
-                </span>
-              )}
-            </div>
+            <h3 className="section-title">{trendTitle(trendQuery, chartMetric)}</h3>
             {dayQuery ? (day.failed
               ? (
                 <div className="inline-notice">

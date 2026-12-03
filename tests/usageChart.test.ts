@@ -217,7 +217,7 @@ describe('usage chart axes', () => {
   })
 })
 
-describe('usage chart cache hit rate mini bars', () => {
+describe('usage chart cache hit rate bars', () => {
   const rate = (timestamp: string, cached: number, uncached: number) => record(timestamp, {
     totals: { ...EMPTY_TOTALS, cachedInputTokens: cached, uncachedInputTokens: uncached }
   })
@@ -237,12 +237,12 @@ describe('usage chart cache hit rate mini bars', () => {
     return tag.match(new RegExp(` ${name}="([^"]*)"`))?.[1] ?? ''
   }
 
-  function mini(html: string): string {
-    return html.match(/<svg class="ud-usage-chart-rate-svg"[\s\S]*?<\/svg>/)?.[0] ?? ''
+  function plotSvg(html: string): string {
+    return html.match(/<svg[\s\S]*?<\/svg>/)?.[0] ?? ''
   }
 
   function rects(html: string): Record<string, string>[] {
-    return [...mini(html).matchAll(/<rect\b[^>]*>/g)].map(([tag]) => {
+    return [...plotSvg(html).matchAll(/<rect\b[^>]*>/g)].map(([tag]) => {
       const bar: Record<string, string> = {
         x: attr(tag, 'x'), y: attr(tag, 'y'), width: attr(tag, 'width'), height: attr(tag, 'height'),
         fill: attr(tag, 'fill')
@@ -254,60 +254,62 @@ describe('usage chart cache hit rate mini bars', () => {
   }
 
   function labels(html: string): string[] {
-    const axis = html.match(/<div class="ud-usage-chart-rate-y"[\s\S]*?<\/div>/)?.[0] ?? ''
+    const axis = html.match(/<div class="ud-usage-chart-y-right"[\s\S]*?<\/div>/)?.[0] ?? ''
     return [...axis.matchAll(/>(\d+%)<\/span>/g)].map(([, tick]) => tick)
   }
 
-  it('keeps the primary chart unchanged when the mini chart is off', () => {
+  it('keeps the primary chart unchanged when the bars are off', () => {
     const html = chartHtml('2026-11-18', '2026-11-22', filled, false)
     expect(html).toContain('class="ud-usage-chart"')
-    expect(html).not.toContain('ud-usage-chart-with-rate')
-    expect(html).not.toContain('ud-usage-chart-rate-y')
-    expect(html).not.toContain('ud-usage-chart-rate-svg')
+    expect(html).not.toContain('ud-usage-chart-dual')
+    expect(html).not.toContain('ud-usage-chart-y-right')
     expect(html).not.toContain('#4ea885')
+    expect(html).not.toContain('<rect')
     expect(html).not.toContain('与缓存命中率')
   })
 
-  it('lays out the shared rows and the left-hand rate axis', () => {
+  it('renders the secondary axis in the same single plot', () => {
     const html = chartHtml('2026-11-18', '2026-11-22', filled)
-    expect(html).toContain('ud-usage-chart-with-rate')
-    expect(html).toContain('ud-usage-chart-primary-svg')
-    expect(html).toContain('ud-usage-chart-rate-y')
-    expect(html).not.toContain('ud-usage-chart-y-right')
+    expect(html).toContain('ud-usage-chart-dual')
+    expect(html).toContain('ud-usage-chart-y-right')
+    expect(html).not.toContain('ud-usage-chart-rate-y')
+    expect(html).not.toContain('ud-usage-chart-rate-svg')
+    expect([...html.matchAll(/<svg\b/g)]).toHaveLength(1)
     expect(html).toContain('与缓存命中率"')
-    expect(labels(html)).toEqual(['0%', '50%', '100%'])
-    expect([...mini(html).matchAll(/<line\b[^>]*>/g)]).toHaveLength(3)
+    expect(labels(html)).toEqual(['0%', '25%', '50%', '75%', '100%'])
   })
 
-  it('draws a translucent bar, its 1.5px cap, and nothing for empty slots', () => {
+  it('draws bars between the grid lines and the primary series', () => {
     const html = chartHtml('2026-11-18', '2026-11-22', filled)
-    expect(mini(html)).toContain('viewBox="0 0 960 64"')
-    expect(rects(html)).toEqual([
-      { x: '468', y: '49', width: '24', height: '15', fill: '#4ea885', opacity: '0.28' },
-      { x: '468', y: '49', width: '24', height: '1.5', fill: '#4ea885' }
-    ])
-    const primary = html.match(/<svg class="ud-usage-chart-primary-svg"[\s\S]*?<\/svg>/)?.[0] ?? ''
-    expect(primary).not.toContain('<rect')
-    expect(primary).not.toContain('#4ea885')
+    const bar = html.indexOf('<rect')
+    const area = html.indexOf('fill="url(#')
+    const line = html.indexOf('stroke="#e4e4e7"')
+    expect(html.indexOf('<line')).toBeLessThan(bar)
+    expect(bar).toBeGreaterThan(-1)
+    expect(bar).toBeLessThan(area)
+    expect(area).toBeLessThan(line)
+    // The hover line only exists once a period is selected.
+    expect(html).not.toContain('stroke="#818181"')
   })
 
-  it('distinguishes a genuine 0% foot from an empty slot', () => {
+  it('draws an idle body, cap, and a distinct 0% foot while skipping empty slots', () => {
     const html = chartHtml('2026-11-18', '2026-11-22', [
       rate('2026-11-18T12:00:00Z', 0, 100),
-      rate('2026-11-20T12:00:00Z', 50, 50)
+      rate('2026-11-20T12:00:00Z', 25, 75)
     ])
-    const bars = rects(html)
-    expect(bars.find((bar) => bar.x === '0')).toEqual(
-      { x: '0', y: '62', width: '24', height: '2', fill: '#4ea885' }
-    )
-    expect(bars.some((bar) => bar.x === '228' || bar.x === '708' || bar.x === '936')).toBe(false)
+    expect(rects(html)).toEqual([
+      { x: '0', y: '258', width: '24', height: '2', fill: '#4ea885', opacity: '0.4' },
+      { x: '468', y: '197.5', width: '24', height: '62.5', fill: '#4ea885', opacity: '0.1' },
+      { x: '468', y: '197.5', width: '24', height: '1.5', fill: '#4ea885', opacity: '0.4' }
+    ])
+    expect(rects(html).some((bar) => bar.x === '228' || bar.x === '708' || bar.x === '936')).toBe(false)
   })
 
   it('clamps edge bars and adapts their width across 1, 7 and 90 days', () => {
     const single = rects(chartHtml('2026-11-20', '2026-11-20', [rate('2026-11-20T12:00:00Z', 100, 0)]))
     expect(single).toEqual([
-      { x: '468', y: '4', width: '24', height: '60', fill: '#4ea885', opacity: '0.28' },
-      { x: '468', y: '4', width: '24', height: '1.5', fill: '#4ea885' }
+      { x: '468', y: '10', width: '24', height: '250', fill: '#4ea885', opacity: '0.1' },
+      { x: '468', y: '10', width: '24', height: '1.5', fill: '#4ea885', opacity: '0.4' }
     ])
 
     const seven = rects(chartHtml('2026-11-18', '2026-11-24', [
@@ -315,8 +317,8 @@ describe('usage chart cache hit rate mini bars', () => {
       rate('2026-11-24T12:00:00Z', 50, 50)
     ])).filter((bar) => bar.height !== '1.5')
     expect(seven).toEqual([
-      { x: '0', y: '4', width: '24', height: '60', fill: '#4ea885', opacity: '0.28' },
-      { x: '936', y: '34', width: '24', height: '30', fill: '#4ea885', opacity: '0.28' }
+      { x: '0', y: '10', width: '24', height: '250', fill: '#4ea885', opacity: '0.1' },
+      { x: '936', y: '135', width: '24', height: '125', fill: '#4ea885', opacity: '0.1' }
     ])
 
     const ninety = rects(chartHtml('2026-08-01', '2026-10-29', [
@@ -324,21 +326,21 @@ describe('usage chart cache hit rate mini bars', () => {
       rate('2026-10-29T12:00:00Z', 0, 100)
     ]))
     const barW = (960 / 89) * 0.56
-    const first = ninety.find((bar) => bar.opacity === '0.28')!
+    const first = ninety.find((bar) => bar.opacity === '0.1')!
     expect(first.x).toBe('0')
-    expect(first.y).toBe('4')
-    expect(first.height).toBe('60')
+    expect(first.y).toBe('10')
+    expect(first.height).toBe('250')
     expect(Number(first.width)).toBeCloseTo(barW, 10)
     const last = ninety.find((bar) => bar.height === '2')!
     expect(Number(last.x)).toBeCloseTo(960 - barW, 10)
     expect(Number(last.width)).toBeCloseTo(barW, 10)
   })
 
-  it('keeps three guides but only the 0% label when the window has no input', () => {
+  it('shows only the 0% tick and no bars when the window has no input', () => {
     const html = chartHtml('2026-11-18', '2026-11-18', [])
     expect(labels(html)).toEqual(['0%'])
-    expect([...mini(html).matchAll(/<line\b[^>]*>/g)]).toHaveLength(3)
     expect(rects(html)).toEqual([])
+    expect(html).not.toContain('#4ea885')
   })
 })
 
@@ -353,7 +355,8 @@ function textContent(node: ReactNode): string {
 describe('usage chart cache hit rate readings', () => {
   const query: UsageSummaryInput = { sinceDay: '2026-11-18', untilDay: '2026-11-22', timeZone: 'UTC' }
   const buckets = aggregateUsage([
-    record('2026-11-18T12:00:00Z', { totals: { ...EMPTY_TOTALS, cachedInputTokens: 50, uncachedInputTokens: 50 } }),
+    record('2026-11-18T12:00:00Z', { totals: { ...EMPTY_TOTALS, cachedInputTokens: 0, uncachedInputTokens: 100 } }),
+    record('2026-11-19T12:00:00Z', { totals: { ...EMPTY_TOTALS, cachedInputTokens: 50, uncachedInputTokens: 50 } }),
     record('2026-11-20T12:00:00Z', {
       totals: { ...EMPTY_TOTALS, cachedInputTokens: 75, uncachedInputTokens: 200, cacheCreationTokens: 25 }
     })
@@ -363,8 +366,8 @@ describe('usage chart cache hit rate readings', () => {
     const style = { transform: '' }
     const setHover = vi.fn()
     const plane = {
-      clientWidth: 300, clientHeight: 300,
-      getBoundingClientRect: () => ({ width: 300, height: 300, left: 0, top: 0 })
+      clientWidth: 300, clientHeight: 216,
+      getBoundingClientRect: () => ({ width: 300, height: 216, left: 0, top: 0 })
     }
     vi.mocked(React.useState)
       .mockImplementationOnce(() => [hover, setHover])
@@ -407,18 +410,35 @@ describe('usage chart cache hit rate readings', () => {
     })
   }
 
+  function svgOf(plot: Element | undefined): Element | undefined {
+    return Children.toArray(plot?.props.children).find((child): child is Element =>
+      isValidElement<Element['props']>(child) && child.type === 'svg')
+  }
+
   function hoverX(svg: Element | undefined): number | undefined {
     return nodesOf<{ stroke?: string; x1?: number }>(svg?.props.children, 'line')
       .find(({ props }) => props.stroke === '#818181')?.props.x1
   }
 
-  function barOpacity(svg: Element | undefined, x: number): number | undefined {
-    return nodesOf<{ x?: number; fillOpacity?: number }>(svg?.props.children, 'rect')
-      .find(({ props }) => props.x === x)?.props.fillOpacity
+  function rectAt(svg: Element | undefined, x: number, height?: string) {
+    return nodesOf<{ x?: number; height?: number; fillOpacity?: number }>(svg?.props.children, 'rect')
+      .find(({ props }) => props.x === x && (height === undefined || String(props.height) === height))?.props
+  }
+
+  function layerOrder(svg: Element | undefined): number[] {
+    const children = Children.toArray(svg?.props.children)
+    const index = (predicate: (element: ReactElement<Record<string, unknown>>) => boolean) =>
+      children.findIndex((child) => isValidElement(child) && predicate(child as ReactElement<Record<string, unknown>>))
+    return [
+      index((element) => element.type === Fragment),
+      index((element) => element.type === 'path' && String(element.props.fill).startsWith('url(')),
+      index((element) => element.type === 'path' && element.props.fill === 'none'),
+      index((element) => element.type === 'line' && element.props.stroke === '#818181')
+    ]
   }
 
   it('shows a dash and announces no rate for a selected slot without input tokens', () => {
-    const { view } = mount(null, '2026-11-19', true)
+    const { view } = mount(null, '2026-11-21', true)
     const plot = plotOf(view)
     const tip = part(plot?.props.children, ({ props }) => props.className === 'ud-usage-chart-tip')
     const rate = part(tip?.props.children, ({ props }) =>
@@ -426,13 +446,10 @@ describe('usage chart cache hit rate readings', () => {
     expect(rate && textContent(rate)).toBe('缓存命中率—')
     const live = part(plot?.props.children, ({ props }) => props['aria-live'] === 'polite')
     expect(textContent(live)).toContain('缓存命中率 无')
-    const primary = part(plot?.props.children, ({ props }) => props.className === 'ud-usage-chart-primary-svg')
-    const mini = part(plot?.props.children, ({ props }) => props.className === 'ud-usage-chart-rate-svg')
-    expect(hoverX(primary)).toBe(240)
-    expect(hoverX(mini)).toBe(240)
+    expect(hoverX(svgOf(plot))).toBe(720)
   })
 
-  it('syncs both plots and brightens the active bar for a populated slot', () => {
+  it('brightens the selected body and cap while keeping the other bars dim', () => {
     const { view } = mount(null, '2026-11-20', true)
     const plot = plotOf(view)
     const tip = part(plot?.props.children, ({ props }) => props.className === 'ud-usage-chart-tip')
@@ -441,20 +458,30 @@ describe('usage chart cache hit rate readings', () => {
     expect(rate && textContent(rate)).toBe('缓存命中率25.0%')
     const live = part(plot?.props.children, ({ props }) => props['aria-live'] === 'polite')
     expect(textContent(live)).toContain('缓存命中率 25.0%')
-    const primary = part(plot?.props.children, ({ props }) => props.className === 'ud-usage-chart-primary-svg')
-    const mini = part(plot?.props.children, ({ props }) => props.className === 'ud-usage-chart-rate-svg')
-    expect(hoverX(primary)).toBe(480)
-    expect(hoverX(mini)).toBe(480)
-    expect(barOpacity(mini, 468)).toBe(0.48)
-    expect(barOpacity(mini, 0)).toBe(0.28)
+    const svg = svgOf(plot)
+    expect(hoverX(svg)).toBe(480)
+    const order = layerOrder(svg)
+    expect(order[0]).toBeGreaterThan(-1)
+    expect(order[0]).toBeLessThan(order[1])
+    expect(order[1]).toBeLessThan(order[2])
+    expect(order[2]).toBeLessThan(order[3])
+    expect(rectAt(svg, 468)?.fillOpacity).toBe(0.18)
+    expect(rectAt(svg, 468, '1.5')?.fillOpacity).toBe(0.62)
+    expect(rectAt(svg, 228)?.fillOpacity).toBe(0.1)
+    expect(rectAt(svg, 0, '2')?.fillOpacity).toBe(0.4)
   })
 
-  it('selects the same period from pointer movement over the mini chart', () => {
+  it('brightens a genuine 0% foot when selected', () => {
+    const { view } = mount(null, '2026-11-18', true)
+    expect(rectAt(svgOf(plotOf(view)), 0, '2')?.fillOpacity).toBe(0.62)
+  })
+
+  it('selects the same period from pointer movement over the main chart', () => {
     const { view, plane, style, setHover } = mount(null, null, false)
     const plot = plotOf(view) as ReactElement<{
       onPointerMove: (event: { pointerType: string; clientX: number; clientY: number; currentTarget: typeof plane }) => void
     }>
-    plot.props.onPointerMove({ clientX: 250, clientY: 250, currentTarget: plane, pointerType: 'mouse' })
+    plot.props.onPointerMove({ clientX: 250, clientY: 180, currentTarget: plane, pointerType: 'mouse' })
     expect(setHover).toHaveBeenCalledWith('2026-11-21')
     expect(style.transform).not.toBe('')
   })

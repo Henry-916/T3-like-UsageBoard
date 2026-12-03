@@ -162,7 +162,7 @@ const unpriced: Partial<UsageBucket> = {
   costUsd: 0, costSource: 'unpriced', unpricedRecords: 1, categoryCostUsd: undefined
 }
 
-it('shows the cache hit rate legend over the model trend chart in both views', () => {
+it('charts the cache hit rate under the plain trend title in both views', () => {
   for (const metric of ['cost', 'tokens'] as const) {
     const html = renderToStaticMarkup(createElement(UsageModelDialog, {
       model: { provider: 'codex', model: 'gpt' },
@@ -176,16 +176,19 @@ it('shows the cache hit rate legend over the model trend chart in both views', (
       onRefresh: async () => undefined,
       onPrice: () => undefined, onClose: () => undefined
     }))
-    expect(html).toContain('model-chart-header')
-    expect(html).toContain('model-chart-legend')
-    expect(html).toContain('ud-usage-chart-swatch')
-    expect(html).toContain('缓存命中率')
-    // The linked mini bars sit under the main chart with a shared 0%–100% scale.
-    expect(html).toContain('ud-usage-chart-with-rate')
-    expect(html).toContain('ud-usage-chart-rate-y')
-    expect(html).toContain('ud-usage-chart-rate-svg')
-    for (const tick of ['0%', '50%', '100%']) expect(html).toContain(`>${tick}<`)
-    expect(html).not.toContain('ud-usage-chart-y-right')
+    // The title row stays the plain section heading: no header wrapper, no legend.
+    const title = metric === 'cost' ? '每天费用' : '每天处理的 token'
+    expect(html).toContain(`<h3 class="section-title">${title}</h3>`)
+    expect(html).not.toContain('model-chart-header')
+    expect(html).not.toContain('model-chart-legend')
+    // The bars share the main plot with a secondary 0%–100% axis on the right.
+    expect(html).toContain('ud-usage-chart-dual')
+    expect(html).toContain('ud-usage-chart-y-right')
+    for (const tick of ['0%', '25%', '50%', '75%', '100%']) expect(html).toContain(`>${tick}<`)
+    // The separate mini-bar block from the previous revision is gone.
+    expect(html).not.toContain('ud-usage-chart-with-rate')
+    expect(html).not.toContain('ud-usage-chart-rate-y')
+    expect(html).not.toContain('ud-usage-chart-rate-svg')
     // The 4-grid keeps the shared cache hit rate helper (100 / 400).
     expect(html).toContain('25.0%')
   }
@@ -207,12 +210,12 @@ it('falls back to the token chart with the cache hit rate axis for unpriced mode
   }))
   expect(html).toContain('每天处理的 token')
   expect(html).not.toContain('每天费用')
-  expect(html).toContain('ud-usage-chart-with-rate')
-  expect(html).toContain('ud-usage-chart-rate-y')
-  expect(html).toContain('ud-usage-chart-rate-svg')
-  for (const tick of ['0%', '50%', '100%']) expect(html).toContain(`>${tick}<`)
-  expect(html).not.toContain('ud-usage-chart-y-right')
-  expect(html).toContain('model-chart-legend')
+  expect(html).toContain('ud-usage-chart-dual')
+  expect(html).toContain('ud-usage-chart-y-right')
+  for (const tick of ['0%', '25%', '50%', '75%', '100%']) expect(html).toContain(`>${tick}<`)
+  expect(html).not.toContain('model-chart-header')
+  expect(html).not.toContain('model-chart-legend')
+  expect(html).not.toContain('ud-usage-chart-rate-svg')
   expect(html).toContain('缓存命中率')
   // 150 / (150 + 450) input tokens.
   expect(html).toContain('25.0%')
