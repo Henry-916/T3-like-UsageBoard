@@ -279,3 +279,110 @@ test('restores stale display-only cache and persists removal across hydration an
     await rm(userData, { recursive: true, force: true })
   }
 })
+
+test('pushes a completed account progressively before slower probes finish', async () => {
+  const slow: DiscoveredAccount = { id: 'slow', provider: 'claude', displayName: 'Slow', enabled: true, origin: 'native' }
+  const fast: DiscoveredAccount = { id: 'fast', provider: 'opencode', displayName: 'Fast', enabled: true, origin: 'manual' }
+  let releaseSlow!: () => void
+  const slowGate = new Promise<void>(resolve => { releaseSlow = resolve })
+  let pushProgress!: (report: LimitsReport) => void
+  const progressed = new Promise<LimitsReport>(resolve => { pushProgress = resolve })
+  const updates: LimitsReport[] = []
+  const service = createLimitsService({
+    discover: async () => [slow, fast],
+    probes: {
+      opencode: async () => ({
+        kind: 'ok', fingerprint: 'fast-fp',
+        windows: [{ id: 'rolling', kind: 'session', label: '5h', usedPercent: 12 }]
+      }),
+      claude: async () => {
+        await slowGate
+        return { kind: 'ok', fingerprint: 'slow-fp', windows: [{ id: 'seven_day', kind: 'weekly', label: 'Weekly', usedPercent: 30 }] }
+      },
+      antigravity: unsupported, codex: unsupported
+    },
+    readCredential: async () => undefined, getManualApiKey: async () => undefined,
+    onUpdate: report => {
+      updates.push(report)
+      if (report.refreshing && report.accounts.some(account => account.id === 'fast')
+        && !report.accounts.some(account => account.id === 'slow')) pushProgress(report)
+    }
+  })
+  const refresh = service.refresh()
+  const early = await progressed
+  expect(early.accounts).toMatchObject([{ id: 'fast', stale: false }])
+  expect(updates.at(-1)?.refreshing).toBe(true)
+  releaseSlow()
+  const final = await refresh
+  expect(final.refreshing).toBe(false)
+  // Final ordering stays discovery order (slow first), not probe completion order.
+  expect(final.accounts.map(account => account.id)).toEqual(['slow', 'fast'])
+  expect(updates.at(-1)).toBe(final)
+  await new Promise(resolve => setTimeout(resolve, 200))
+  expect(updates.at(-1)).toBe(final)
+  service.stop()
+})
+
+test('progressive pushes keep the discovery-order dedupe winner for equal-rank duplicates', async () => {
+  const first: DiscoveredAccount = { id: 'first', provider: 'opencode', displayName: 'First', enabled: true, origin: 'native' }
+  const second: DiscoveredAccount = { ...first, id: 'second', displayName: 'Second' }
+  let releaseFirst!: () => void
+  const firstGate = new Promise<void>(resolve => { releaseFirst = resolve })
+  let pushProgress!: (report: LimitsReport) => void
+  const progressed = new Promise<LimitsReport>(resolve => { pushProgress = resolve })
+  const service = createLimitsService({
+    discover: async () => [first, second],
+    probes: {
+      opencode: async account => {
+        if (account.id === 'first') {
+          await firstGate
+          return { kind: 'ok', fingerprint: 'shared', plan: 'first-plan', windows: [{ id: 'rolling', kind: 'session', label: '5h', usedPercent: 10 }] }
+        }
+        return { kind: 'ok', fingerprint: 'shared', plan: 'second-plan', windows: [{ id: 'rolling', kind: 'session', label: '5h', usedPercent: 20 }] }
+      },
+      antigravity: unsupported, claude: unsupported, codex: unsupported
+    },
+    readCredential: async () => undefined, getManualApiKey: async () => undefined,
+    onUpdate: report => {
+      if (report.refreshing && report.accounts.some(account => account.id === 'second')) pushProgress(report)
+    }
+  })
+  const refresh = service.refresh()
+  const early = await progressed
+  expect(early.accounts).toMatchObject([{ id: 'second' }])
+  releaseFirst()
+  const final = await refresh
+  expect(final.accounts).toHaveLength(1)
+  expect(final.accounts[0]).toMatchObject({ id: 'first', plan: 'first-plan' })
+  service.stop()
+})
+
+test('aborting a refresh stops progressive pushes without leaking a pending timer', async () => {
+  const fast: DiscoveredAccount = { id: 'fast', provider: 'opencode', displayName: 'Fast', enabled: true, origin: 'manual' }
+  const slow: DiscoveredAccount = { id: 'slow', provider: 'claude', displayName: 'Slow', enabled: true, origin: 'native' }
+  let fastDone!: () => void
+  const fastFinished = new Promise<void>(resolve => { fastDone = resolve })
+  const updates: LimitsReport[] = []
+  const service = createLimitsService({
+    discover: async () => [fast, slow],
+    probes: {
+      opencode: async () => {
+        fastDone()
+        return { kind: 'ok', fingerprint: 'fast-fp', windows: [{ id: 'rolling', kind: 'session', label: '5h', usedPercent: 12 }] }
+      },
+      claude: async () => new Promise(() => undefined),
+      antigravity: unsupported, codex: unsupported
+    },
+    readCredential: async () => undefined, getManualApiKey: async () => undefined,
+    progressThrottleMs: 60, onUpdate: report => updates.push(report)
+  })
+  const refresh = service.refresh()
+  await fastFinished
+  await new Promise(resolve => setTimeout(resolve, 10))
+  service.stop()
+  const publishedAtStop = updates.length
+  await expect(refresh).resolves.toBe(service.get())
+  await new Promise(resolve => setTimeout(resolve, 150))
+  expect(updates).toHaveLength(publishedAtStop)
+  expect(service.get().refreshing).toBe(true)
+})

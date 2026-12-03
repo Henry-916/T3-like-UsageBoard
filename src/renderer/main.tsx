@@ -26,6 +26,7 @@ type Modal = AppModal
 function App() {
   const [range, setRange] = useState<UsageRange>('30d')
   const [view, setView] = useState<UsageView>('cost')
+  const [preferencesReady, setPreferencesReady] = useState(false)
   const modifiedPreferences = useRef({ window: false, tab: false, hiddenProviders: false })
   const [hiddenProviders, setHiddenProviders] = useState<UsageProviderKind[]>([])
   const hiddenProviderSet = useMemo(() => new Set(hiddenProviders), [hiddenProviders])
@@ -38,11 +39,20 @@ function App() {
   const maximizedRevision = useRef(0)
   const keepHourlyWindow = modal?.kind === 'period' || modal?.kind === 'model' || modal?.kind === 'prices'
   const { summary, query, pending, refreshing, failed, refresh, refreshPeriod, reprice, refreshProvider } =
-    useUsageData(range, keepHourlyWindow)
+    useUsageData(range, keepHourlyWindow, preferencesReady)
   const limits = useLimitsData()
   const updates = useUpdates()
   const activeRefreshing = view === 'limits' ? limits.refreshing : refreshing
-  const refreshActive = view === 'limits' ? limits.refresh : refresh
+  const refreshLimits = limits.refresh
+  const refreshActive = useCallback(() => {
+    if (view === 'limits') {
+      void refreshLimits()
+      void refresh()
+    } else {
+      void refresh()
+      void refreshLimits()
+    }
+  }, [refresh, refreshLimits, view])
   const seenModels = useMemo(() => summary?.seenModels ?? [...new Set(summary?.buckets.map((bucket) => bucket.model))], [summary])
   const visibleBuckets = useMemo(
     () => visibleUsage(summary?.buckets ?? [], hiddenProviderSet),
@@ -111,7 +121,9 @@ function App() {
       if (preferences.hiddenProviders && !modifiedPreferences.current.hiddenProviders) {
         setHiddenProviders([...new Set(preferences.hiddenProviders)])
       }
-    }).catch(() => undefined)
+    }).catch(() => undefined).finally(() => {
+      if (active) setPreferencesReady(true)
+    })
     return () => { active = false }
   }, [])
 
@@ -181,7 +193,7 @@ function App() {
         const key = event.key.toLowerCase()
         if (key === 'r' && !activeRefreshing) {
           event.preventDefault()
-          void refreshActive()
+          refreshActive()
         } else if (key === 'c' || key === 't' || key === 'a') {
           event.preventDefault()
           selectView(key === 'c' ? 'cost' : key === 't' ? 'tokens' : 'limits')

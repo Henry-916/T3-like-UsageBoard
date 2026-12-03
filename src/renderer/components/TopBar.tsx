@@ -72,7 +72,6 @@ export function TopBar({ hiddenProviders, range, view, refreshing, maximized, up
     : visible.length === 0 ? '无提供方'
     : visible.length === 1 ? providerInfo[visible[0]].label
     : `${visible.length} 个提供方`
-  const refreshLabel = view === 'limits' ? '刷新额度' : '刷新用量'
   const maximizeLabel = maximized ? '向下还原' : '最大化'
   const updateStatus = updates.state?.status
   const showUpdate = showUpdateCapsule(updates.state)
@@ -203,7 +202,7 @@ export function TopBar({ hiddenProviders, range, view, refreshing, maximized, up
               }}><X size={12} aria-hidden="true" /></button>
             </div>
           )}
-          <button type="button" className="icon-button" aria-label={refreshLabel} title={`${refreshLabel} (R)`}
+          <button type="button" className="icon-button" aria-label="刷新" title="刷新 (R)"
             aria-busy={refreshing} disabled={refreshing} onClick={onRefresh}>
             <RefreshCw size={15} className={refreshing ? 'motion-safe:animate-spin' : undefined} aria-hidden="true" />
           </button>

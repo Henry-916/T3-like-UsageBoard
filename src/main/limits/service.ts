@@ -21,12 +21,17 @@ interface Options {
   userData?: string
   consumeCodexCredit?: (account: DiscoveredAccount, context: LimitsProbeContext, creditId?: string) => Promise<ConsumeResetCreditOutcome>
   resetRecheckDelaysMs?: readonly number[]
+  progressThrottleMs?: number
 }
 
 const rank = { native: 0, manual: 1 }
 type Reading = {
   data: LimitAccountReading
   identity: string
+}
+type Snapshot = {
+  readings: Map<string, Reading>
+  issues: Map<string, LimitAccountIssue>
 }
 
 async function deadline<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> {
@@ -41,7 +46,7 @@ async function deadline<T>(signal: AbortSignal, run: () => Promise<T>): Promise<
 export function createLimitsService({
   discover, probes, readCredential, getManualApiKey, recordIdentity, onUpdate,
   fetch = globalThis.fetch, now = Date.now, timeoutMs = 60_000, intervalMs = 300_000, userData,
-  consumeCodexCredit, resetRecheckDelaysMs = [0, 1000, 2000, 4000]
+  consumeCodexCredit, resetRecheckDelaysMs = [0, 1000, 2000, 4000], progressThrottleMs = 120
 }: Options) {
   const readings = new Map<string, Reading>()
   const issues = new Map<string, LimitAccountIssue>()
@@ -55,20 +60,20 @@ export function createLimitsService({
   const lifetime = new AbortController()
   let switching = false
 
-  function publish(refreshing: boolean, checkedAt = report.checkedAt): LimitsReport {
+  function publish(refreshing: boolean, checkedAt = report.checkedAt, source: Snapshot = { readings, issues }): LimitsReport {
     const groups = new Map<string, Reading>()
-    for (const reading of readings.values()) {
+    for (const reading of source.readings.values()) {
       const prev = groups.get(reading.identity)
       if (!prev || Number(prev.data.stale) > Number(reading.data.stale)
         || (prev.data.stale === reading.data.stale && rank[prev.data.origin] < rank[reading.data.origin])) {
         groups.set(reading.identity, reading)
       }
     }
-    const fresh = [...readings.values()].filter(({ data }) => !data.stale)
-    const visibleIssues = [...issues.values()].filter(issue => !fresh.some(({ data, identity }) =>
+    const fresh = [...source.readings.values()].filter(({ data }) => !data.stale)
+    const visibleIssues = [...source.issues.values()].filter(issue => !fresh.some(({ data, identity }) =>
       data.id !== issue.id && data.provider === issue.provider
       && ((data.displayName !== '未知账号' && data.displayName !== '正在识别…' && data.displayName === issue.displayName)
-        || identity === readings.get(issue.id)?.identity)))
+        || identity === source.readings.get(issue.id)?.identity)))
     report = {
       accounts: [...groups.values()].map(({ data }) => data),
       ...(visibleIssues.length ? { issues: visibleIssues } : {}),
@@ -76,6 +81,39 @@ export function createLimitsService({
     }
     onUpdate(report)
     return report
+  }
+
+  function applyReading(store: Snapshot, original: DiscoveredAccount, latest: DiscoveredAccount, result: LimitsProbeResult, before: Reading | undefined, checkedAt: string): void {
+    const { id, displayName, origin, provider, current, canSwitch } = latest
+    let prev = before
+    if (current && before?.data.displayName !== displayName) {
+      store.readings.delete(id)
+      prev = undefined
+    }
+    if (result.kind === 'failed') {
+      store.issues.set(id, { id, displayName, origin, provider, reason: result.reason ?? 'failed', cached: Boolean(prev) })
+    } else {
+      store.issues.delete(id)
+    }
+    if (result.kind === 'ok' && result.windows.length) {
+      const fallback = original.dataDir ?? original.credentialPath ?? original.credentialPaths?.[0]
+      const identity = latest.email ? `${provider}:email:${identityKey(latest.email)}`
+        : result.fingerprint ? `${provider}:fp:${result.fingerprint}`
+        : prev?.identity ?? `${provider}:path:${fallback ? pathKey(fallback) : id}`
+      store.readings.set(id, {
+        identity,
+        data: {
+          id, displayName, origin, provider, current, canSwitch, windows: result.windows, plan: result.plan, resetCredits: result.resetCredits,
+          resetCreditsExpiresAt: result.resetCreditsExpiresAt, nextResetCreditId: result.nextResetCreditId,
+          checkedAt, stale: false,
+          previous: prev?.identity === identity ? { checkedAt: prev.data.checkedAt, windows: prev.data.windows } : undefined
+        }
+      })
+    } else if (result.kind === 'failed' && prev) {
+      store.readings.set(id, { ...prev, data: { ...prev.data, displayName, current, canSwitch, stale: true } })
+    } else {
+      store.readings.delete(id)
+    }
   }
 
   async function hydrate(): Promise<void> {
@@ -109,6 +147,22 @@ export function createLimitsService({
   async function run(controller: AbortController): Promise<LimitsReport> {
     const signal = controller.signal
     publish(true)
+    let progressTimer: ReturnType<typeof setTimeout> | undefined
+    let overlay: () => Snapshot = () => ({ readings, issues })
+    const cancelProgress = () => {
+      if (progressTimer !== undefined) {
+        clearTimeout(progressTimer)
+        progressTimer = undefined
+      }
+    }
+    const scheduleProgress = () => {
+      if (progressTimer !== undefined) return
+      progressTimer = setTimeout(() => {
+        progressTimer = undefined
+        if (!signal.aborted) publish(true, report.checkedAt, overlay())
+      }, progressThrottleMs)
+      progressTimer.unref()
+    }
     try {
       const accounts = (await discover()).filter(account => account.enabled)
       const activeIds = new Set(accounts.map(account => account.id))
@@ -120,11 +174,35 @@ export function createLimitsService({
         void cache?.save(readings)
         publish(true)
       }
+      // Progressive results live in a staged copy; the live maps stay untouched so the final
+      // pass keeps the original discovery-order insertion and delete-then-insert semantics.
+      const staged: Snapshot = { readings: new Map(readings), issues: new Map(issues) }
+      const touched = new Set<string>()
+      overlay = () => {
+        const merge = <T>(base: Map<string, T>, next: Map<string, T>): Map<string, T> => {
+          const merged = new Map<string, T>()
+          for (const [id, value] of base) {
+            if (!touched.has(id)) merged.set(id, value)
+            else {
+              const stagedValue = next.get(id)
+              if (stagedValue !== undefined) merged.set(id, stagedValue)
+            }
+          }
+          for (const account of accounts) {
+            if (!touched.has(account.id) || base.has(account.id)) continue
+            const stagedValue = next.get(account.id)
+            if (stagedValue !== undefined) merged.set(account.id, stagedValue)
+          }
+          return merged
+        }
+        return { readings: merge(readings, staged.readings), issues: merge(issues, staged.issues) }
+      }
       const results = await Promise.all(accounts.map(async (account): Promise<{ account: DiscoveredAccount; result: LimitsProbeResult }> => {
         const timeout = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
         const source = account.credentialSource ?? account
+        let result: LimitsProbeResult
         try {
-          const result = await deadline(timeout, () => {
+          result = await deadline(timeout, () => {
             const job = (async () => {
               const manualApiKey = await getManualApiKey(source)
               timeout.throwIfAborted()
@@ -141,12 +219,20 @@ export function createLimitsService({
             void job.then(forget, forget)
             return job
           })
-          return { account, result }
         } catch {
-          return { account, result: { kind: 'failed' } }
+          result = { kind: 'failed' }
         }
+        // Accounts with an already known identity can surface before slower probes finish;
+        // accounts awaiting email reconciliation stay back so their identity remains final.
+        if (!signal.aborted && (account.email || account.provider === 'opencode')) {
+          applyReading(staged, account, account, result, readings.get(account.id), new Date(now()).toISOString())
+          touched.add(account.id)
+          scheduleProgress()
+        }
+        return { account, result }
       }))
       signal.throwIfAborted()
+      cancelProgress()
       let reconciled: Map<string, DiscoveredAccount> | undefined
       if (recordIdentity && accounts.some(account => !account.email && account.provider !== 'opencode')) {
         await Promise.all(results.filter(({ account, result }) => !account.email && result.kind !== 'ok')
@@ -155,6 +241,7 @@ export function createLimitsService({
         signal.throwIfAborted()
       }
       const checkedAt = new Date(now()).toISOString()
+      const live: Snapshot = { readings, issues }
       for (const { account, result } of results) {
         const latest = reconciled ? reconciled.get(account.id) : account
         if (!latest) {
@@ -162,38 +249,13 @@ export function createLimitsService({
           issues.delete(account.id)
           continue
         }
-        const { id, displayName, origin, provider, current, canSwitch } = latest
-        if (current && readings.get(id)?.data.displayName !== displayName) readings.delete(id)
-        const prev = readings.get(id)
-        if (result.kind === 'failed') {
-          issues.set(id, { id, displayName, origin, provider, reason: result.reason ?? 'failed', cached: Boolean(prev) })
-        } else {
-          issues.delete(id)
-        }
-        if (result.kind === 'ok' && result.windows.length) {
-          const fallback = account.dataDir ?? account.credentialPath ?? account.credentialPaths?.[0]
-          const identity = latest.email ? `${provider}:email:${identityKey(latest.email)}`
-            : result.fingerprint ? `${provider}:fp:${result.fingerprint}`
-            : prev?.identity ?? `${provider}:path:${fallback ? pathKey(fallback) : id}`
-          readings.set(id, {
-            identity,
-            data: {
-              id, displayName, origin, provider, current, canSwitch, windows: result.windows, plan: result.plan, resetCredits: result.resetCredits,
-              resetCreditsExpiresAt: result.resetCreditsExpiresAt, nextResetCreditId: result.nextResetCreditId,
-              checkedAt, stale: false,
-              previous: prev?.identity === identity ? { checkedAt: prev.data.checkedAt, windows: prev.data.windows } : undefined
-            }
-          })
-        } else if (result.kind === 'failed' && prev) {
-          readings.set(id, { ...prev, data: { ...prev.data, displayName, current, canSwitch, stale: true } })
-        } else {
-          readings.delete(id)
-        }
+        applyReading(live, account, latest, result, readings.get(account.id), checkedAt)
       }
       publish(false, checkedAt)
       await cache?.save(readings)
       return report
     } catch {
+      cancelProgress()
       if (signal.aborted) return report
       for (const [id, prev] of readings) readings.set(id, { ...prev, data: { ...prev.data, stale: true } })
       return publish(false, new Date(now()).toISOString())
