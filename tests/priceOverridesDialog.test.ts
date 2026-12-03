@@ -1295,17 +1295,15 @@ describe('PriceOverridesDialog model picker', () => {
     expect(modelInput(nodes).props.value).toBe('aaa/first')
   })
 
-  it.each([false, true])('routes Cancel to Back when opened from a model (%s), otherwise to Close', async (stacked) => {
+  it.each([false, true])('routes Cancel and the dialog close controls to onClose (stacked: %s)', async (stacked) => {
     mockApi(Promise.resolve(presets), { priceOverrides: {} })
     render()
     await Promise.resolve()
     const onClose = vi.fn()
-    const onBack = stacked ? vi.fn() : undefined
-    const nodes = render(undefined, { onClose, onBack })
-    expect(nodes.find(({ type }) => type === UsageDialog)!.props).toMatchObject({ onClose, onBack, stacked })
+    const nodes = render(undefined, { onClose, stacked })
+    expect(nodes.find(({ type }) => type === UsageDialog)!.props).toMatchObject({ onClose, stacked })
     nodes.find(({ type, props }) => type === 'button' && props.children === '取消')!
       .props.onClick!({ currentTarget: {} as HTMLButtonElement })
-    expect(onClose).toHaveBeenCalledTimes(stacked ? 0 : 1)
-    if (onBack) expect(onBack).toHaveBeenCalledOnce()
+    expect(onClose).toHaveBeenCalledOnce()
   })
 })

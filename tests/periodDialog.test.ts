@@ -102,9 +102,8 @@ type TestProps = {
   query?: UsageSummaryInput
   metric?: string
   ref?: { current: unknown }
-  onBack?: () => void
   onClose?: () => void
-  onClick?: () => void
+  onClick?: (event?: { detail: number }) => void
   onKeyDown?: (event: { key: string; preventDefault: () => void; stopPropagation: () => void }) => void
   onRefresh?: () => Promise<void> | void
   onSelectModel?: (model: unknown) => void
@@ -454,40 +453,34 @@ describe('UsageDialog layered close', () => {
     expect(onClose).toHaveBeenCalledTimes(2)
   })
 
-  it('opens natively and sends Escape or Back to the parent, but X to close', () => {
+  it('opens the stacked layer natively and uses the same close callback for Escape and X', () => {
     const onClose = vi.fn()
-    const onBack = vi.fn()
     const showModal = vi.fn()
     const nodes = renderView(() => {
-      const view = UsageDialog({ title: '模型', onClose, onBack, stacked: true, children: body })
+      const view = UsageDialog({ title: '模型', onClose, stacked: true, children: body })
       byType(elements(view), 'dialog')!.props.ref!.current = { showModal }
       return view
     })
     expect(showModal).toHaveBeenCalledOnce()
     expect(byClass(nodes, 'dialog-stacked')).toBeDefined()
-    const back = byClass(nodes, 'dialog-back')!
+    expect(byClass(nodes, 'dialog-back')).toBeUndefined()
     const close = byClass(nodes, 'dialog-close')!
-    expect(back.props['aria-label']).toBe('返回上一层')
-    expect(back.props.title).toBe('返回 (Esc)')
-    expect(close.props.title).toBe('关闭')
+    expect(close.props.title).toBe('关闭 (Esc)')
     const preventDefault = vi.fn()
     byType(nodes, 'dialog')!.props.onCancel!({ preventDefault })
-    back.props.onClick!()
     expect(preventDefault).toHaveBeenCalledOnce()
-    expect(onBack).toHaveBeenCalledTimes(2)
-    expect(onClose).not.toHaveBeenCalled()
-    close.props.onClick!()
     expect(onClose).toHaveBeenCalledOnce()
+    close.props.onClick!()
+    expect(onClose).toHaveBeenCalledTimes(2)
   })
 
-  it('ignores Escape and disables Back and X while busy', () => {
+  it('prevents native Escape dismissal and disables X while busy', () => {
     const onClose = vi.fn()
-    const onBack = vi.fn()
-    const nodes = renderView(() => UsageDialog({ title: '模型', onClose, onBack, busy: true, children: body }))
-    byType(nodes, 'dialog')!.props.onCancel!({ preventDefault: vi.fn() })
+    const nodes = renderView(() => UsageDialog({ title: '模型', onClose, busy: true, children: body }))
+    const preventDefault = vi.fn()
+    byType(nodes, 'dialog')!.props.onCancel!({ preventDefault })
+    expect(preventDefault).toHaveBeenCalledOnce()
     expect(onClose).not.toHaveBeenCalled()
-    expect(onBack).not.toHaveBeenCalled()
-    expect(byClass(nodes, 'dialog-back')!.props.disabled).toBe(true)
     expect(byClass(nodes, 'dialog-close')!.props.disabled).toBe(true)
   })
 })
@@ -623,9 +616,9 @@ describe('model switcher interaction', () => {
     expect(focus).toHaveBeenCalledOnce()
 
     const closed = mount()
-    byClass(closed, 'model-switcher-trigger')!.props.onClick!()
-    // Native Enter on the focused option and a mouse click use the same button action.
-    mount().filter(({ props }) => props.role === 'option')[1]!.props.onClick!()
+    byClass(closed, 'model-switcher-trigger')!.props.onClick!({ detail: 0 })
+    // Native keyboard activation dispatches a click with detail 0.
+    mount().filter(({ props }) => props.role === 'option')[1]!.props.onClick!({ detail: 0 })
     expect(onSelect).toHaveBeenCalledExactlyOnceWith({ provider: 'codex', model: 'other' })
     expect(onOpenChange).toHaveBeenLastCalledWith(false)
     expect(focus).toHaveBeenCalledTimes(2)

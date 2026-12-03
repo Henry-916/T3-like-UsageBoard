@@ -1,14 +1,23 @@
-import { createElement } from 'react'
+import { readFileSync } from 'node:fs'
+import * as React from 'react'
+import { createElement, type ReactElement, type ReactPortal } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { expect, it, vi } from 'vitest'
-import { modelSwitcherItems } from '../src/renderer/components/ModelSwitcher'
+import { afterEach, expect, it, vi } from 'vitest'
+import { ModelSwitcher, modelSwitcherItems } from '../src/renderer/components/ModelSwitcher'
 import { UsageModelDialog } from '../src/renderer/components/UsageModelDialog'
 import { EMPTY_TOTALS, type UsageBucket, type UsageProviderKind } from '../src/shared/types'
+
+vi.mock('react', { spy: true })
 
 vi.mock('../src/renderer/components/UsageDialog', () => ({
   UsageDialog: ({ title, subtitle, children, headerActions }: any) =>
     createElement('section', null, title, subtitle, headerActions, children)
 }))
+
+afterEach(() => {
+  vi.resetAllMocks()
+  vi.unstubAllGlobals()
+})
 
 it('renders a 3-column peak/off-peak table for off-peak discount models and refresh action', () => {
   const html = renderToStaticMarkup(createElement(UsageModelDialog, {
@@ -171,7 +180,7 @@ it('orders title switcher candidates exactly like the model table and keeps thei
     .toEqual(['alpha', 'delta', 'charlie', 'bravo'])
 })
 
-it('switches models from the title trigger with the price note outside it', () => {
+it('renders an arrowless model title trigger with the price note outside it', () => {
   const html = renderToStaticMarkup(createElement(UsageModelDialog, {
     model: { provider: 'opencode', model: 'alpha' },
     buckets: [fill('alpha', 3, 300), fill('bravo', 1, 100)],
@@ -182,14 +191,15 @@ it('switches models from the title trigger with the price note outside it', () =
     onRefresh: async () => undefined,
     onPrice: () => undefined, onSelectModel: () => undefined, onClose: () => undefined
   }))
-  expect(html).toContain('class="model-switcher-trigger"')
-  expect(html).toContain('aria-haspopup="listbox"')
-  expect(html).toContain('aria-expanded="false"')
-  const triggerEnd = html.indexOf('</button>')
-  expect(html.indexOf('alpha')).toBeLessThan(triggerEnd)
+  const trigger = html.match(/<button\b[^>]*class="model-switcher-trigger"[^>]*>.*?<\/button>/)?.[0]
+  expect(trigger).toBeDefined()
+  expect(trigger).toContain('aria-haspopup="listbox"')
+  expect(trigger).toContain('aria-expanded="false"')
+  expect(trigger).toContain('alpha')
+  expect(trigger).not.toContain('lucide-chevron-down')
   // The `?` price note stays outside the trigger so it never opens the menu.
-  expect(html.slice(0, triggerEnd)).not.toContain('查看生效单价')
-  expect(html.indexOf('查看生效单价')).toBeGreaterThan(triggerEnd)
+  expect(trigger).not.toContain('查看生效单价')
+  expect(html.indexOf('查看生效单价')).toBeGreaterThan(html.indexOf(trigger!) + trigger!.length)
 })
 
 it('keeps the static title with a single candidate or without a switch handler', () => {
@@ -212,4 +222,96 @@ it('keeps the static title with a single candidate or without a switch handler',
     buckets: [fill('alpha', 3, 300), fill('bravo', 1, 100)]
   }))
   expect(noHandler).not.toContain('model-switcher-trigger')
+})
+
+function mountSwitcher() {
+  const model = { provider: 'opencode' as const, model: 'alpha' }
+  const items = modelSwitcherItems([fill('alpha', 3, 300), fill('bravo', 1, 100)], 'cost')
+  const onSelect = vi.fn()
+  const triggerFocus = vi.fn()
+  const optionFocus = vi.fn()
+  const rect = { width: 300, height: 80, top: 100, bottom: 180, left: 100 }
+  const host = { nodeType: 1 }
+  const trigger = { focus: triggerFocus, getBoundingClientRect: () => rect }
+  const option = { focus: optionFocus, scrollIntoView: vi.fn() }
+  let popoverOpen = false
+  const panel = {
+    style: {}, scrollHeight: 80, querySelector: () => null,
+    getBoundingClientRect: () => rect,
+    querySelectorAll: () => [option, option],
+    matches: () => popoverOpen,
+    showPopover: () => { popoverOpen = true },
+    hidePopover: () => { popoverOpen = false }
+  }
+  // Use the already-resolved portal host; simulate commits without a browser DOM.
+  const states: unknown[] = [host, false, 0]
+  let stateIndex = 0
+  let refIndex = 0
+  const refs: { current: unknown }[] = []
+  let layout: (() => void) | undefined
+  vi.mocked(React.useId).mockReturnValue('model-listbox')
+  vi.mocked(React.useRef).mockImplementation((current) => refs[refIndex++] ??= { current })
+  vi.mocked(React.useState).mockImplementation(() => {
+    const index = stateIndex++
+    return [states[index], (next: unknown) => { states[index] = next }]
+  })
+  vi.mocked(React.useEffect).mockImplementation(() => {})
+  vi.mocked(React.useLayoutEffect).mockImplementation((effect) => { layout = effect })
+  vi.stubGlobal('window', { innerWidth: 1280, innerHeight: 800 })
+  const render = () => {
+    stateIndex = refIndex = 0
+    const view = ModelSwitcher({ model, items, metric: 'cost', onSelect })
+    const [button, portal] = view.props.children as [ReactElement<any>, ReactPortal]
+    const menu = portal.children as ReactElement<any>
+    button.props.ref.current = trigger
+    menu.props.ref.current = panel
+    layout?.()
+    return { button, menu, option: menu.props.children.props.children[1] as ReactElement<any> }
+  }
+  return { render, onSelect, triggerFocus, optionFocus }
+}
+
+it('does not force focus when the pointer opens, closes, or selects from the model switcher', () => {
+  const { render, onSelect, triggerFocus, optionFocus } = mountSwitcher()
+  const click = { detail: 1 }
+  render().button.props.onClick(click)
+  const opened = render()
+  expect(opened.button.props['aria-expanded']).toBe(true)
+  expect(optionFocus).not.toHaveBeenCalled()
+  opened.button.props.onClick(click)
+  expect(render().button.props['aria-expanded']).toBe(false)
+  expect(triggerFocus).not.toHaveBeenCalled()
+
+  render().button.props.onClick(click)
+  render().option.props.onClick(click)
+  expect(onSelect).toHaveBeenCalledExactlyOnceWith({ provider: 'opencode', model: 'bravo' })
+  expect(render().button.props['aria-expanded']).toBe(false)
+  expect(triggerFocus).not.toHaveBeenCalled()
+})
+
+it('focuses an option on keyboard activation and restores trigger focus after selection or Escape', () => {
+  const { render, onSelect, triggerFocus, optionFocus } = mountSwitcher()
+  const keyboardClick = { detail: 0 }
+  render().button.props.onClick(keyboardClick)
+  const opened = render()
+  expect(optionFocus).toHaveBeenCalledOnce()
+  opened.option.props.onClick(keyboardClick)
+  expect(onSelect).toHaveBeenCalledExactlyOnceWith({ provider: 'opencode', model: 'bravo' })
+  expect(triggerFocus).toHaveBeenCalledOnce()
+
+  render().button.props.onClick(keyboardClick)
+  const escape = { key: 'Escape', preventDefault: vi.fn(), stopPropagation: vi.fn() }
+  render().menu.props.onKeyDown(escape)
+  expect(escape.stopPropagation).toHaveBeenCalledOnce()
+  expect(render().button.props['aria-expanded']).toBe(false)
+  expect(triggerFocus).toHaveBeenCalledTimes(2)
+})
+
+it('disables text selection on the model switcher and price note surfaces', () => {
+  const css = readFileSync(new URL('../src/renderer/styles/globals.css', import.meta.url), 'utf8')
+  const nonSelectable = Array.from(css.matchAll(/([^{}]+)\{[^{}]*\buser-select:\s*none;[^{}]*\}/g))
+    .flatMap(([, selectors]) => selectors.split(',').map((selector) => selector.trim()))
+  expect(nonSelectable).toEqual(expect.arrayContaining([
+    '.model-switcher-trigger', '.model-switcher-menu', '.model-price-note', '.model-price-tip'
+  ]))
 })

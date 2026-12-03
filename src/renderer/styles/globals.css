@@ -299,8 +299,6 @@ button:disabled { cursor: default; }
   flex: none;
 }
 .dialog-title-row { display: flex; align-items: center; gap: 6px; }
-/* The back button (30px) plus the title gap (6px) shifts the subtitle to the title text. */
-.dialog-title-row:has(.dialog-back) + p { margin-inline-start: 36px; }
 .dialog-header h2 { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 18px; font-weight: 600; overflow-wrap: anywhere; }
 .dialog-header p { margin-top: 5px; color: var(--color-subtle); font-size: 12px; }
 .dialog-header-actions { position: absolute; top: 14px; right: 14px; display: flex; align-items: center; gap: 2px; }
@@ -311,6 +309,7 @@ button:disabled { cursor: default; }
 .model-dialog-body > * { flex: none; }
 .model-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
 .model-stats .stat { position: relative; }
+.model-switcher-trigger, .model-switcher-menu, .model-price-note, .model-price-tip { user-select: none; }
 .model-price-note { position: relative; display: inline-flex; margin-inline-start: 4px; vertical-align: middle; }
 .model-price-note > button { display: inline-flex; padding: 1px; border-radius: 3px; color: var(--color-subtle); }
 .model-price-note > button:is(:hover, :focus-visible) { color: var(--color-ink); }
@@ -369,8 +368,6 @@ button:disabled { cursor: default; }
 }
 .model-switcher-trigger:hover { background: var(--hover); }
 .model-switcher-trigger[aria-expanded="true"] { background: var(--control-active); }
-.model-switcher-trigger > svg:last-child { flex: none; color: var(--color-subtle); }
-.model-switcher-trigger:is(:hover, [aria-expanded="true"]) > svg:last-child { color: var(--color-ink); }
 .model-switcher-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .model-switcher-menu {
   position: fixed;

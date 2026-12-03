@@ -573,10 +573,10 @@ type PeakTip = {
   top?: number
 }
 
-export function PriceOverridesDialog({ initialModel, models, unpricedModels, windowModelTokens, seenModelTokens, onClose, onBack, onSaved }: {
+export function PriceOverridesDialog({ initialModel, models, unpricedModels, windowModelTokens, seenModelTokens, onClose, stacked, onSaved }: {
   initialModel?: string; models: readonly string[]; unpricedModels?: ReadonlySet<string>
   windowModelTokens?: ReadonlyMap<string, number>; seenModelTokens?: Readonly<Record<string, number>>
-  onClose: () => void; onBack?: () => void; onSaved: () => void
+  onClose: () => void; stacked?: boolean; onSaved: () => void
 }) {
   const [rows, setRows] = useState<PriceRow[] | null>(null)
   const [presets, setPresets] = useState<PricePreset[]>([])
@@ -1034,7 +1034,7 @@ export function PriceOverridesDialog({ initialModel, models, unpricedModels, win
   }
 
   return (
-    <UsageDialog title="自定义模型价格" wide stacked={!!onBack} busy={saving} onBack={onBack} onClose={onClose}>
+    <UsageDialog title="自定义模型价格" wide stacked={stacked} busy={saving} onClose={onClose}>
       <form className="dialog-form" onSubmit={(event) => void save(event)} aria-busy={saving}
         onKeyDownCapture={(event) => {
           if (event.key !== 'Escape') return
@@ -1338,7 +1338,7 @@ export function PriceOverridesDialog({ initialModel, models, unpricedModels, win
         </div>
         <footer className="dialog-footer">
           <button type="button" className="action-button" disabled={saving}
-            onClick={onBack ?? onClose}>取消</button>
+            onClick={onClose}>取消</button>
           <button type="submit" className="action-button primary-action" disabled={saving || rows === null || !changed}>
             {saving ? '正在保存…' : '保存'}
           </button>

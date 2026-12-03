@@ -14,7 +14,7 @@ import { UsageProviderChart } from './UsageProviderChart'
 import { UsageShareBar } from './UsageShareBar'
 
 export function UsageModelDialog({ model, buckets, query, metric, hiddenProviders, price, period, active = true,
-  onRefresh, onPrice, onSelectModel, onBack, onClose }: {
+  onRefresh, onPrice, onSelectModel, stacked, onClose }: {
   model: UsageModel; buckets: readonly UsageBucket[]; query: UsageSummaryInput; metric: UsageMetric
   hiddenProviders: ReadonlySet<UsageProviderKind>; price?: UsageModelPrice
   period?: UsagePeriod
@@ -24,8 +24,8 @@ export function UsageModelDialog({ model, buckets, query, metric, hiddenProvider
   onPrice: () => void
   /** Provided when the dialog can switch to the other models in the same window. */
   onSelectModel?: (model: UsageModel) => void
-  /** Present when this dialog was opened from a parent layer; Esc and ← step back. */
-  onBack?: () => void
+  /** Use the softer backdrop when a period dialog is underneath. */
+  stacked?: boolean
   onClose: () => void
 }) {
   const periodBuckets = useMemo(() => period ? selectPeriodBuckets(buckets, period) : buckets, [buckets, period])
@@ -103,7 +103,7 @@ export function UsageModelDialog({ model, buckets, query, metric, hiddenProvider
     ? ` · ${formatPercent(values.costUsd / total)} 费用占比` : ''}`
   const priceNote = price ? <ModelPriceNote price={price} timeZone={query.timeZone} /> : null
   return (
-    <UsageDialog onClose={onClose} onBack={onBack} stacked={!!onBack}
+    <UsageDialog onClose={onClose} stacked={stacked}
       title={switchable && onSelectModel ? (<>
         <ModelSwitcher model={model} items={switcherItems} metric={metric}
           onSelect={onSelectModel} onOpenChange={setSwitcherOpen} />

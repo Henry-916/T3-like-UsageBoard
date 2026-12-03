@@ -1,4 +1,4 @@
-import { Check, ChevronDown } from 'lucide-react'
+import { Check } from 'lucide-react'
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import type { UsageBucket } from '../../shared/types'
@@ -71,6 +71,7 @@ export function ModelSwitcher({ model, items, metric, onSelect, onOpenChange }: 
   const menuId = useId()
   const trigger = useRef<HTMLButtonElement>(null)
   const menu = useRef<HTMLDivElement>(null)
+  const focusOnOpen = useRef(false)
   // The listbox lives in the dialog, not in the <h2>, so the dialog's
   // accessible name never absorbs the option labels while the menu is open.
   const [host, setHost] = useState<HTMLElement | null>(null)
@@ -105,13 +106,14 @@ export function ModelSwitcher({ model, items, metric, onSelect, onOpenChange }: 
     if (refocus) trigger.current?.focus()
   }
 
-  function openMenu(index: number) {
+  function openMenu(index: number, byKeyboard: boolean) {
+    focusOnOpen.current = byKeyboard
     setActive(Math.max(0, index))
     setMenuOpen(true)
   }
 
-  function choose(item: ModelSwitcherItem) {
-    closeMenu()
+  function choose(item: ModelSwitcherItem, byKeyboard: boolean) {
+    closeMenu(byKeyboard)
     if (item.provider === model.provider && item.model === model.model) return
     onSelect({ provider: item.provider, model: item.model })
   }
@@ -126,7 +128,10 @@ export function ModelSwitcher({ model, items, metric, onSelect, onOpenChange }: 
     }
     if (!panel.matches(':popover-open')) panel.showPopover()
     placeMenu(panel, button)
-    focusOption(active)
+    if (focusOnOpen.current) {
+      focusOnOpen.current = false
+      focusOption(active)
+    }
   }, [active, host, items.length, open])
 
   useEffect(() => {
@@ -160,7 +165,7 @@ export function ModelSwitcher({ model, items, metric, onSelect, onOpenChange }: 
     if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
     event.preventDefault()
     if (!open) {
-      openMenu(selected < 0 ? 0 : selected)
+      openMenu(selected, true)
       return
     }
     moveActive(event.key === 'ArrowDown' ? 1 : -1)
@@ -194,11 +199,10 @@ export function ModelSwitcher({ model, items, metric, onSelect, onOpenChange }: 
     <>
       <button ref={trigger} type="button" className="model-switcher-trigger"
         aria-haspopup="listbox" aria-expanded={open} aria-controls={menuId}
-        onClick={() => (open ? closeMenu() : openMenu(selected < 0 ? 0 : selected))}
+        onClick={(event) => (open ? closeMenu(event.detail === 0) : openMenu(selected, event.detail === 0))}
         onKeyDown={onTriggerKeyDown}>
         <ProviderMark provider={model.provider} className="size-5" />
         <span className="model-switcher-name">{model.model}</span>
-        <ChevronDown size={14} aria-hidden="true" />
       </button>
       {host && createPortal(
         <div ref={menu} id={menuId} className="model-switcher-menu" popover="auto" role="listbox"
@@ -216,7 +220,7 @@ export function ModelSwitcher({ model, items, metric, onSelect, onOpenChange }: 
                   aria-label={`${providerInfo[item.provider].label} ${item.model}，${text}`}
                   className="model-switcher-option" data-active={active === index}
                   tabIndex={active === index ? 0 : -1}
-                  onFocus={() => setActive(index)} onClick={() => choose(item)}>
+                  onFocus={() => setActive(index)} onClick={(event) => choose(item, event.detail === 0)}>
                   <ProviderMark provider={item.provider} className="size-3.5" />
                   <span className="model-switcher-name">{item.model}</span>
                   <span className="model-switcher-check" aria-hidden="true">{current && <Check size={13} />}</span>
