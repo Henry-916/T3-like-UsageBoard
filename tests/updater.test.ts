@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events'
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { AppUpdater } from 'electron-updater'
+import type { AppUpdater, UpdateCheckResult, UpdateInfo } from 'electron-updater'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { compareSemver, createUpdater } from '../src/main/updater'
 
@@ -15,16 +15,46 @@ const releaseUrl = 'https://github.com/Henry-916/UsageDashboard/releases/tag/v0.
 const assetUrl = `https://github.com/Henry-916/UsageDashboard/releases/download/v0.4.1/${filename}`
 const cdnUrl = 'https://release-assets.githubusercontent.com/fixture'
 
-function mockNsis() {
+const portableName = (value: string) => `usage-dashboard-${value}-portable-x64.exe`
+const portableAssetUrl = (value: string) => `https://github.com/Henry-916/UsageDashboard/releases/download/v${value}/${portableName(value)}`
+const portableReleaseUrl = (value: string) => `https://github.com/Henry-916/UsageDashboard/releases/tag/v${value}`
+
+function releaseVersion(value: string) {
+  return Response.json({
+    tag_name: `v${value}`,
+    html_url: portableReleaseUrl(value),
+    assets: [{ name: portableName(value), browser_download_url: portableAssetUrl(value), size: 4 }]
+  })
+}
+
+function checkResult(remoteVersion: string): UpdateCheckResult {
+  const updateInfo: UpdateInfo = {
+    version: remoteVersion,
+    files: [{ url: 'fixture.exe', sha512: 'fixture' }],
+    path: 'fixture.exe',
+    sha512: 'fixture',
+    releaseDate: '2026-01-01T00:00:00.000Z'
+  }
+  return {
+    isUpdateAvailable: compareSemver(remoteVersion, version) > 0,
+    updateInfo,
+    versionInfo: updateInfo
+  }
+}
+
+function mockNsis(initialVersion = '0.4.1') {
   const nsis = Object.assign(new EventEmitter(), {
-    checkForUpdates: vi.fn(async () => {
+    remoteVersion: initialVersion,
+    checkForUpdates: vi.fn<AppUpdater['checkForUpdates']>(async (): Promise<UpdateCheckResult> => {
       nsis.emit('checking-for-update')
-      nsis.emit('update-available', { version: '0.4.1' })
-      return {}
+      const result = checkResult(nsis.remoteVersion)
+      nsis.emit(result.isUpdateAvailable ? 'update-available' : 'update-not-available', result.updateInfo)
+      return result
     }),
     downloadUpdate: vi.fn(async () => {
       nsis.emit('download-progress', { percent: 41.8 })
-      nsis.emit('update-downloaded', { version: '0.4.1', downloadedFile: 'fixture.exe' })
+      nsis.emit('update-downloaded', { version: nsis.remoteVersion, downloadedFile: 'fixture.exe' })
+      return []
     }),
     quitAndInstall: vi.fn(),
     setFeedURL: vi.fn(),
@@ -131,7 +161,7 @@ describe('NSIS updates', () => {
       markStarted()
       await response
       nsis.emit('update-not-available')
-      return {}
+      return checkResult('0.4.0')
     })
 
     const silent = updater.checkForUpdates(true)
@@ -249,5 +279,334 @@ describe('portable updates', () => {
     expect(String(fetch.mock.calls[0][0])).toBe(`${origin}/latest`)
     expect(await updater.downloadUpdate()).toMatchObject({ status: 'error' })
     expect(fetch).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('cross-version rechecks', () => {
+  it('silently refreshes an available NSIS update and keeps it when the recheck fails', async () => {
+    const { nsis, autoUpdater } = mockNsis()
+    const onStateChanged = vi.fn()
+    const updater = createUpdater({ app: mockApp(), env: {}, autoUpdater, onStateChanged })
+    expect(await updater.checkForUpdates(true)).toMatchObject({ status: 'available', latestVersion: '0.4.1' })
+
+    onStateChanged.mockClear()
+    nsis.remoteVersion = '0.4.4'
+    expect(await updater.checkForUpdates(true)).toMatchObject({ status: 'available', latestVersion: '0.4.4' })
+    expect(onStateChanged.mock.calls.map(([next]) => next.status)).toEqual(['available'])
+    expect(onStateChanged).toHaveBeenCalledWith(expect.objectContaining({ status: 'available', latestVersion: '0.4.4' }))
+
+    nsis.checkForUpdates.mockRejectedValueOnce(new Error('network timeout'))
+    expect(await updater.checkForUpdates(true)).toMatchObject({ status: 'available', latestVersion: '0.4.4' })
+    expect(updater.getState()).toMatchObject({ status: 'available', latestVersion: '0.4.4' })
+  })
+
+  it('picks up a newer available NSIS release on the 4-hour background poll', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
+    const { nsis, autoUpdater } = mockNsis('0.4.1')
+    const onStateChanged = vi.fn()
+    const updater = createUpdater({ app: mockApp(), env: {}, autoUpdater, onStateChanged })
+    updater.start()
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(nsis.checkForUpdates).toHaveBeenCalledTimes(1)
+    expect(updater.getState()).toMatchObject({ status: 'available', latestVersion: '0.4.1' })
+
+    onStateChanged.mockClear()
+    nsis.remoteVersion = '0.4.4'
+    await vi.advanceTimersByTimeAsync(4 * 60 * 60_000)
+    expect(nsis.checkForUpdates).toHaveBeenCalledTimes(2)
+    expect(updater.getState()).toMatchObject({ status: 'available', latestVersion: '0.4.4' })
+    expect(onStateChanged.mock.calls.map(([next]) => next.status)).toEqual(['available'])
+    updater.stop()
+  })
+
+  it('switches a downloaded NSIS update back to available for a newer release and re-enables install-on-quit', async () => {
+    const { nsis, autoUpdater } = mockNsis()
+    const onStateChanged = vi.fn()
+    const updater = createUpdater({ app: mockApp(), env: {}, autoUpdater, onStateChanged })
+    await updater.checkForUpdates()
+    expect(await updater.downloadUpdate()).toMatchObject({ status: 'downloaded', latestVersion: '0.4.1' })
+    expect(autoUpdater.autoInstallOnAppQuit).toBe(true)
+
+    expect(await updater.checkForUpdates(true)).toMatchObject({ status: 'downloaded', latestVersion: '0.4.1' })
+    expect(autoUpdater.autoInstallOnAppQuit).toBe(true)
+
+    nsis.remoteVersion = '0.4.4'
+    expect(await updater.checkForUpdates(true)).toMatchObject({ status: 'available', latestVersion: '0.4.4' })
+    expect(autoUpdater.autoInstallOnAppQuit).toBe(false)
+    expect(updater.getState().downloadedFile).toBeUndefined()
+    expect(onStateChanged).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'available', latestVersion: '0.4.4' }))
+
+    expect(await updater.downloadUpdate()).toMatchObject({ status: 'downloaded', latestVersion: '0.4.4' })
+    expect(autoUpdater.autoInstallOnAppQuit).toBe(true)
+  })
+
+  it('keeps a portable available asset when a silent recheck fails and follows a newer release', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
+    const { fetch, updater } = await portable()
+    fetch.mockResolvedValueOnce(releaseVersion('0.4.1'))
+    expect(await updater.checkForUpdates()).toMatchObject({ status: 'available', latestVersion: '0.4.1' })
+
+    vi.setSystemTime(new Date('2026-01-01T00:01:01Z'))
+    fetch.mockRejectedValueOnce(new Error('offline'))
+    expect(await updater.checkForUpdates(true)).toMatchObject({
+      status: 'available', latestVersion: '0.4.1', releaseUrl
+    })
+
+    fetch.mockResolvedValueOnce(releaseVersion('0.4.4'))
+    expect(await updater.checkForUpdates(true)).toMatchObject({
+      status: 'available', latestVersion: '0.4.4', releaseUrl: portableReleaseUrl('0.4.4')
+    })
+
+    fetch.mockResolvedValueOnce(new Response('1234'))
+    expect(await updater.downloadUpdate()).toMatchObject({
+      status: 'downloaded', latestVersion: '0.4.4', downloadedFile: join(directories.at(-1)!, portableName('0.4.4'))
+    })
+    expect(String(fetch.mock.calls.at(-1)![0])).toBe(portableAssetUrl('0.4.4'))
+  })
+
+  it('returns a downloaded portable update to available for a newer release and downloads the new asset', async () => {
+    const { directory, fetch, updater } = await portable()
+    fetch.mockResolvedValueOnce(releaseVersion('0.4.1'))
+      .mockResolvedValueOnce(new Response('1234'))
+    await updater.checkForUpdates()
+    expect(await updater.downloadUpdate()).toMatchObject({
+      status: 'downloaded', downloadedFile: join(directory, portableName('0.4.1'))
+    })
+
+    fetch.mockResolvedValueOnce(releaseVersion('0.4.1'))
+    expect(await updater.checkForUpdates(true)).toMatchObject({ status: 'downloaded', latestVersion: '0.4.1' })
+    expect(updater.getState().downloadedFile).toBe(join(directory, portableName('0.4.1')))
+
+    fetch.mockResolvedValueOnce(releaseVersion('0.4.4'))
+    expect(await updater.checkForUpdates(true)).toMatchObject({
+      status: 'available', latestVersion: '0.4.4', releaseUrl: portableReleaseUrl('0.4.4')
+    })
+    expect(updater.getState().downloadedFile).toBeUndefined()
+
+    fetch.mockResolvedValueOnce(new Response('1234'))
+    expect(await updater.downloadUpdate()).toMatchObject({
+      status: 'downloaded', latestVersion: '0.4.4', downloadedFile: join(directory, portableName('0.4.4'))
+    })
+  })
+})
+
+describe('download freshness', () => {
+  it('skips a metadata request when the last successful check is fresh', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
+    const { nsis, autoUpdater } = mockNsis()
+    const updater = createUpdater({ app: mockApp(), env: {}, autoUpdater })
+    await updater.checkForUpdates()
+    vi.setSystemTime(new Date('2026-01-01T00:00:59Z'))
+    expect(await updater.downloadUpdate()).toMatchObject({ status: 'downloaded', latestVersion: '0.4.1' })
+    expect(nsis.checkForUpdates).toHaveBeenCalledTimes(1)
+  })
+
+  it('refreshes a stale NSIS target without flashing checking or available', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
+    const { nsis, autoUpdater } = mockNsis()
+    const onStateChanged = vi.fn()
+    const updater = createUpdater({ app: mockApp(), env: {}, autoUpdater, onStateChanged })
+    await updater.checkForUpdates()
+    onStateChanged.mockClear()
+
+    vi.setSystemTime(new Date('2026-01-01T00:01:01Z'))
+    nsis.remoteVersion = '0.4.4'
+    expect(await updater.downloadUpdate()).toMatchObject({ status: 'downloaded', latestVersion: '0.4.4' })
+    expect(nsis.checkForUpdates).toHaveBeenCalledTimes(2)
+    const statuses = onStateChanged.mock.calls.map(([next]) => next.status)
+    expect(statuses).not.toContain('checking')
+    expect(statuses).not.toContain('available')
+    expect(statuses[0]).toBe('downloading')
+    expect(onStateChanged).toHaveBeenCalledWith(expect.objectContaining({ status: 'downloading', latestVersion: '0.4.4' }))
+  })
+
+  it('falls back to the cached NSIS target when the stale refresh fails', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
+    const { nsis, autoUpdater } = mockNsis()
+    const updater = createUpdater({ app: mockApp(), env: {}, autoUpdater })
+    await updater.checkForUpdates()
+    vi.setSystemTime(new Date('2026-01-01T00:01:01Z'))
+    nsis.checkForUpdates.mockRejectedValueOnce(new Error('offline'))
+    expect(await updater.downloadUpdate()).toMatchObject({ status: 'downloaded', latestVersion: '0.4.1' })
+    expect(nsis.checkForUpdates).toHaveBeenCalledTimes(2)
+  })
+
+  it('refreshes a stale portable target without flashing checking or available', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
+    const { fetch, updater, onStateChanged } = await portable()
+    fetch.mockResolvedValueOnce(releaseVersion('0.4.1'))
+    await updater.checkForUpdates()
+    onStateChanged.mockClear()
+
+    vi.setSystemTime(new Date('2026-01-01T00:01:01Z'))
+    fetch.mockResolvedValueOnce(releaseVersion('0.4.4'))
+      .mockResolvedValueOnce(new Response('1234'))
+    expect(await updater.downloadUpdate()).toMatchObject({ status: 'downloaded', latestVersion: '0.4.4' })
+    expect(String(fetch.mock.calls.at(-1)![0])).toBe(portableAssetUrl('0.4.4'))
+    const statuses = onStateChanged.mock.calls.map(([next]) => next.status)
+    expect(statuses).not.toContain('checking')
+    expect(statuses).not.toContain('available')
+  })
+
+  it('opens the newer release page when a stale portable refresh finds no asset', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
+    const { fetch, shell, updater } = await portable()
+    fetch.mockResolvedValueOnce(releaseVersion('0.4.1'))
+    await updater.checkForUpdates()
+
+    vi.setSystemTime(new Date('2026-01-01T00:01:01Z'))
+    fetch.mockResolvedValueOnce(Response.json({
+      tag_name: 'v0.4.4',
+      html_url: portableReleaseUrl('0.4.4'),
+      assets: []
+    }))
+    expect(await updater.downloadUpdate()).toMatchObject({
+      status: 'available',
+      latestVersion: '0.4.4',
+      releaseUrl: portableReleaseUrl('0.4.4')
+    })
+    expect(shell.openExternal).toHaveBeenCalledWith(portableReleaseUrl('0.4.4'))
+    expect(fetch).toHaveBeenCalledTimes(2)
+  })
+
+  it('falls back to the cached portable asset when the stale refresh fails', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
+    const { fetch, updater } = await portable()
+    fetch.mockResolvedValueOnce(releaseVersion('0.4.1'))
+    await updater.checkForUpdates()
+    vi.setSystemTime(new Date('2026-01-01T00:01:01Z'))
+    fetch.mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(new Response('1234'))
+    expect(await updater.downloadUpdate()).toMatchObject({ status: 'downloaded', latestVersion: '0.4.1' })
+    expect(String(fetch.mock.calls.at(-1)![0])).toBe(portableAssetUrl('0.4.1'))
+  })
+
+  it('aborts a stale portable download when the release was withdrawn', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
+    const { fetch, updater } = await portable()
+    fetch.mockResolvedValueOnce(releaseVersion('0.4.1'))
+    await updater.checkForUpdates()
+    vi.setSystemTime(new Date('2026-01-01T00:01:01Z'))
+    fetch.mockResolvedValueOnce(Response.json({ tag_name: 'v0.4.1', draft: true, assets: [] }))
+    expect(await updater.downloadUpdate()).toMatchObject({ status: 'up-to-date' })
+    expect(fetch).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps the cached NSIS target when the stale refresh finds no valid metadata', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
+    const { nsis, autoUpdater } = mockNsis()
+    const updater = createUpdater({ app: mockApp(), env: {}, autoUpdater })
+    await updater.checkForUpdates()
+    vi.setSystemTime(new Date('2026-01-01T00:01:01Z'))
+    // `null` means the updater was disabled, not that the release was withdrawn.
+    nsis.checkForUpdates.mockResolvedValueOnce(null)
+    expect(await updater.downloadUpdate()).toMatchObject({ status: 'downloaded', latestVersion: '0.4.1' })
+    expect(nsis.checkForUpdates).toHaveBeenCalledTimes(2)
+    expect(nsis.downloadUpdate).toHaveBeenCalledOnce()
+  })
+
+  it('stops a stale NSIS download when the release was withdrawn', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
+    const { nsis, autoUpdater } = mockNsis()
+    const updater = createUpdater({ app: mockApp(), env: {}, autoUpdater })
+    await updater.checkForUpdates()
+    vi.setSystemTime(new Date('2026-01-01T00:01:01Z'))
+    nsis.remoteVersion = '0.4.0'
+    expect(await updater.downloadUpdate()).toMatchObject({ status: 'up-to-date' })
+    expect(nsis.downloadUpdate).not.toHaveBeenCalled()
+  })
+})
+
+describe('recheck races', () => {
+  it('restores a manual recheck of a downloaded NSIS update when the remote is not newer', async () => {
+    const { nsis, autoUpdater } = mockNsis()
+    const updater = createUpdater({ app: mockApp(), env: {}, autoUpdater })
+    await updater.checkForUpdates()
+    await updater.downloadUpdate()
+
+    nsis.remoteVersion = '0.4.0'
+    expect(await updater.checkForUpdates()).toMatchObject({
+      status: 'downloaded', latestVersion: '0.4.1', downloadedFile: 'fixture.exe'
+    })
+    expect(updater.getState().status).toBe('downloaded')
+
+    nsis.checkForUpdates.mockRejectedValueOnce(new Error('network timeout'))
+    expect(await updater.checkForUpdates(true)).toMatchObject({ status: 'downloaded', latestVersion: '0.4.1' })
+    expect(updater.getState()).toMatchObject({ status: 'downloaded', downloadedFile: 'fixture.exe' })
+  })
+
+  it('restores a manual portable recheck of a downloaded update when the release is unchanged', async () => {
+    const { directory, fetch, updater } = await portable()
+    fetch.mockResolvedValueOnce(releaseVersion('0.4.1'))
+      .mockResolvedValueOnce(new Response('1234'))
+    await updater.checkForUpdates()
+    await updater.downloadUpdate()
+
+    fetch.mockResolvedValueOnce(releaseVersion('0.4.1'))
+    expect(await updater.checkForUpdates()).toMatchObject({
+      status: 'downloaded', latestVersion: '0.4.1', downloadedFile: join(directory, portableName('0.4.1'))
+    })
+    expect(updater.getState().status).toBe('downloaded')
+  })
+
+  it('waits for an in-flight check before gating and downloading', async () => {
+    const { nsis, autoUpdater } = mockNsis()
+    const updater = createUpdater({ app: mockApp(), env: {}, autoUpdater })
+    let markStarted!: () => void
+    const started = new Promise<void>(resolve => { markStarted = resolve })
+    let finish!: () => void
+    const gate = new Promise<void>(resolve => { finish = resolve })
+    nsis.checkForUpdates.mockImplementationOnce(async () => {
+      markStarted()
+      await gate
+      return checkResult('0.4.1')
+    })
+
+    const checking = updater.checkForUpdates(true)
+    await started
+    expect(updater.getState().status).toBe('checking')
+    const downloading = updater.downloadUpdate()
+    finish()
+    await checking
+    expect(await downloading).toMatchObject({ status: 'downloaded', latestVersion: '0.4.1' })
+    expect(nsis.downloadUpdate).toHaveBeenCalledOnce()
+  })
+
+  it('does not install a superseded downloaded file when a silent recheck finds a newer release', async () => {
+    const { nsis, autoUpdater } = mockNsis()
+    const updater = createUpdater({ app: mockApp(), env: {}, autoUpdater })
+    await updater.checkForUpdates()
+    await updater.downloadUpdate()
+    expect(updater.getState().status).toBe('downloaded')
+
+    let markStarted!: () => void
+    const started = new Promise<void>(resolve => { markStarted = resolve })
+    let finish!: () => void
+    const gate = new Promise<void>(resolve => { finish = resolve })
+    nsis.checkForUpdates.mockImplementationOnce(async () => {
+      markStarted()
+      await gate
+      return checkResult('0.4.4')
+    })
+
+    const checking = updater.checkForUpdates(true)
+    await started
+    const installing = updater.installUpdate()
+    finish()
+    await checking
+    await installing
+    expect(updater.getState()).toMatchObject({ status: 'available', latestVersion: '0.4.4' })
+    expect(nsis.quitAndInstall).not.toHaveBeenCalled()
   })
 })

@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import { app, shell } from 'electron'
-import type { AppUpdater } from 'electron-updater'
+import type { AppUpdater, UpdateCheckResult } from 'electron-updater'
 import type { UpdateState, UpdateStatus } from '../shared/updateTypes'
 
 interface UpdaterOptions {
@@ -87,6 +87,13 @@ function portableAsset(value: unknown, mock?: URL): PortableAsset | undefined {
 const noRelease = '暂未检测到已发布的新版本'
 const checkFailed = '检查更新失败，请检查网络后重试'
 const downloadFailed = '下载更新失败，请重试'
+const CHECK_FRESHNESS_MS = 60_000
+
+interface CheckContext {
+  previous: UpdateState
+  silent: boolean
+  quiet: boolean
+}
 
 async function loadElectronUpdater() {
   // Node exposes the entire CommonJS exports object as `default`; its named
@@ -124,6 +131,7 @@ export function createUpdater(options: UpdaterOptions = {}) {
   let stopped = false
   let activeFetch: AbortController | undefined
   let cancelNsisDownload: (() => void) | undefined
+  let lastCheckedAt = 0
 
   function setState(status: UpdateStatus, details: Partial<UpdateState> = {}): UpdateState {
     if (!stopped) {
@@ -133,11 +141,21 @@ export function createUpdater(options: UpdaterOptions = {}) {
     return { ...state }
   }
 
+  function restoreState(snapshot: UpdateState): UpdateState {
+    const { mode: _mode, currentVersion: _currentVersion, status, ...details } = snapshot
+    return setState(status, details)
+  }
+
   function setCheckState(status: UpdateStatus, details: Partial<UpdateState> = {}) {
     return setState(status, { ...details, manual: manualCheck })
   }
 
-  function checkError(error: unknown) {
+  function checkError(error: unknown, context?: CheckContext) {
+    const previous = context?.previous
+    if (previous?.status === 'downloaded' || (context?.silent && previous?.status === 'available')) {
+      // Never strand a recheck or drop an update the user can already see.
+      return restoreState(previous)
+    }
     if (!manualCheck) return setCheckState('idle')
     return isMissingRelease(error)
       ? setCheckState('up-to-date', { message: noRelease })
@@ -159,19 +177,19 @@ export function createUpdater(options: UpdaterOptions = {}) {
       updater.setFeedURL({ provider: 'generic', url: override.href })
       if (mode === 'development') updater.forceDevUpdateConfig = true
     }
-    updater.on('checking-for-update', () => {
-      if (state.status !== 'checking') setCheckState('checking')
-    })
-    updater.on('update-available', info => setState('available', { latestVersion: info.version }))
-    updater.on('update-not-available', () => setCheckState('up-to-date'))
     updater.on('download-progress', progress => {
       if (state.status === 'downloading') {
         setState('downloading', { ...state, downloadPercent: Math.min(100, Math.max(0, Math.round(progress.percent))) })
       }
     })
-    updater.on('update-downloaded', info => setState('downloaded', {
-      latestVersion: info.version, downloadPercent: 100, downloadedFile: info.downloadedFile
-    }))
+    updater.on('update-downloaded', info => {
+      // BaseUpdater emits this before registering its quit handler. Restoring
+      // the flag here keeps quit-time installation enabled for the new file.
+      updater.autoInstallOnAppQuit = true
+      setState('downloaded', {
+        latestVersion: info.version, downloadPercent: 100, downloadedFile: info.downloadedFile
+      })
+    })
     // The check/download promises also reject on an error. Subscribe to cover
     // errors emitted later by quitAndInstall, without duplicating state changes.
     updater.on('error', () => {
@@ -192,7 +210,11 @@ export function createUpdater(options: UpdaterOptions = {}) {
     return new URL(`https://api.github.com/repos/${owner}/${repo}/releases/latest`)
   }
 
-  async function checkPortable() {
+  type PortableQuery =
+    | { kind: 'update'; latestVersion: string; releaseUrl?: string; asset?: PortableAsset }
+    | { kind: 'none' }
+
+  async function queryPortable(): Promise<PortableQuery> {
     const controller = activeFetch = new AbortController()
     try {
       const response = await fetchUrl(await releaseApi(), {
@@ -202,19 +224,59 @@ export function createUpdater(options: UpdaterOptions = {}) {
       })
       if (!response.ok) throw Object.assign(new Error('Release request failed'), { statusCode: response.status })
       const release = await response.json()
-      const version = release.tag_name
-      if (typeof version !== 'string') throw new Error('Missing release version')
-      if (release.draft || compareSemver(version, currentVersion) <= 0) return setCheckState('up-to-date')
-      asset = Array.isArray(release.assets)
+      const tag = release.tag_name
+      if (typeof tag !== 'string') throw new Error('Missing release version')
+      if (release.draft || compareSemver(tag, currentVersion) <= 0) return { kind: 'none' }
+      const nextAsset = Array.isArray(release.assets)
         ? release.assets.map((candidate: unknown) => portableAsset(candidate, override)).find(Boolean)
         : undefined
-      return setState('available', {
-        latestVersion: version.replace(/^v/, ''),
-        releaseUrl: trustedUrl(release.html_url, override, true)?.href
-      })
+      return {
+        kind: 'update',
+        latestVersion: tag.replace(/^v/, ''),
+        releaseUrl: trustedUrl(release.html_url, override, true)?.href,
+        asset: nextAsset
+      }
     } finally {
       activeFetch = undefined
     }
+  }
+
+  function noUpdate(context?: CheckContext) {
+    if (context?.previous.status === 'downloaded') return restoreState(context.previous)
+    asset = undefined
+    if (context?.previous.status === 'available') {
+      return manualCheck ? setCheckState('up-to-date') : setCheckState('idle')
+    }
+    return setCheckState('up-to-date')
+  }
+
+  function applyNsisResult(result: UpdateCheckResult, context: CheckContext) {
+    const previous = context.previous
+    if (!result.isUpdateAvailable) return noUpdate(context)
+    const remote = result.updateInfo.version
+    if (previous.status === 'downloaded') {
+      // Same or older remote release keeps the ready installer untouched.
+      if (compareSemver(remote, previous.latestVersion ?? currentVersion) <= 0) return restoreState(previous)
+      // Do not let the quit-time handler silently install the older download.
+      if (nsis) nsis.autoInstallOnAppQuit = false
+      return setState('available', { latestVersion: remote })
+    }
+    return setState('available', { latestVersion: remote, releaseUrl: previous.releaseUrl })
+  }
+
+  async function checkPortable(context: CheckContext) {
+    const result = await queryPortable()
+    lastCheckedAt = Date.now()
+    if (result.kind === 'none') return noUpdate(context)
+    if (context.previous.status === 'downloaded') {
+      const downloaded = context.previous.latestVersion ?? currentVersion
+      if (compareSemver(result.latestVersion, downloaded) <= 0) return restoreState(context.previous)
+    }
+    asset = result.asset
+    return setState('available', {
+      latestVersion: result.latestVersion,
+      releaseUrl: result.releaseUrl
+    })
   }
 
   function checkForUpdates(silent = false): Promise<UpdateState> {
@@ -225,26 +287,40 @@ export function createUpdater(options: UpdaterOptions = {}) {
       }
       return check
     }
-    if (stopped || download || state.status === 'downloaded' || (silent && state.status === 'available')) {
+    if (stopped || download || install) {
       return Promise.resolve({ ...state })
     }
     if (mode === 'development' && !override) {
       return Promise.resolve(silent ? { ...state } : setState('idle', { manual: true, message: '当前为开发模式，请使用打包版本检查更新' }))
     }
+    const previous = { ...state }
+    const context: CheckContext = {
+      previous,
+      silent,
+      quiet: silent && (previous.status === 'available' || previous.status === 'downloaded')
+    }
     manualCheck = !silent
     check = Promise.resolve().then(async () => {
       if (stopped) return { ...state }
-      asset = undefined
-      setCheckState('checking')
+      if (!context.quiet) setCheckState('checking')
       try {
-        if (mode === 'portable') return await checkPortable()
+        if (mode === 'portable') return await checkPortable(context)
         const updater = await nsisUpdater()
-        if (!stopped && !await updater.checkForUpdates() && state.status === 'checking') return setCheckState('idle')
-        return { ...state }
+        const result = await updater.checkForUpdates()
+        if (stopped) return { ...state }
+        if (!result) {
+          // A disabled updater is not a successful metadata pull.
+          if (context.previous.status === 'downloaded' || context.quiet) return restoreState(context.previous)
+          return state.status === 'checking' ? setCheckState('idle') : { ...state }
+        }
+        lastCheckedAt = Date.now()
+        return applyNsisResult(result, context)
       } catch (error) {
-        return checkError(error)
+        return checkError(error, context)
       }
-    }).finally(() => { check = undefined })
+    }).finally(() => {
+      check = undefined
+    })
     return check
   }
 
@@ -315,21 +391,81 @@ export function createUpdater(options: UpdaterOptions = {}) {
     }
   }
 
+  async function refreshBeforeDownload(target: UpdateState): Promise<{ target: UpdateState; asset?: PortableAsset } | 'none'> {
+    setState('downloading', { ...target, downloadPercent: 0 })
+    try {
+      if (mode === 'portable') {
+        const result = await queryPortable()
+        lastCheckedAt = Date.now()
+        if (result.kind === 'none') return 'none'
+        asset = result.asset
+        return {
+          target: {
+            ...target,
+            status: 'available',
+            latestVersion: result.latestVersion,
+            releaseUrl: result.releaseUrl
+          },
+          asset: result.asset
+        }
+      }
+      const updater = await nsisUpdater()
+      const result = await updater.checkForUpdates()
+      // A disabled updater did not actually pull metadata: reuse the cache.
+      if (!result) return { target, asset }
+      lastCheckedAt = Date.now()
+      if (!result.isUpdateAvailable) return 'none'
+      return { target: { ...target, status: 'available', latestVersion: result.updateInfo.version } }
+    } catch {
+      // Fall back to the target and asset cached before the refresh.
+      return { target, asset }
+    }
+  }
+
   function downloadUpdate(): Promise<UpdateState> {
     if (download) return download
-    const retryPortable = mode === 'portable' && asset && state.status === 'error' && state.message === downloadFailed
-    if (stopped || (state.status !== 'available' && !retryPortable)) return Promise.resolve({ ...state })
-    const available: UpdateState = { ...state, status: 'available', message: undefined }
+    if (stopped) return Promise.resolve({ ...state })
+    const pending = check
+    const retry = mode === 'portable' && asset && state.status === 'error' && state.message === downloadFailed
+    // An in-flight check may still turn `checking` into `available`.
+    if (!pending && state.status !== 'available' && !retry) return Promise.resolve({ ...state })
+    let available: UpdateState = { ...state, status: 'available', message: undefined }
     download = Promise.resolve().then(async () => {
       if (stopped) return { ...state }
       try {
-        if (mode === 'portable' && !asset) {
+        if (pending) {
+          await pending
+          if (stopped) return { ...state }
+        }
+        const retryPortable = mode === 'portable' && asset && state.status === 'error' && state.message === downloadFailed
+        if (state.status !== 'available' && !retryPortable) return { ...state }
+        available = { ...state, status: 'available', message: undefined }
+        let selected = asset
+        let announced = false
+        if (!pending && (lastCheckedAt === 0 || Date.now() - lastCheckedAt > CHECK_FRESHNESS_MS)) {
+          announced = true
+          const cachedVersion = available.latestVersion
+          const cachedReleaseUrl = available.releaseUrl
+          const refreshed = await refreshBeforeDownload(available)
+          if (stopped) return { ...state }
+          if (refreshed === 'none') {
+            asset = undefined
+            return setCheckState('up-to-date')
+          }
+          available = refreshed.target
+          selected = refreshed.asset
+          if (available.latestVersion !== cachedVersion || available.releaseUrl !== cachedReleaseUrl) {
+            setState('downloading', { ...available, downloadPercent: 0 })
+          }
+        }
+        if (mode === 'portable' && !selected) {
           if (!available.releaseUrl) throw new Error('Missing release URL')
+          if (state.status !== 'available') setState('available', available)
           await desktop.openExternal(available.releaseUrl)
           return { ...state }
         }
-        setState('downloading', { ...available, downloadPercent: 0 })
-        if (asset && mode === 'portable') return await downloadPortable(asset, available)
+        if (!announced) setState('downloading', { ...available, downloadPercent: 0 })
+        if (selected && mode === 'portable') return await downloadPortable(selected, available)
         const updater = await nsisUpdater()
         const { CancellationToken } = await loadElectronUpdater()
         const token = new CancellationToken()
@@ -346,8 +482,15 @@ export function createUpdater(options: UpdaterOptions = {}) {
   function installUpdate(): Promise<void> {
     if (install) return install
     if (stopped) return Promise.resolve()
-    const ready = { ...state }
+    const pending = check
     install = Promise.resolve().then(async () => {
+      if (pending) {
+        await pending
+        if (stopped) return
+      }
+      // Read the state only after any in-flight check settles: a newer
+      // release may have superseded the ready installer.
+      const ready = { ...state }
       if (mode === 'portable') {
         if (ready.status === 'downloaded' && ready.downloadedFile) desktop.showItemInFolder(ready.downloadedFile)
         else if (ready.status === 'available' && ready.releaseUrl) await desktop.openExternal(ready.releaseUrl)
