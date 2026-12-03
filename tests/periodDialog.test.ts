@@ -1,6 +1,6 @@
 import { createElement, isValidElement, type ReactElement, type ReactNode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { TimeTable, type UsagePeriod } from '../src/renderer/components/BreakdownTable'
+import { TimeTable, ModelBreakdownTable, type UsagePeriod } from '../src/renderer/components/BreakdownTable'
 import { CostTokenView } from '../src/renderer/components/CostTokenView'
 import { UsageDialog } from '../src/renderer/components/UsageDialog'
 import {
@@ -10,6 +10,7 @@ import { UsageModelDialog } from '../src/renderer/components/UsageModelDialog'
 import { ModelSwitcher, modelSwitcherItems } from '../src/renderer/components/ModelSwitcher'
 import { buildUsageChartColumns, UsageProviderChart } from '../src/renderer/components/UsageProviderChart'
 import { useUsageData } from '../src/renderer/hooks/useUsageData'
+import { usageFigures } from '../src/renderer/usagePresentation'
 import { aggregateUsage } from '../src/main/usage/aggregation'
 import {
   EMPTY_TOTALS, type UsageBucket, type UsageProviderKind, type UsageRecord, type UsageSummary,
@@ -115,8 +116,10 @@ type TestProps = {
   'aria-busy'?: boolean
   'aria-expanded'?: boolean
   'aria-selected'?: boolean
+  'aria-sort'?: 'ascending' | 'descending'
   'data-active'?: boolean
   role?: string
+  scope?: string
 }
 
 function elements(node: ReactNode): ReactElement<TestProps>[] {
@@ -610,6 +613,95 @@ describe('model detail period scoping', () => {
     await Promise.resolve()
     nodes = renderView(() => UsageModelDialog(refreshed))
     expect(byType(nodes, UsageProviderChart)).toBeTruthy()
+  })
+})
+
+describe('model breakdown cache hit rate column', () => {
+  const modelRow = (model: string, cached: number, uncached: number, extra: Partial<UsageBucket> = {}) =>
+    bucket({ model, totals: { ...EMPTY_TOTALS, cachedInputTokens: cached, uncachedInputTokens: uncached }, ...extra })
+  const rows = [
+    modelRow('alpha', 50, 50),
+    modelRow('bravo', 80, 20),
+    modelRow('charlie', 20, 80),
+    modelRow('delta', 0, 0, { totals: { ...EMPTY_TOTALS, outputTokens: 1000 } }),
+    modelRow('echo', 0, 0, { totals: { ...EMPTY_TOTALS, outputTokens: 10 } }),
+    modelRow('foxtrot', 0, 100),
+    modelRow('golf', 150, 150),
+    modelRow('hotel', 50, 50)
+  ]
+
+  function mountTable() {
+    return renderView(() => ModelBreakdownTable({
+      buckets: rows, values: usageFigures(rows), metric: 'cost', onModel: vi.fn()
+    }))
+  }
+
+  function modelOrder(nodes: ReactElement<TestProps>[]) {
+    return nodes
+      .filter(({ props }) => props.className === 'min-w-0 wrap-anywhere')
+      .map(({ props }) => String(props.children))
+  }
+
+  it('sorts both ways by cache hit rate and keeps no-input models last', () => {
+    let nodes = mountTable()
+    const header = () => nodes.find(({ type, props }) =>
+      type === 'button' && String(props['aria-label']).startsWith('按缓存命中率'))!
+    expect(header().props['aria-label']).toBe('按缓存命中率降序排列')
+
+    header().props.onClick!()
+    nodes = mountTable()
+    expect(nodes.find(({ type, props }) => type === 'th' && props['aria-sort'] === 'descending')).toBeDefined()
+    // True 0% sorts above the no-input rows; ties break on tokens, then model name.
+    expect(modelOrder(nodes))
+      .toEqual(['bravo', 'golf', 'alpha', 'hotel', 'charlie', 'foxtrot', 'delta', 'echo'])
+    expect(header().props['aria-label']).toBe('按缓存命中率升序排列')
+
+    header().props.onClick!()
+    nodes = mountTable()
+    expect(nodes.find(({ type, props }) => type === 'th' && props['aria-sort'] === 'ascending')).toBeDefined()
+    expect(modelOrder(nodes))
+      .toEqual(['foxtrot', 'charlie', 'golf', 'alpha', 'hotel', 'bravo', 'delta', 'echo'])
+    expect(header().props['aria-label']).toBe('按缓存命中率降序排列')
+  })
+
+  it('renders the extra column in the period dialog model table', () => {
+    const period: UsagePeriod = { kind: 'hour', hourStart: '2026-11-28T06:53:00.000Z' }
+    const data = summary([bucket({ hourStart: period.hourStart })])
+    stubWindow()
+    const nodes = renderView(() => UsagePeriodDialog({
+      period, summary: data,
+      query: {
+        sinceDay: '2026-11-27', untilDay: '2026-11-28', timeZone: 'Asia/Shanghai', resolution: 'hour',
+        sinceTime: '2026-11-27T06:53:00.000Z', untilTime: '2026-11-28T06:53:00.000Z'
+      },
+      metric: 'cost', hiddenProviders: new Set<UsageProviderKind>(), onRefresh: vi.fn(),
+      onSelectModel: vi.fn(), onClose: vi.fn()
+    }))
+    const table = byType(nodes, ModelBreakdownTable)!
+    // Commit the dialog's table on its own with a fresh hook sequence.
+    slots.length = 0
+    effects.length = 0
+    layoutEffects.length = 0
+    const tableNodes = renderView(() =>
+      ModelBreakdownTable(table.props as unknown as Parameters<typeof ModelBreakdownTable>[0]))
+    const headers = tableNodes.filter(({ type, props }) => type === 'th' && props.scope === 'col')
+    expect(headers).toHaveLength(6)
+    expect(tableNodes.some(({ type, props }) => type === 'button' &&
+      String(props['aria-label']).startsWith('按缓存命中率'))).toBe(true)
+  })
+
+  it('leaves the time table columns unchanged', () => {
+    const nodes = renderView(() => TimeTable({
+      buckets: [bucket({ hourStart: '2026-11-28T06:53:00.000Z' })],
+      activeProviders: ['codex'], metric: 'cost', onPeriod: vi.fn(),
+      query: {
+        sinceDay: '2026-11-27', untilDay: '2026-11-28', timeZone: 'Asia/Shanghai', resolution: 'hour',
+        sinceTime: '2026-11-27T06:53:00.000Z', untilTime: '2026-11-28T06:53:00.000Z'
+      }
+    }))
+    const headers = nodes.filter(({ type, props }) => type === 'th' && props.scope === 'col')
+      .map(({ props }) => String(props.children))
+    expect(headers).toEqual(['小时', 'Codex', '总计', 'token'])
   })
 })
 

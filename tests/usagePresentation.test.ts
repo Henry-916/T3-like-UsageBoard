@@ -2,7 +2,7 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { EMPTY_TOTALS, type PricePreset, type UsageBucket, type UsageSummary } from '../src/shared/types'
-import { timeBreakdown } from '../src/renderer/components/BreakdownTable'
+import { timeBreakdown, ModelBreakdownTable } from '../src/renderer/components/BreakdownTable'
 import { applyPresetToRow, filterPricePresets, priceFields, type PriceRow } from '../src/renderer/components/PriceOverridesDialog'
 import { Segmented, views } from '../src/renderer/components/TopBar'
 import { UsageShareBar } from '../src/renderer/components/UsageShareBar'
@@ -124,6 +124,34 @@ describe('usage overview presentation', () => {
     }))
     expect(empty).toContain('缓存命中率')
     expect(empty).toContain('—')
+  })
+
+  it('adds the cache hit rate as the sixth sortable model column', () => {
+    const buckets = [
+      bucket({ model: 'alpha', totals: { ...EMPTY_TOTALS, cachedInputTokens: 30, uncachedInputTokens: 70 } }),
+      bucket({ model: 'beta', totals: { ...EMPTY_TOTALS, cachedInputTokens: 1, uncachedInputTokens: 1999 } }),
+      bucket({ model: 'gamma', totals: { ...EMPTY_TOTALS, uncachedInputTokens: 40 } }),
+      bucket({ model: 'delta', totals: { ...EMPTY_TOTALS, outputTokens: 50 } })
+    ]
+    const html = renderToStaticMarkup(createElement(ModelBreakdownTable, {
+      buckets, values: usageFigures(buckets), metric: 'tokens', onModel: () => {}
+    }))
+    expect(Array.from(html.matchAll(/<th scope="col"/g))).toHaveLength(6)
+    expect(html.lastIndexOf('缓存命中率')).toBeGreaterThan(html.lastIndexOf('token'))
+    const lastCell = (model: string) => {
+      const row = html.match(new RegExp(`<tr class="model-row">(?:(?!</tr>).)*?${model}(?:(?!</tr>).)*?</tr>`))?.[0] ?? ''
+      return Array.from(row.matchAll(/<td[^>]*>(.*?)<\/td>/g), (match) => match[1]).at(-1)
+    }
+    expect(lastCell('alpha')).toBe('30.0%')
+    // A true 0% from real input stays a percentage; no input at all dashes out.
+    expect(lastCell('gamma')).toBe('0.0%')
+    expect(lastCell('delta')).toBe('—')
+    expect(html).toContain('&lt;0.1%')
+
+    const empty = renderToStaticMarkup(createElement(ModelBreakdownTable, {
+      buckets: [], values: usageFigures([]), metric: 'cost', onModel: () => {}
+    }))
+    expect(empty).toContain('colSpan="6"')
   })
 
   it('groups the newest hour first, combining the same slot across local midnight', () => {

@@ -3,13 +3,14 @@ import { useMemo, useState } from 'react'
 import type { UsageBucket, UsageProviderKind, UsageSummaryInput } from '../../shared/types'
 import { formatPercent, formatTokens } from '../../shared/usageFormat'
 import {
-  formatMetric, formatUsageCost, groupBuckets, metricValue, providerInfo, usageDayFormat, usageFigures,
-  type UsageFigures, type UsageMetric, type UsageModel
+  cacheHitRate, formatCacheHitRate, formatMetric, formatUsageCost, groupBuckets, metricValue, providerInfo,
+  usageDayFormat, usageFigures, type UsageFigures, type UsageMetric, type UsageModel
 } from '../usagePresentation'
 import { ProviderMark } from './ProviderMark'
 import { Segmented } from './TopBar'
 
-type Sort = { key: UsageMetric; direction: 'ascending' | 'descending' }
+type SortKey = UsageMetric | 'cacheHitRate'
+type Sort = { key: SortKey; direction: 'ascending' | 'descending' }
 
 /** A drill-down target: one elapsed hour slot or one IANA-local calendar day. */
 export type UsagePeriod =
@@ -46,9 +47,26 @@ export function ModelBreakdownTable({ buckets, values, metric, onModel }: {
   const [sort, setSort] = useState<Sort>({ key: metric, direction: 'descending' })
   const models = useMemo(() => Array.from(
     groupBuckets(buckets, (bucket) => JSON.stringify([bucket.provider, bucket.model])).values(),
-    (group) => ({ ...usageFigures(group), provider: group[0].provider, model: group[0].model })
+    (group) => {
+      const figures = usageFigures(group)
+      return {
+        ...figures, provider: group[0].provider, model: group[0].model,
+        hitRate: cacheHitRate(figures.totals)
+      }
+    }
   ), [buckets])
   const sorted = [...models].sort((a, b) => {
+    if (sort.key === 'cacheHitRate') {
+      const aRate = a.hitRate
+      const bRate = b.hitRate
+      // Models without input tokens always sink to the bottom, like unpriced models.
+      if (aRate === null || bRate === null) {
+        if (aRate !== bRate) return aRate === null ? 1 : -1
+      } else if (aRate !== bRate) {
+        return sort.direction === 'ascending' ? aRate - bRate : bRate - aRate
+      }
+      return b.tokens - a.tokens || a.model.localeCompare(b.model)
+    }
     if (sort.key === 'cost' && a.costUnknown !== b.costUnknown) return a.costUnknown ? 1 : -1
     const diff = metricValue(b, sort.key) - metricValue(a, sort.key)
     return (sort.direction === 'ascending' ? -diff : diff) || b.tokens - a.tokens || a.model.localeCompare(b.model)
@@ -56,7 +74,7 @@ export function ModelBreakdownTable({ buckets, values, metric, onModel }: {
   const peak = models.reduce((max, model) => Math.max(max, metricValue(model, metric)), 0)
   const total = metricValue(values, metric)
 
-  function sortColumn(key: UsageMetric, label: string) {
+  function sortColumn(key: SortKey, label: string) {
     const active = sort.key === key
     const next = active && sort.direction === 'descending' ? 'ascending' : 'descending'
     const Arrow = !active ? ChevronsUpDown : sort.direction === 'descending' ? ArrowDown : ArrowUp
@@ -78,9 +96,10 @@ export function ModelBreakdownTable({ buckets, values, metric, onModel }: {
         {sortColumn('cost', '费用')}
         <th scope="col" title={metric === 'cost' ? '费用占比' : 'token 占比'}>占比</th>
         {sortColumn('tokens', 'token')}
+        {sortColumn('cacheHitRate', '缓存命中率')}
       </tr></thead>
       <tbody>
-        {sorted.length === 0 ? <tr><td colSpan={5} className="empty-cell">这段时间暂无用量</td></tr> :
+        {sorted.length === 0 ? <tr><td colSpan={6} className="empty-cell">这段时间暂无用量</td></tr> :
           sorted.map((model, index) => {
             const key = `${model.provider}:${model.model}`
             const value = metricValue(model, metric)
@@ -103,6 +122,7 @@ export function ModelBreakdownTable({ buckets, values, metric, onModel }: {
                 <td className={model.costUnknown ? undefined : 'text-ink'}>{formatUsageCost(model)}</td>
                 <td>{share === null ? '—' : formatPercent(share)}</td>
                 <td>{formatTokens(model.tokens)}</td>
+                <td>{formatCacheHitRate(model.totals)}</td>
               </tr>
             )
           })}
