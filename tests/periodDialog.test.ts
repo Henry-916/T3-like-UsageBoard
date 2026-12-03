@@ -567,7 +567,7 @@ describe('model detail period scoping', () => {
     expect(chart.props.buckets).toHaveLength(1)
     expect(chart.props.buckets![0]!.model).toBe('gpt-5')
     expect(chart.props.showCacheHitRate).toBe(true)
-    // Plain title row: the legend is gone and the bars live under the main plot.
+    // The trend keeps a plain title, without a cache hit rate legend.
     expect(byClass(refreshed, 'model-chart-legend')).toBeUndefined()
     expect(byClass(refreshed, 'model-chart-header')).toBeUndefined()
     const headings = refreshed.filter(({ type }) => type === 'h3')
@@ -613,11 +613,11 @@ describe('model detail period scoping', () => {
   })
 })
 
-describe('cache hit rate background bars opt-in', () => {
+describe('cache hit rate curve opt-in', () => {
   const model = { provider: 'codex' as const, model: 'gpt-5' }
   const buckets = [bucket({ hourStart: '2026-11-28T06:53:00.000Z' })]
 
-  it('opts the token-view model dialog into the cache hit rate background bars', () => {
+  it('opts the token-view model dialog into the cache hit rate curve', () => {
     stubWindow()
     const nodes = renderView(() => UsageModelDialog({
       model, buckets, query: dayQuery, metric: 'tokens', hiddenProviders: new Set<UsageProviderKind>(),

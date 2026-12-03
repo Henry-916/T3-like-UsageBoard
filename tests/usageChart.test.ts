@@ -1,5 +1,5 @@
 import * as React from 'react'
-import { Children, Fragment, createElement, isValidElement, type ReactElement, type ReactNode } from 'react'
+import { Children, createElement, isValidElement, type ReactElement, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { buildUsageChartColumns, chartTipOffset, smoothCurve, UsageProviderChart } from '../src/renderer/components/UsageProviderChart'
@@ -217,7 +217,7 @@ describe('usage chart axes', () => {
   })
 })
 
-describe('usage chart cache hit rate bars', () => {
+describe('usage chart cache hit rate area', () => {
   const rate = (timestamp: string, cached: number, uncached: number) => record(timestamp, {
     totals: { ...EMPTY_TOTALS, cachedInputTokens: cached, uncachedInputTokens: uncached }
   })
@@ -233,24 +233,8 @@ describe('usage chart cache hit rate bars', () => {
     }))
   }
 
-  function attr(tag: string, name: string): string {
-    return tag.match(new RegExp(` ${name}="([^"]*)"`))?.[1] ?? ''
-  }
-
   function plotSvg(html: string): string {
     return html.match(/<svg[\s\S]*?<\/svg>/)?.[0] ?? ''
-  }
-
-  function rects(html: string): Record<string, string>[] {
-    return [...plotSvg(html).matchAll(/<rect\b[^>]*>/g)].map(([tag]) => {
-      const bar: Record<string, string> = {
-        x: attr(tag, 'x'), y: attr(tag, 'y'), width: attr(tag, 'width'), height: attr(tag, 'height'),
-        fill: attr(tag, 'fill')
-      }
-      const opacity = attr(tag, 'fill-opacity')
-      if (opacity) bar.opacity = opacity
-      return bar
-    })
   }
 
   function labels(html: string): string[] {
@@ -258,13 +242,28 @@ describe('usage chart cache hit rate bars', () => {
     return [...axis.matchAll(/>(\d+%)<\/span>/g)].map(([, tick]) => tick)
   }
 
-  it('keeps the primary chart unchanged when the bars are off', () => {
+  function cachePaths(html: string, kind: 'area' | 'line'): string[] {
+    const svg = plotSvg(html)
+    return kind === 'area'
+      ? [...svg.matchAll(/<path d="([^"]+)"[^>]*fill="url\(#[^")]*-cache-hit-rate\)"/g)].map(([, d]) => d)
+      : [...svg.matchAll(/<path d="([^"]+)"[^>]*stroke="#4ea885"[^>]*stroke-opacity="0.68"/g)].map(([, d]) => d)
+  }
+
+  function rateStrokeTags(html: string): string[] {
+    return [...plotSvg(html).matchAll(/<path\b[^>]*stroke="#4ea885"[^>]*>/g)].map(([tag]) => tag)
+  }
+
+  function ys(d: string): number[] {
+    return [...d.matchAll(/,\s*(-?\d+(?:\.\d+)?)/g)].map(([, y]) => Number(y))
+  }
+
+  it('keeps the primary chart unchanged when the area is off', () => {
     const html = chartHtml('2026-11-18', '2026-11-22', filled, false)
     expect(html).toContain('class="ud-usage-chart"')
     expect(html).not.toContain('ud-usage-chart-dual')
     expect(html).not.toContain('ud-usage-chart-y-right')
     expect(html).not.toContain('#4ea885')
-    expect(html).not.toContain('<rect')
+    expect(html).not.toContain('cache-hit-rate')
     expect(html).not.toContain('与缓存命中率')
   })
 
@@ -279,68 +278,84 @@ describe('usage chart cache hit rate bars', () => {
     expect(labels(html)).toEqual(['0%', '25%', '50%', '75%', '100%'])
   })
 
-  it('draws bars between the grid lines and the primary series', () => {
+  it('draws two peaks divided by a null gap and eases into each run from baseline', () => {
+    const html = chartHtml('2026-11-18', '2026-11-24', [
+      rate('2026-11-18T12:00:00Z', 25, 75),
+      rate('2026-11-19T12:00:00Z', 50, 50),
+      rate('2026-11-22T12:00:00Z', 75, 25),
+      rate('2026-11-23T12:00:00Z', 100, 0)
+    ])
+    const areas = cachePaths(html, 'area')
+    const lines = cachePaths(html, 'line')
+    expect(areas).toHaveLength(2)
+    expect(lines).toHaveLength(2)
+    expect(areas[0].startsWith('M0.00,197.50')).toBe(true)
+    expect(areas[0].endsWith('L320.00,260 L0.00,260 Z')).toBe(true)
+    expect(areas[1].startsWith('M480.00,260.00')).toBe(true)
+    expect(areas[1].endsWith('L960.00,260 L480.00,260 Z')).toBe(true)
+    expect(areas[0]).not.toContain('M480.00')
+    expect(lines[0].startsWith('M0.00,197.50')).toBe(true)
+    expect(lines[0].endsWith('320.00,260.00')).toBe(true)
+    expect(lines[1].startsWith('M480.00,260.00')).toBe(true)
+    const strokes = rateStrokeTags(html)
+    expect(strokes).toHaveLength(2)
+    strokes.forEach((tag) => {
+      expect(tag).toContain('fill="none"')
+      expect(tag).not.toContain('stroke-dasharray')
+      expect(tag).toContain('stroke-opacity="0.68"')
+      expect(tag).toContain('stroke-width="1.5"')
+    })
+  })
+
+  it('stacks the rate fill and line below the primary series with the muted gradient', () => {
     const html = chartHtml('2026-11-18', '2026-11-22', filled)
-    const bar = html.indexOf('<rect')
-    const area = html.indexOf('fill="url(#')
-    const line = html.indexOf('stroke="#e4e4e7"')
-    expect(html.indexOf('<line')).toBeLessThan(bar)
-    expect(bar).toBeGreaterThan(-1)
-    expect(bar).toBeLessThan(area)
+    const area = html.indexOf('fill="url(#', html.indexOf('</defs>'))
+    const line = html.indexOf('stroke="#4ea885"', area)
+    const primaryArea = html.indexOf('fill="url(#', area + 1)
+    const primaryLine = html.indexOf('stroke="#e4e4e7"', line)
+    expect(html.indexOf('</defs>')).toBeLessThan(area)
     expect(area).toBeLessThan(line)
-    // The hover line only exists once a period is selected.
+    expect(line).toBeLessThan(primaryArea)
+    expect(primaryArea).toBeLessThan(primaryLine)
     expect(html).not.toContain('stroke="#818181"')
+    const gradient = plotSvg(html).match(/<linearGradient id="[^"]*-cache-hit-rate"[\s\S]*?<\/linearGradient>/)?.[0] ?? ''
+    expect(gradient).toContain('stop-color="#4ea885" stop-opacity="0.11"')
+    expect(gradient).toContain('stop-color="#4ea885" stop-opacity="0.04"')
   })
 
-  it('draws an idle body, cap, and a distinct 0% foot while skipping empty slots', () => {
-    const html = chartHtml('2026-11-18', '2026-11-22', [
-      rate('2026-11-18T12:00:00Z', 0, 100),
-      rate('2026-11-20T12:00:00Z', 25, 75)
-    ])
-    expect(rects(html)).toEqual([
-      { x: '0', y: '258', width: '24', height: '2', fill: '#4ea885', opacity: '0.4' },
-      { x: '468', y: '197.5', width: '24', height: '62.5', fill: '#4ea885', opacity: '0.1' },
-      { x: '468', y: '197.5', width: '24', height: '1.5', fill: '#4ea885', opacity: '0.4' }
-    ])
-    expect(rects(html).some((bar) => bar.x === '228' || bar.x === '708' || bar.x === '936')).toBe(false)
+  it('keeps a genuine 0% on the baseline and draws nothing for null gaps', () => {
+    const zeroHtml = chartHtml('2026-11-18', '2026-11-20', [rate('2026-11-19T12:00:00Z', 0, 100)])
+    const zeroAreas = cachePaths(zeroHtml, 'area')
+    expect(zeroAreas).toHaveLength(1)
+    expect(ys(zeroAreas[0]).every((y) => y === 260)).toBe(true)
+    const zeroLines = cachePaths(zeroHtml, 'line')
+    expect(zeroLines).toHaveLength(1)
+    expect(ys(zeroLines[0]).every((y) => y === 260)).toBe(true)
+
+    const emptyHtml = chartHtml('2026-11-18', '2026-11-20', [])
+    expect(cachePaths(emptyHtml, 'area')).toEqual([])
+    expect(cachePaths(emptyHtml, 'line')).toEqual([])
+    expect(emptyHtml).not.toContain('cache-hit-rate')
+    expect(labels(emptyHtml)).toEqual(['0%'])
   })
 
-  it('clamps edge bars and adapts their width across 1, 7 and 90 days', () => {
-    const single = rects(chartHtml('2026-11-20', '2026-11-20', [rate('2026-11-20T12:00:00Z', 100, 0)]))
-    expect(single).toEqual([
-      { x: '468', y: '10', width: '24', height: '250', fill: '#4ea885', opacity: '0.1' },
-      { x: '468', y: '10', width: '24', height: '1.5', fill: '#4ea885', opacity: '0.4' }
-    ])
-
-    const seven = rects(chartHtml('2026-11-18', '2026-11-24', [
-      rate('2026-11-18T12:00:00Z', 100, 0),
-      rate('2026-11-24T12:00:00Z', 50, 50)
-    ])).filter((bar) => bar.height !== '1.5')
-    expect(seven).toEqual([
-      { x: '0', y: '10', width: '24', height: '250', fill: '#4ea885', opacity: '0.1' },
-      { x: '936', y: '135', width: '24', height: '125', fill: '#4ea885', opacity: '0.1' }
-    ])
-
-    const ninety = rects(chartHtml('2026-08-01', '2026-10-29', [
-      rate('2026-08-01T12:00:00Z', 100, 0),
-      rate('2026-10-29T12:00:00Z', 0, 100)
-    ]))
-    const barW = (960 / 89) * 0.56
-    const first = ninety.find((bar) => bar.opacity === '0.1')!
-    expect(first.x).toBe('0')
-    expect(first.y).toBe('10')
-    expect(first.height).toBe('250')
-    expect(Number(first.width)).toBeCloseTo(barW, 10)
-    const last = ninety.find((bar) => bar.height === '2')!
-    expect(Number(last.x)).toBeCloseTo(960 - barW, 10)
-    expect(Number(last.width)).toBeCloseTo(barW, 10)
+  it('draws a one-column reading as a short solid line', () => {
+    const html = chartHtml('2026-11-20', '2026-11-20', [rate('2026-11-20T12:00:00Z', 100, 0)])
+    expect(cachePaths(html, 'area')).toEqual([])
+    expect(cachePaths(html, 'line')).toEqual([])
+    const stub = html.match(/<line[^>]*stroke="#4ea885"[^>]*stroke-opacity="0.68"[^>]*>/)?.[0] ?? ''
+    expect(stub).toContain('x1="474" x2="486" y1="10" y2="10"')
+    expect(html).toContain('cache-hit-rate')
   })
 
-  it('shows only the 0% tick and no bars when the window has no input', () => {
-    const html = chartHtml('2026-11-18', '2026-11-18', [])
-    expect(labels(html)).toEqual(['0%'])
-    expect(rects(html)).toEqual([])
-    expect(html).not.toContain('#4ea885')
+  it('covers the full width for a 90-day window', () => {
+    const start = Date.UTC(2026, 7, 1)
+    const rows = Array.from({ length: 90 }, (_, index) =>
+      rate(new Date(start + index * 86_400_000 + 12 * 3_600_000).toISOString(), 50, 50))
+    const areas = cachePaths(chartHtml('2026-08-01', '2026-10-29', rows), 'area')
+    expect(areas).toHaveLength(1)
+    expect(areas[0].startsWith('M0.00,135.00')).toBe(true)
+    expect(areas[0].endsWith('L960.00,260 L0.00,260 Z')).toBe(true)
   })
 })
 
@@ -362,7 +377,7 @@ describe('usage chart cache hit rate readings', () => {
     })
   ], query, pricing, {})
 
-  function mount(hover: string | null, keyboard: string | null, focused: boolean) {
+  function mount(hover: string | null, keyboard: string | null, focused: boolean, rate = true) {
     const style = { transform: '' }
     const setHover = vi.fn()
     const plane = {
@@ -383,7 +398,7 @@ describe('usage chart cache hit rate readings', () => {
     vi.mocked(React.useMemo).mockImplementationOnce(compute => compute())
     vi.mocked(React.useCallback).mockImplementationOnce(callback => callback)
     vi.mocked(React.useId).mockReturnValueOnce('test-chart')
-    const view = UsageProviderChart({ buckets, query, metric: 'tokens', showCacheHitRate: true })
+    const view = UsageProviderChart({ buckets, query, metric: 'tokens', showCacheHitRate: rate })
     return { view, plane, style, setHover }
   }
 
@@ -400,14 +415,8 @@ describe('usage chart cache hit rate readings', () => {
   }
 
   function nodesOf<T>(children: ReactNode, type: string): ReactElement<T>[] {
-    return Children.toArray(children).flatMap((child) => {
-      if (!isValidElement(child)) return []
-      if (child.type === type) return [child as ReactElement<T>]
-      if (child.type === Fragment) {
-        return nodesOf<T>((child.props as { children?: ReactNode }).children, type)
-      }
-      return []
-    })
+    return Children.toArray(children).filter((child): child is ReactElement<T> =>
+      isValidElement<T>(child) && child.type === type)
   }
 
   function svgOf(plot: Element | undefined): Element | undefined {
@@ -420,60 +429,68 @@ describe('usage chart cache hit rate readings', () => {
       .find(({ props }) => props.stroke === '#818181')?.props.x1
   }
 
-  function rectAt(svg: Element | undefined, x: number, height?: string) {
-    return nodesOf<{ x?: number; height?: number; fillOpacity?: number }>(svg?.props.children, 'rect')
-      .find(({ props }) => props.x === x && (height === undefined || String(props.height) === height))?.props
-  }
-
   function layerOrder(svg: Element | undefined): number[] {
     const children = Children.toArray(svg?.props.children)
     const index = (predicate: (element: ReactElement<Record<string, unknown>>) => boolean) =>
       children.findIndex((child) => isValidElement(child) && predicate(child as ReactElement<Record<string, unknown>>))
     return [
-      index((element) => element.type === Fragment),
-      index((element) => element.type === 'path' && String(element.props.fill).startsWith('url(')),
-      index((element) => element.type === 'path' && element.props.fill === 'none'),
+      index((element) => element.type === 'path' && String(element.props.fill).includes('-cache-hit-rate)')),
+      index((element) => element.type === 'path' && element.props.stroke === '#4ea885'),
+      index((element) => element.type === 'path' && String(element.props.fill).startsWith('url(') &&
+        !String(element.props.fill).includes('-cache-hit-rate)')),
+      index((element) => element.type === 'path' && element.props.fill === 'none' &&
+        element.props.stroke !== '#4ea885'),
       index((element) => element.type === 'line' && element.props.stroke === '#818181')
     ]
   }
 
-  it('shows a dash and announces no rate for a selected slot without input tokens', () => {
+  it('skips the repeated total row in the tip and the live reading', () => {
     const { view } = mount(null, '2026-11-21', true)
     const plot = plotOf(view)
     const tip = part(plot?.props.children, ({ props }) => props.className === 'ud-usage-chart-tip')
     const rate = part(tip?.props.children, ({ props }) =>
       props.className === 'ud-usage-chart-row ud-usage-chart-rate')
     expect(rate && textContent(rate)).toBe('缓存命中率—')
+    // The single-provider tip omits the duplicate total row entirely.
+    const total = part(tip?.props.children, ({ props }) =>
+      props.className === 'ud-usage-chart-row ud-usage-chart-total')
+    expect(total).toBeUndefined()
     const live = part(plot?.props.children, ({ props }) => props['aria-live'] === 'polite')
+    expect(textContent(live)).not.toContain('总计')
     expect(textContent(live)).toContain('缓存命中率 无')
     expect(hoverX(svgOf(plot))).toBe(720)
+
+    const plain = mount(null, '2026-11-21', true, false)
+    const plainPlot = plotOf(plain.view)
+    const plainTip = part(plainPlot?.props.children, ({ props }) => props.className === 'ud-usage-chart-tip')
+    expect(part(plainTip?.props.children, ({ props }) =>
+      props.className === 'ud-usage-chart-row ud-usage-chart-total')).toBeDefined()
+    const plainLive = part(plainPlot?.props.children, ({ props }) => props['aria-live'] === 'polite')
+    expect(textContent(plainLive)).toContain('总计 0')
+    expect(textContent(plainLive)).not.toContain('缓存命中率')
   })
 
-  it('brightens the selected body and cap while keeping the other bars dim', () => {
+  it('layers the rate curve under the primary series with the plain reading', () => {
     const { view } = mount(null, '2026-11-20', true)
     const plot = plotOf(view)
     const tip = part(plot?.props.children, ({ props }) => props.className === 'ud-usage-chart-tip')
     const rate = part(tip?.props.children, ({ props }) =>
       props.className === 'ud-usage-chart-row ud-usage-chart-rate')
     expect(rate && textContent(rate)).toBe('缓存命中率25.0%')
+    const total = part(tip?.props.children, ({ props }) =>
+      props.className === 'ud-usage-chart-row ud-usage-chart-total')
+    expect(total).toBeUndefined()
     const live = part(plot?.props.children, ({ props }) => props['aria-live'] === 'polite')
+    expect(textContent(live)).not.toContain('总计')
     expect(textContent(live)).toContain('缓存命中率 25.0%')
     const svg = svgOf(plot)
     expect(hoverX(svg)).toBe(480)
     const order = layerOrder(svg)
-    expect(order[0]).toBeGreaterThan(-1)
+    order.forEach((position) => expect(position).toBeGreaterThan(-1))
     expect(order[0]).toBeLessThan(order[1])
     expect(order[1]).toBeLessThan(order[2])
     expect(order[2]).toBeLessThan(order[3])
-    expect(rectAt(svg, 468)?.fillOpacity).toBe(0.18)
-    expect(rectAt(svg, 468, '1.5')?.fillOpacity).toBe(0.62)
-    expect(rectAt(svg, 228)?.fillOpacity).toBe(0.1)
-    expect(rectAt(svg, 0, '2')?.fillOpacity).toBe(0.4)
-  })
-
-  it('brightens a genuine 0% foot when selected', () => {
-    const { view } = mount(null, '2026-11-18', true)
-    expect(rectAt(svgOf(plotOf(view)), 0, '2')?.fillOpacity).toBe(0.62)
+    expect(order[3]).toBeLessThan(order[4])
   })
 
   it('selects the same period from pointer movement over the main chart', () => {

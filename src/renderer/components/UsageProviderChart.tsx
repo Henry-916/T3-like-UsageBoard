@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
+import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
 import { totalTokens, type UsageBucket, type UsageProviderKind, type UsageSummaryInput } from '../../shared/types'
 import { formatPercent, formatTokens, formatUsd } from '../../shared/usageFormat'
 import { providerInfo, trendTitle, usageDayFormat } from '../usagePresentation'
@@ -183,7 +183,7 @@ interface Props {
   buckets: readonly UsageBucket[]
   query: UsageSummaryInput
   metric: Metric
-  /** Adds the background cache-hit-rate bars and the right-hand 0%–100% axis. */
+  /** Adds the background cache-hit-rate area curve and the right-hand 0%–100% axis. */
   showCacheHitRate?: boolean
 }
 
@@ -207,31 +207,49 @@ export function UsageProviderChart({ buckets, query, metric, showCacheHitRate = 
     const yRate = (rate: number) => BASELINE - rate * (BASELINE - TOP)
     // Opt-out short-circuits before the extra scan, keeping the single-axis path untouched.
     const hasCacheHitData = showCacheHitRate && columns.some(({ inputTokens }) => inputTokens > 0)
-    const barW = columns.length < 2 ? 24 : Math.max(4, Math.min(24, (WIDTH / (columns.length - 1)) * 0.56))
-    const rateBars = hasCacheHitData
-      ? columns.flatMap((column, index) => {
-        const rate = column.cacheHitRate
-        if (rate === null) return []
-        const barX = Math.max(0, Math.min(WIDTH - barW, x(index) - barW / 2))
-        // Zero is a real reading: a 2px foot on the baseline, never an empty slot.
-        const isZero = rate === 0
-        const y = isZero ? BASELINE - 2 : Math.min(BASELINE - 2, yRate(rate))
-        return [{
-          index, period: column.period, x: barX, width: barW, y,
-          height: isZero ? 2 : BASELINE - y, isZero
-        }]
-      })
+    const ratePoints = hasCacheHitData
+      ? columns.map((column, i) => ({ x: x(i), y: yRate(column.cacheHitRate ?? 0) }))
       : []
+    // Keep only segments touching a real reading, so null → null gaps stay blank while a
+    // valid slot still eases in and out of the baseline like the primary series.
+    const rateRuns: { period: string; line: string; area: string }[] = []
+    if (hasCacheHitData) {
+      let run: CurveSegment[] = []
+      let start = 0
+      const flush = () => {
+        if (run.length === 0) return
+        const line = curvePath(run)
+        const first = run[0].from
+        const last = run[run.length - 1].to
+        rateRuns.push({
+          period: columns[start].period,
+          line,
+          area: `${line} L${last.x.toFixed(2)},${BASELINE} L${first.x.toFixed(2)},${BASELINE} Z`
+        })
+        run = []
+      }
+      smoothCurve(ratePoints).forEach((segment, index) => {
+        const keep = columns[index].cacheHitRate !== null || columns[index + 1].cacheHitRate !== null
+        if (!keep) {
+          flush()
+          return
+        }
+        if (run.length === 0) start = index
+        run.push(segment)
+      })
+      flush()
+    }
+    const rateStub = hasCacheHitData && columns.length === 1 && ratePoints[0]
     const rateTicks = !showCacheHitRate ? [] : (hasCacheHitData ? [0, 0.25, 0.5, 0.75, 1] : [0]).map(
       (rate) => ({ rate, top: yRate(rate) / HEIGHT * 100 })
     )
     const includeSeconds = Boolean(query.sinceTime && Date.parse(query.sinceTime) % 60_000)
     return {
-      columns, providers, scale, x, y, paths, hasCacheHitData, rateBars, rateTicks,
+      columns, providers, scale, x, y, paths, hasCacheHitData, rateRuns, rateStub, rateTicks,
       ...periodFormatters(query, includeSeconds)
     }
   }, [buckets, metric, query, showCacheHitRate])
-  const { columns, providers, scale, x, y, paths, hasCacheHitData, rateBars, rateTicks,
+  const { columns, providers, scale, x, y, paths, hasCacheHitData, rateRuns, rateStub, rateTicks,
     axis, detail } = chart
   const uid = useId()
   const plot = useRef<HTMLDivElement>(null)
@@ -352,27 +370,30 @@ export function UsageProviderChart({ buckets, query, metric, showCacheHitRate = 
                 <stop offset="100%" stopColor={color} stopOpacity={0.11} />
               </linearGradient>
             ))}
+            {showCacheHitRate && hasCacheHitData && (
+              <linearGradient id={`${uid}-cache-hit-rate`} x1="0" x2="0" y1="0" y2="1">
+                <stop offset="0%" stopColor={RATE_COLOR} stopOpacity={0.11} />
+                <stop offset="100%" stopColor={RATE_COLOR} stopOpacity={0.04} />
+              </linearGradient>
+            )}
           </defs>
           {scale.ticks.map(tick => (
             <line key={tick} x1="0" x2={WIDTH} y1={y(tick)} y2={y(tick)}
               stroke={tick === 0 ? 'rgb(255 255 255 / 0.14)' : 'rgb(255 255 255 / 0.08)'} vectorEffect="non-scaling-stroke" />
           ))}
-          {showCacheHitRate && hasCacheHitData && rateBars.map(({ index, period, x: barX, y: barY,
-            width, height, isZero }) => (
-            <Fragment key={period}>
-              {isZero ? (
-                <rect x={barX} y={barY} width={width} height={height} fill={RATE_COLOR}
-                  fillOpacity={index === active ? 0.62 : 0.40} />
-              ) : (
-                <>
-                  <rect x={barX} y={barY} width={width} height={height} fill={RATE_COLOR}
-                    fillOpacity={index === active ? 0.18 : 0.10} />
-                  <rect x={barX} y={barY} width={width} height={1.5} fill={RATE_COLOR}
-                    fillOpacity={index === active ? 0.62 : 0.40} />
-                </>
-              )}
-            </Fragment>
+          {showCacheHitRate && hasCacheHitData && rateRuns.map(({ period, area }) => (
+            <path key={period} d={area} fill={`url(#${uid}-cache-hit-rate)`} />
           ))}
+          {showCacheHitRate && hasCacheHitData && rateRuns.map(({ period, line }) => (
+            <path key={`line-${period}`} d={line} fill="none" stroke={RATE_COLOR} strokeOpacity={0.68}
+              strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"
+              vectorEffect="non-scaling-stroke" />
+          ))}
+          {showCacheHitRate && rateStub && (
+            <line x1={rateStub.x - 6} x2={rateStub.x + 6} y1={rateStub.y} y2={rateStub.y}
+              stroke={RATE_COLOR} strokeOpacity={0.68} strokeWidth="1.5"
+              strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+          )}
           {paths.map(({ id, line }) => line && (
             <path key={id} d={`${line} L${WIDTH},${BASELINE} L0,${BASELINE} Z`} fill={`url(#${uid}-${id})`} />
           ))}
@@ -398,9 +419,11 @@ export function UsageProviderChart({ buckets, query, metric, showCacheHitRate = 
                 <span>{amount(column.values[id])}</span>
               </div>
             ))}
-            <div className="ud-usage-chart-row ud-usage-chart-total">
-              <span>总计</span><span>{amount(column.total)}</span>
-            </div>
+            {!showCacheHitRate && (
+              <div className="ud-usage-chart-row ud-usage-chart-total">
+                <span>总计</span><span>{amount(column.total)}</span>
+              </div>
+            )}
             {showCacheHitRate && (
               <div className="ud-usage-chart-row ud-usage-chart-rate">
                 <span><span className="ud-usage-chart-swatch" aria-hidden="true" />缓存命中率</span>
@@ -414,10 +437,9 @@ export function UsageProviderChart({ buckets, query, metric, showCacheHitRate = 
           {focused && !hoverPeriod && column && [
             dateLabel,
             ...providers.map(({ id, name }) => `${name} ${amount(column.values[id])}`),
-            `总计 ${amount(column.total)}`,
             ...(showCacheHitRate
               ? [`缓存命中率 ${column.cacheHitRate === null ? '无' : formatPercent(column.cacheHitRate)}`]
-              : [])
+              : [`总计 ${amount(column.total)}`])
           ].join('，')}
         </span>
       </div>

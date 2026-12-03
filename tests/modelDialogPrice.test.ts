@@ -181,7 +181,7 @@ it('charts the cache hit rate under the plain trend title in both views', () => 
     expect(html).toContain(`<h3 class="section-title">${title}</h3>`)
     expect(html).not.toContain('model-chart-header')
     expect(html).not.toContain('model-chart-legend')
-    // The bars share the main plot with a secondary 0%–100% axis on the right.
+    // The cache hit rate curve shares the main plot with a secondary axis on the right.
     expect(html).toContain('ud-usage-chart-dual')
     expect(html).toContain('ud-usage-chart-y-right')
     for (const tick of ['0%', '25%', '50%', '75%', '100%']) expect(html).toContain(`>${tick}<`)
