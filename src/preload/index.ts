@@ -4,6 +4,7 @@ import type { UsageApi } from '../shared/ipc'
 import type { AccountLoginState, LimitsReport } from '../shared/limitsTypes'
 import type { UpdateState } from '../shared/updateTypes'
 import type { UiPreferences } from '../shared/types'
+import type { AutomationSnapshot } from '../shared/automationTypes'
 
 const usageApi: UsageApi = {
   minimize: () => ipcRenderer.invoke(usageChannels.minimize),
@@ -57,6 +58,16 @@ const usageApi: UsageApi = {
   trayResize: height => ipcRenderer.invoke(usageChannels.trayResize, height),
   trayOpenMain: () => ipcRenderer.invoke(usageChannels.trayOpenMain),
   trayHide: () => ipcRenderer.invoke(usageChannels.trayHide),
+  getAutomationState: () => ipcRenderer.invoke(usageChannels.getAutomationState),
+  saveAutomationSettings: settings => ipcRenderer.invoke(usageChannels.saveAutomationSettings, settings),
+  cancelAutoRedeem: input => ipcRenderer.invoke(usageChannels.cancelAutoRedeem, input),
+  dismissCreditReminder: () => ipcRenderer.invoke(usageChannels.dismissCreditReminder),
+  reminderResize: height => ipcRenderer.invoke(usageChannels.reminderResize, height),
+  onAutomationUpdated(listener) {
+    const handler = (_event: unknown, snapshot: AutomationSnapshot) => listener(snapshot)
+    ipcRenderer.on(usageChannels.automationUpdated, handler)
+    return () => ipcRenderer.removeListener(usageChannels.automationUpdated, handler)
+  },
   onTrayEscape(listener) {
     const handler = () => listener()
     ipcRenderer.on(usageChannels.trayEscape, handler)

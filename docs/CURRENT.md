@@ -80,11 +80,16 @@
 
 ---
 
+### 2.5 后台自动化与提醒小窗
+- 顶栏「自动化设置」中所有开关默认关闭，开启后全天生效，可按账号排除；设置即时写入 `config.json`。冷却、重置券状态和最近 20 条执行记录单独保存在 `automation-state.json`。
+- Antigravity、Codex、Claude Code 仅在本次运行中观测到短期额度由已耗用恢复为满额、且未开启新计时后，才在临时隔离目录发送简短消息。重置时间后 15 秒主动补检；同家族周额度耗尽则跳过，成功冷却 4 小时，失败后有界重试。OpenCode 不参与。
+- Codex 重置券到提醒时刻先实时复检。仍有已耗用额度才显示右下角不抢焦点的提醒，通常到期前 5 分钟自动使用；临期首次提醒留取消缓冲，时间不足则跳过。右上角 `×` 仅隐藏提醒，「取消本次」才永久取消该张券的排期。实际核销前再次复查券 ID、有效期及额度，并复用既有核销通道；后台核销回退至 CLI 时也使用临时凭据副本。
+
 ## 3. 硬性安全红线（所有改动与验收必须遵守）
 
-1. **防御性保护 `~/.t3`**：尽管已移除所有 T3 运行时读取逻辑，[cli.ts](../src/main/limits/probes/cli.ts)（`safeCliDirectory` / `resolveAgyCli`）与 [switchAccount.ts](../src/main/accounts/switchAccount.ts)（`assertSwitchPath`）中拒绝写入或在 `~/.t3` 下拉起外部 CLI 的物理路径安全护栏仍须保留；严禁写入、修改或删除 `~/.t3` 下任何文件。
+1. **防御性保护 `~/.t3`**：保留 [cli.ts](../src/main/limits/probes/cli.ts) 与 [switchAccount.ts](../src/main/accounts/switchAccount.ts) 的物理路径护栏；严禁读取、写入、修改、删除或在 `~/.t3` 下启动外部 CLI。自动发消息必须使用系统临时目录，先清理凭据再删除目录，不能修改原生会话或切换激活账号。
 2. **保护参考原图**：`docs/references/` 下所有参考截图始终保留无损原图，不得有损压缩或改动。
-3. **零实弹兑换、配置投影与脱敏**：任何自动化测试、人工脚本或冷启动验收均**禁止**触发真实的 Codex 重置券兑换；读取 `opencode.json` / `opencode.jsonc` 时仅投影提取模型 ID 与 `cost` 数值，严禁解码、缓存、打印或传递 `apiKey`、`headers`、`baseURL`、`options`；账号邮箱仅在应用 UI 显示，不得写进终端输出、日志、文档、工单或测试夹具；凭证和授权码不得泄露。
+3. **零实弹兑换、配置投影与脱敏**：任何自动化测试、人工脚本或冷启动验收均**禁止**触发真实的 Codex 重置券兑换或真实模型推理，必须用 mock 验证；读取 `opencode.json` / `opencode.jsonc` 时仅投影提取模型 ID 与 `cost` 数值，严禁解码、缓存、打印或传递 `apiKey`、`headers`、`baseURL`、`options`；真实账号邮箱仅在应用 UI 显示，测试只用 `@example.com`；自动化状态、执行记录、通知和日志不得保存凭据、授权码或子进程原始输出。
 
 ---
 
@@ -105,5 +110,6 @@
 | 011 | `v0.5.4` | [011-v0.5.4-whats-new-and-pricing-details.md](specs/011-v0.5.4-whats-new-and-pricing-details.md) | 全局统一 models.dev 内置快照与后台热更、峰谷预设图标与同行胶囊开关、Markdown 更新公告、模型详情两列单价表与两阶段刷新、费用总览会话数精简 |
 | 012 | `v0.6.0` | [012-v0.6.0-period-details-and-ui-refinements.md](specs/012-v0.6.0-period-details-and-ui-refinements.md) | 小时/天叠层下钻与逐级返回、模型切换与价格联想、缓存单价纠偏、账号排序、跨版本更新复检、Antigravity 周额度联动；扫描分片与预热、图表悬浮优化、额度渐进刷新、顶栏刷新联动及字体瘦身 |
 | 013 | `v0.6.1` | [013-v0.6.1-cache-hit-rate.md](specs/013-v0.6.1-cache-hit-rate.md) | token 总计栏缓存命中率、模型明细表可排序命中率列、模型详情底层命中率面积折线与右侧百分比轴、托盘重置券过期倒计时 |
+| 014 | `v0.7.0` | [014-v0.7.0-automation.md](specs/014-v0.7.0-automation.md) | 自动化设置、额度重置后自动发消息、Codex 重置券到期提醒与自动使用 |
 
 > 后续每轮新需求在 `docs/specs/` 下按 `NNN-vX.Y.Z-<slug>.md` 递增新建；合入并完成版本发布后，如改变了全局默认行为，同步更新本页对应条目。

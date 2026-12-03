@@ -1,5 +1,6 @@
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { readFile } from 'node:fs/promises'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { createCodexResetCreditConsumer } from '../src/main/limits/codexResetCredit'
 import type { LimitsProbeContext } from '../src/shared/limitsTypes'
@@ -84,6 +85,19 @@ it('does not submit when no eligible ticket exists and clears the key after a de
   expect(body(ctx, 2).redeem_request_id).not.toBe(body(ctx, 1).redeem_request_id)
 })
 
+it('does not replay an uncertain manual attempt for a different scheduled credit', async () => {
+  const consume = createCodexResetCreditConsumer()
+  const ctx = context('fixture-account')
+  ctx.fetch.mockRejectedValueOnce(new TypeError('fixture network failure'))
+    .mockResolvedValueOnce(Response.json({ code: 'already_redeemed' }, { status: 409 }))
+  await expect(consume(account('native'), ctx, 'first')).rejects.toThrow()
+  await expect(consume(account('alias'), ctx, 'second', true)).rejects.toThrow()
+  expect(ctx.fetch).toHaveBeenCalledTimes(1)
+  expect(mocks.exchange).not.toHaveBeenCalled()
+  await expect(consume(account('alias'), ctx, 'first', true)).resolves.toBe('alreadyRedeemed')
+  expect(body(ctx, 1)).toEqual(body(ctx, 0))
+})
+
 it('blocks retry under a different token when no OAuth account ID can confirm the identity', async () => {
   const consume = createCodexResetCreditConsumer()
   const original = context()
@@ -149,6 +163,27 @@ it('only falls back on an initial 401 with the same key and exact ticket', async
   expect(mocks.exchange).toHaveBeenCalledWith(expect.any(String), ['app-server'],
     expect.objectContaining({ CODEX_HOME: account('native').dataDir }), expect.any(AbortSignal),
     expect.any(Object), expect.any(Function))
+})
+
+it('gives the scheduled CLI fallback only a temporary copy of the account auth', async () => {
+  const ctx = context('fixture-account')
+  ctx.fetch.mockResolvedValueOnce(new Response(null, { status: 401 }))
+  let isolatedHome: string | undefined
+  const frames: object[] = []
+  mocks.exchange.mockImplementationOnce(async (_exe, args, env, _signal, _start, receive) => {
+    expect(args).toEqual(['-c', 'cli_auth_credentials_store="file"', 'app-server'])
+    isolatedHome = env.CODEX_HOME
+    expect(isolatedHome).toContain('usage-codex-credit-')
+    expect(isolatedHome).not.toBe(account('native').dataDir)
+    expect(env.USERPROFILE).toBe(isolatedHome)
+    expect(JSON.parse(await readFile(join(isolatedHome!, 'auth.json'), 'utf8'))).toEqual(await ctx.readCredential('fixture'))
+    const send = (frame: object) => frames.push(frame)
+    receive({ id: 1, result: {} }, send)
+    return receive({ id: 2, result: { outcome: 'reset' } }, send)
+  })
+  await expect(createCodexResetCreditConsumer()(account('native'), ctx, 'first', true)).resolves.toBe('reset')
+  expect(frames[1]).toMatchObject({ id: 2, params: { creditId: 'first', idempotencyKey: body(ctx, 0).redeem_request_id } })
+  await expect(readFile(join(isolatedHome!, 'auth.json'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
 })
 
 it('looks up the ticket on CLI-only accounts and stays on CLI after ambiguous submission', async () => {

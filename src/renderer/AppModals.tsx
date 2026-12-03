@@ -2,6 +2,7 @@ import type { ReleaseNote } from '../shared/releaseNotes'
 import { modelPriceKey, type UsageProviderKind, type UsageSummary, type UsageSummaryInput } from '../shared/types'
 import type { UsageMetric, UsageModel } from './usagePresentation'
 import type { UsagePeriod } from './components/BreakdownTable'
+import { AutomationDialog } from './components/AutomationDialog'
 import { PriceOverridesDialog } from './components/PriceOverridesDialog'
 import { UsageModelDialog } from './components/UsageModelDialog'
 import { UsagePeriodDialog } from './components/UsagePeriodDialog'
@@ -11,6 +12,7 @@ export type AppModal =
   | { kind: 'model'; model: UsageModel; fromPeriod?: UsagePeriod }
   | { kind: 'prices'; model?: string; returnTo?: Extract<AppModal, { kind: 'model' }> }
   | { kind: 'accounts' }
+  | { kind: 'automation' }
   | { kind: 'whatsNew'; note: ReleaseNote }
 
 /** Keep the period → model → prices layers mounted in native top-layer order. */
@@ -33,7 +35,7 @@ export function AppModals({ modal, onModal, summary, query, metric, hiddenProvid
   const modelLayer = modal?.kind === 'model' ? modal : returnToModel
   const fromPeriod = modelLayer?.fromPeriod
   const periodLayer = modal?.kind === 'period' ? modal.period : fromPeriod
-  if (!periodLayer && !modelLayer && modal?.kind !== 'prices') return null
+  if (!periodLayer && !modelLayer && modal?.kind !== 'prices' && modal?.kind !== 'automation') return null
   return (
     <>
       {periodLayer && summary && query && (
@@ -60,6 +62,7 @@ export function AppModals({ modal, onModal, summary, query, metric, hiddenProvid
             onModal(returnToModel ?? null)
           }} />
       )}
+      {modal?.kind === 'automation' && <AutomationDialog onClose={() => onModal(null)} />}
     </>
   )
 }

@@ -1,0 +1,157 @@
+:root[data-view="reminder"] {
+  background: #111111;
+  overflow: hidden;
+}
+
+:root[data-view="reminder"] body {
+  margin: 0;
+  background: #111111;
+  overflow: hidden;
+}
+
+.credit-reminder-shell {
+  background: #111111;
+}
+
+/* Bottom-right OLED card: same chrome as the tray panel, tuned for a single
+   time-sensitive task. The amber hairline marks expiry without lifting the
+   surface away from the app's black-on-black palette. */
+.credit-reminder {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-block-size: 520px;
+  padding: 12px 14px 14px;
+  overflow: hidden;
+  border: 1px solid #282828;
+  border-radius: 12px;
+  background: #111111;
+  color: var(--color-ink, #f5f5f5);
+  font-size: 12px;
+  line-height: 1.4;
+  --reminder-muted: #a1a1aa;
+  --reminder-warning: #ffb900;
+}
+
+.credit-reminder::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgb(254 154 0 / 0.55), transparent);
+}
+
+.credit-reminder-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.credit-reminder-header h1 {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.credit-reminder-header h1 svg {
+  flex: none;
+}
+
+.credit-reminder-close {
+  display: grid;
+  width: 24px;
+  height: 24px;
+  flex: none;
+  place-items: center;
+  border-radius: 6px;
+  color: var(--reminder-muted);
+}
+
+.credit-reminder-close:hover:not(:disabled) {
+  background: #1e1e1e;
+  color: #ffffff;
+}
+
+.credit-reminder-close:disabled {
+  opacity: 0.5;
+}
+
+.credit-reminder-list {
+  display: grid;
+  gap: 8px;
+  min-block-size: 0;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  list-style: none;
+}
+
+.credit-reminder-item {
+  display: grid;
+  gap: 6px;
+  padding: 9px 10px 10px;
+  border: 1px solid #242424;
+  border-radius: 9px;
+  background: #151515;
+}
+
+.credit-reminder-account {
+  overflow: hidden;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.credit-reminder-meta {
+  display: grid;
+  gap: 2px;
+  color: var(--reminder-muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.credit-reminder-countdown {
+  color: var(--reminder-warning);
+  font-weight: 600;
+}
+
+.credit-reminder-cancel {
+  justify-self: start;
+  min-height: 26px;
+  margin-top: 1px;
+  padding: 2px 10px;
+  border: 1px solid #2e2e32;
+  border-radius: 7px;
+  background: #1b1b1b;
+  color: #e4e4e7;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.credit-reminder-cancel:hover:not(:disabled) {
+  border-color: #3a3a3f;
+  background: #262626;
+  color: #ffffff;
+}
+
+.credit-reminder-cancel:disabled {
+  opacity: 0.55;
+}
+
+.credit-reminder-empty,
+.credit-reminder-error {
+  color: var(--reminder-muted);
+  font-size: 11.5px;
+}
+
+.credit-reminder-error {
+  color: var(--color-error, #ff6467);
+}

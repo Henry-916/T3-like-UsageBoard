@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto'
-import { realpath } from 'node:fs/promises'
-import { dirname, resolve } from 'node:path'
+import { mkdtemp, realpath, rm, unlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import type { ConsumeResetCreditOutcome, LimitsProbeContext } from '../../shared/limitsTypes'
 import type { DiscoveredAccount } from '../../shared/types'
 import { APP_VERSION } from '../../shared/version'
-import { cliEnvironment, credentialCandidates, exchangeCli, fingerprint, record, resolveCli, safeCliHome, text } from './probes/cli'
+import { assertSwitchPath } from '../accounts/switchAccount'
+import { cliEnvironment, credentialCandidates, exchangeCli, fingerprint, isolatedCliEnvironment, record, resolveCli, safeCliHome, text } from './probes/cli'
 import { CODEX_CREDITS_URL, codexResetCredits } from './probes/codex'
 
 const TIMEOUT = 20_000
@@ -37,7 +39,33 @@ async function readOAuth(account: DiscoveredAccount, ctx: LimitsProbeContext) {
     const auth = record(await ctx.readCredential(path).catch(() => undefined))
     const tokens = record(auth?.tokens)
     const token = text(tokens?.access_token)
-    if (token) return { token, accountId: text(tokens?.account_id) ?? text(tokens?.chatgpt_account_id), path }
+    if (auth && token) return { auth, token, accountId: text(tokens?.account_id) ?? text(tokens?.chatgpt_account_id), path }
+  }
+}
+
+async function withIsolatedCodexAuth<T>(
+  account: DiscoveredAccount, ctx: LimitsProbeContext, auth: Record<string, unknown> | undefined,
+  run: (env: NodeJS.ProcessEnv, args: string[]) => Promise<T>
+): Promise<T> {
+  if (!auth) {
+    for (const path of credentialCandidates(account)) {
+      ctx.signal.throwIfAborted()
+      const candidate = record(await ctx.readCredential(path).catch(() => undefined))
+      if (candidate && text(record(candidate.tokens)?.refresh_token)) { auth = candidate; break }
+    }
+  }
+  if (!auth) throw new Error(LOGIN)
+  const base = tmpdir()
+  await assertSwitchPath(base)
+  const dir = await mkdtemp(join(await realpath(base), 'usage-codex-credit-'))
+  const credential = join(dir, 'auth.json')
+  try {
+    ctx.signal.throwIfAborted()
+    await writeFile(credential, JSON.stringify(auth), { flag: 'wx', mode: 0o600 })
+    return await run(isolatedCliEnvironment('CODEX_HOME', dir), ['-c', 'cli_auth_credentials_store="file"', 'app-server'])
+  } finally {
+    await unlink(credential).catch(() => undefined)
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   }
 }
 
@@ -47,7 +75,7 @@ export function createCodexResetCreditConsumer() {
   const tails = new Map<string, Promise<unknown>>()
   const pending = new Map<string, Attempt>()
 
-  return async (account: DiscoveredAccount, ctx: LimitsProbeContext, creditId?: string): Promise<ConsumeResetCreditOutcome> => {
+  return async (account: DiscoveredAccount, ctx: LimitsProbeContext, creditId?: string, exact = false): Promise<ConsumeResetCreditOutcome> => {
     if (account.provider !== 'codex' || !account.enabled) throw new Error('Codex 账号不可用。')
     const oauth = await readOAuth(account, ctx)
     const credential = oauth?.path ?? credentialCandidates(account)[0]
@@ -67,6 +95,8 @@ export function createCodexResetCreditConsumer() {
       if (attempts.size > 1 || (previous?.accountId && oauth?.accountId && previous.accountId !== oauth.accountId)) {
         throw new Error(FAILED)
       }
+      // Background use must never replay a different, ambiguous manual attempt.
+      if (exact && (!text(creditId) || (previous && previous.creditId !== creditId))) throw new Error(FAILED)
       const forget = (attempt: Attempt) => {
         for (const [key, saved] of pending) if (saved === attempt) pending.delete(key)
       }
@@ -141,8 +171,8 @@ export function createCodexResetCreditConsumer() {
       if (!executable) throw new Error('未找到 Codex CLI。')
       let step = 1
       let attempt = previous
-      const outcome = await exchangeCli<ConsumeResetCreditOutcome | false>(
-        executable, ['app-server'], cliEnvironment('CODEX_HOME', dataDir), signalFor(ctx),
+      const submit = (env: NodeJS.ProcessEnv, args: string[]) => exchangeCli<ConsumeResetCreditOutcome | false>(
+        executable, args, env, signalFor(ctx),
         { id: 1, method: 'initialize', params: { clientInfo: { name: 't3-like-usageboard', version: APP_VERSION } } },
         (frame, send) => {
           if (frame.id !== step) return
@@ -175,6 +205,9 @@ export function createCodexResetCreditConsumer() {
             params: { idempotencyKey: attempt.key, creditId: attempt.creditId } })
         }
       )
+      const outcome = exact
+        ? await withIsolatedCodexAuth(account, ctx, oauth?.auth, submit)
+        : await submit(cliEnvironment('CODEX_HOME', dataDir), ['app-server'])
       if (!outcome) throw new Error(FAILED)
       if (attempt) forget(attempt)
       return outcome

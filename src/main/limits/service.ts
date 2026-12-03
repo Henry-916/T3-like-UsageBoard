@@ -19,7 +19,7 @@ interface Options {
   timeoutMs?: number
   intervalMs?: number
   userData?: string
-  consumeCodexCredit?: (account: DiscoveredAccount, context: LimitsProbeContext, creditId?: string) => Promise<ConsumeResetCreditOutcome>
+  consumeCodexCredit?: (account: DiscoveredAccount, context: LimitsProbeContext, creditId?: string, exact?: boolean) => Promise<ConsumeResetCreditOutcome>
   resetRecheckDelaysMs?: readonly number[]
   progressThrottleMs?: number
 }
@@ -59,6 +59,11 @@ export function createLimitsService({
   const runningProbes = new Set<Promise<LimitsProbeResult>>()
   const lifetime = new AbortController()
   let switching = false
+  let switchDone: Promise<void> | undefined
+  let automationActive = false
+  let refreshDeferred = false
+  let automationTail: Promise<unknown> = Promise.resolve()
+  const manualRedemptions = new Set<Promise<ConsumeResetCreditResult>>()
 
   function publish(refreshing: boolean, checkedAt = report.checkedAt, source: Snapshot = { readings, issues }): LimitsReport {
     const groups = new Map<string, Reading>()
@@ -262,9 +267,13 @@ export function createLimitsService({
     }
   }
 
-  function refresh(): Promise<LimitsReport> {
-    if (switching) return Promise.resolve(report)
+  function refresh(forAutomation = false): Promise<LimitsReport> {
+    if (switching || lifetime.signal.aborted) return Promise.resolve(report)
     if (inFlight) return inFlight.result
+    if (automationActive && !forAutomation) {
+      refreshDeferred = true
+      return Promise.resolve(report)
+    }
     const controller = new AbortController()
     const result = ready.then(() => controller.signal.aborted ? report : run(controller)).finally(() => {
       if (inFlight?.controller === controller) inFlight = undefined
@@ -273,27 +282,37 @@ export function createLimitsService({
     return result
   }
 
-  async function consumeResetCredit(accountId: string): Promise<ConsumeResetCreditResult> {
+  async function redeem(accountId: string, expectedCreditId?: string): Promise<ConsumeResetCreditResult> {
     await ready
     if (!consumeCodexCredit || lifetime.signal.aborted || switching) throw new Error('无法使用重置券，请重试。')
     const account = (await discover()).find(item => item.id === accountId && item.enabled && item.provider === 'codex')
     const before = readings.get(accountId)
-    if (!account || !before || switching) throw new Error('此 Codex 账号不可用。')
+    if (!account || !before || switching || lifetime.signal.aborted) throw new Error('此 Codex 账号不可用。')
     if (account.current && (!account.email || before.data.displayName !== account.displayName)) {
       throw new Error('当前 Codex 账号已更改，刷新额度后请重试。')
     }
     const key = before.identity
     if (resetting.has(key)) throw new Error('该账号正在重置，请稍候。')
     if ((before.data.resetCredits ?? 0) <= 0) return { outcome: 'noCredit', report }
+    if (expectedCreditId !== undefined) {
+      if (before.data.displayName !== account.displayName || before.data.stale ||
+          before.data.nextResetCreditId !== expectedCreditId ||
+          !(Date.parse(before.data.resetCreditsExpiresAt ?? '') > now())) return { outcome: 'noCredit', report }
+      if (!before.data.windows.some(window => window.usedPercent > 0)) return { outcome: 'nothingToReset', report }
+    }
     resetting.add(key)
     try {
-      const outcome = await consumeCodexCredit(account.credentialSource ?? account, {
+      const context = {
         signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(20_000)]), fetch, readCredential
-      }, before.data.nextResetCreditId)
+      }
+      const source = account.credentialSource ?? account
+      const outcome = expectedCreditId === undefined
+        ? await consumeCodexCredit(source, context, before.data.nextResetCreditId)
+        : await consumeCodexCredit(source, context, expectedCreditId, true)
       if (outcome !== 'reset') {
         // Reconcile stale ticket information before the next confirmation is offered.
         if (inFlight) await inFlight.result
-        if (!lifetime.signal.aborted) await refresh()
+        if (!lifetime.signal.aborted) await refresh(expectedCreditId !== undefined)
         return { outcome, report }
       }
 
@@ -303,7 +322,7 @@ export function createLimitsService({
         if (lifetime.signal.aborted) break
         if (wait > 0) await delay(wait, undefined, { signal: lifetime.signal }).catch(() => undefined)
         if (lifetime.signal.aborted) break
-        await refresh()
+        await refresh(expectedCreditId !== undefined)
         const after = readings.get(accountId)?.data
         if (!after || after.stale || after.checkedAt <= before.data.checkedAt) continue
         const oldCredits = before.data.resetCredits
@@ -319,14 +338,70 @@ export function createLimitsService({
     }
   }
 
+  function consumeResetCredit(accountId: string, expectedCreditId?: string): Promise<ConsumeResetCreditResult> {
+    if (expectedCreditId !== undefined) {
+      if (!automationActive) return Promise.reject(new Error('无法使用重置券，请重试。'))
+      return redeem(accountId, expectedCreditId)
+    }
+    if (automationActive) return Promise.reject(new Error('额度操作正在进行，请稍后重试。'))
+    const operation = redeem(accountId)
+    manualRedemptions.add(operation)
+    const forget = () => { manualRedemptions.delete(operation) }
+    void operation.then(forget, forget)
+    return operation
+  }
+
+  function exclusiveAutomation<T>(operation: () => Promise<T>): Promise<T> {
+    const task = automationTail.catch(() => undefined).then(async () => {
+      // Acquire only after in-flight work drains. Holding the gate still permits
+      // the operation's own fresh probe, unlike the account-switch barrier.
+      while (switchDone || manualRedemptions.size || inFlight) {
+        await Promise.allSettled([switchDone, ...manualRedemptions, inFlight?.result])
+      }
+      lifetime.signal.throwIfAborted()
+      automationActive = true
+      try {
+        await deadline(AbortSignal.timeout(5_000), async () => {
+          await Promise.allSettled(runningProbes)
+          await waitForAntigravityRenewals()
+        })
+        lifetime.signal.throwIfAborted()
+        return await operation()
+      } finally {
+        automationActive = false
+        if (refreshDeferred) {
+          refreshDeferred = false
+          void refresh()
+        }
+      }
+    })
+    automationTail = task
+    return task
+  }
+
+  async function refreshForAutomation(): Promise<LimitsReport> {
+    while (switchDone || inFlight) await Promise.allSettled([switchDone, inFlight?.result])
+    lifetime.signal.throwIfAborted()
+    const result = await refresh(true)
+    lifetime.signal.throwIfAborted()
+    if (result.refreshing) throw new Error('额度复检被中断。')
+    return result
+  }
+
   return {
     ready,
     get: () => report,
-    refresh,
+    refresh: () => refresh(),
+    refreshForAutomation,
+    exclusiveAutomation,
     consumeResetCredit,
     async exclusiveSwitch<T>(operation: () => Promise<T>): Promise<T> {
-      if (switching || resetting.size || lifetime.signal.aborted) throw new Error('额度操作正在进行，请稍后重试。')
+      if (switching || resetting.size || manualRedemptions.size || automationActive || lifetime.signal.aborted) {
+        throw new Error('额度操作正在进行，请稍后重试。')
+      }
       switching = true
+      let done!: () => void
+      switchDone = new Promise<void>(resolve => { done = resolve })
       try {
         await inFlight?.result
         await deadline(AbortSignal.timeout(5_000), async () => {
@@ -337,6 +412,8 @@ export function createLimitsService({
         return await operation()
       } finally {
         switching = false
+        switchDone = undefined
+        done()
         if (!lifetime.signal.aborted) void refresh()
       }
     },

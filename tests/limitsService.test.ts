@@ -128,6 +128,61 @@ test('reset credit pins a discovered account and waits for confirmed quota and c
   service.stop()
 })
 
+test('automation waits for switch and manual redemption, then checks and pins the exact live credit', async () => {
+  const codex: DiscoveredAccount = { ...native, id: 'codex', provider: 'codex' }
+  const now = Date.parse('2030-01-01T00:00:00Z')
+  let entered!: () => void
+  let release!: () => void
+  const enteredPromise = new Promise<void>(resolve => { entered = resolve })
+  const releasePromise = new Promise<void>(resolve => { release = resolve })
+  const consume = vi.fn()
+    .mockImplementationOnce(async () => { entered(); await releasePromise; return 'noCredit' })
+    .mockResolvedValue('noCredit')
+  const probe = vi.fn(async (): Promise<LimitsProbeResult> => ({
+    kind: 'ok', resetCredits: 1, nextResetCreditId: 'available-credit',
+    resetCreditsExpiresAt: new Date(now + 300_000).toISOString(),
+    windows: [{ id: 'session', kind: 'session', label: '5-Hour', usedPercent: 20 }]
+  }))
+  const service = createLimitsService({
+    discover: async () => [codex], consumeCodexCredit: consume, now: () => now,
+    readCredential: async () => undefined, getManualApiKey: async () => undefined, onUpdate: () => undefined,
+    probes: { codex: probe, antigravity: unsupported, opencode: unsupported, claude: unsupported }
+  })
+  await service.refresh()
+  const manual = service.consumeResetCredit(codex.id)
+  await enteredPromise
+  const operation = vi.fn(async () => {
+    await expect(service.exclusiveSwitch(async () => undefined)).rejects.toThrow()
+    await expect(service.consumeResetCredit(codex.id)).rejects.toThrow()
+    const before = probe.mock.calls.length
+    await service.refresh()
+    expect(probe.mock.calls).toHaveLength(before)
+    await service.refreshForAutomation()
+    expect(probe.mock.calls.length).toBeGreaterThan(before)
+    expect((await service.consumeResetCredit(codex.id, 'other-credit')).outcome).toBe('noCredit')
+    expect(consume).toHaveBeenCalledTimes(1)
+    await service.consumeResetCredit(codex.id, 'available-credit')
+  })
+  const automation = service.exclusiveAutomation(operation)
+  await Promise.resolve()
+  expect(operation).not.toHaveBeenCalled()
+  release()
+  await Promise.all([manual, automation])
+  expect(consume).toHaveBeenLastCalledWith(codex, expect.objectContaining({ signal: expect.any(AbortSignal) }), 'available-credit', true)
+
+  let finishSwitch!: () => void
+  const switching = new Promise<void>(resolve => { finishSwitch = resolve })
+  const shift = service.exclusiveSwitch(() => switching)
+  const later = vi.fn(async () => undefined)
+  const queued = service.exclusiveAutomation(later)
+  await Promise.resolve()
+  expect(later).not.toHaveBeenCalled()
+  finishSwitch()
+  await Promise.all([shift, queued])
+  expect(later).toHaveBeenCalledOnce()
+  service.stop()
+})
+
 test('an unconfirmed reset returns a warning without submitting another redemption', async () => {
   const codex: DiscoveredAccount = { ...native, id: 'codex', provider: 'codex' }
   const consumeCodexCredit = vi.fn(async () => 'reset' as const)

@@ -7,6 +7,7 @@ import { APP_VERSION } from '../shared/version'
 import { AccountsDialog } from './components/AccountsDialog'
 import { AppModals, type AppModal } from './AppModals'
 import { CostTokenView } from './components/CostTokenView'
+import { CreditReminderPanel } from './components/CreditReminderPanel'
 import { LimitsView } from './components/LimitsView'
 import { ReleaseNotesDialog } from './components/ReleaseNotesDialog'
 import { TopBar } from './components/TopBar'
@@ -211,6 +212,7 @@ function App() {
         updates={updates} accountsOpen={modal?.kind === 'accounts'}
         onHiddenProviders={selectHiddenProviders} onRange={selectRange} onView={selectView} onRefresh={refreshActive}
         onPrices={() => setModal({ kind: 'prices' })} onAccounts={() => setModal({ kind: 'accounts' })}
+        onAutomation={() => setModal({ kind: 'automation' })}
         onWindow={(action) => void runWindowAction(action)} />
       <main className="app-scroll">
         <div className="usage-container">
@@ -273,7 +275,13 @@ function UsageSkeleton() {
 
 const root = document.getElementById('root')
 if (root) {
-  const tray = location.hash === '#tray'
-  if (tray) document.documentElement.dataset.view = 'tray'
-  createRoot(root).render(tray ? <TrayPanel /> : <App />)
+  const params = new URLSearchParams(location.search)
+  const view = location.hash === '#tray' ? 'tray'
+    : params.get('view') === 'reminder' ? 'reminder'
+      : 'app'
+  if (view !== 'app') document.documentElement.dataset.view = view
+  if (view === 'reminder') document.title = 'Codex 重置券提醒'
+  createRoot(root).render(view === 'tray' ? <TrayPanel />
+    : view === 'reminder' ? <CreditReminderPanel />
+      : <App />)
 }

@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import { accountConfigSchema, priceOverridesSchema, uiPreferencesSchema } from '../shared/types'
 import { APP_VERSION } from '../shared/version'
+import { automationSettingsSchema } from '../shared/automationTypes'
 import { readJson, writeJsonAtomic } from './jsonFile'
 
 const configSchema = z.object({
@@ -16,7 +17,8 @@ const configSchema = z.object({
   preferences: uiPreferencesSchema.extend({
     launchAtLogin: z.boolean().optional(),
     lastSeenVersion: z.string().trim().min(1).optional()
-  }).default({})
+  }).default({}),
+  automation: automationSettingsSchema.prefault({})
 })
 
 export type AppConfig = z.infer<typeof configSchema>
@@ -38,6 +40,12 @@ function configHasHistory(raw: unknown): boolean {
       ? value as Record<string, unknown> : {}
   if (list(row.accounts).length || list(row.hiddenAccountIds).length) return true
   if (Object.keys(record(row.accountPreferences)).length || Object.keys(record(row.priceOverrides)).length) return true
+  const automation = automationSettingsSchema.safeParse(row.automation)
+  if (automation.success) {
+    const { resetWakeup, codexAutoRedeem } = automation.data
+    if (Object.values(resetWakeup.providers).some(Boolean) || resetWakeup.excludedAccountIds.length ||
+        codexAutoRedeem.enabled || codexAutoRedeem.leadMinutes !== 180 || codexAutoRedeem.excludedAccountIds.length) return true
+  }
   return Object.keys(record(row.preferences)).some((key) => key !== 'lastSeenVersion')
 }
 

@@ -9,6 +9,7 @@ import { discoverAccounts, pathKey, providerNames } from './discovery'
 import { createIdentityStore, credentialEmail, field, identityKey, normalizeEmail } from './identities'
 import { cliToken } from '../limits/probes/agyRenewal'
 import { credentialCandidates } from '../limits/probes/cli'
+import { assertSwitchPath } from './switchAccount'
 
 interface AccountServiceOptions {
   userData: string
@@ -27,6 +28,7 @@ const isNonempty = (value: unknown): boolean => typeof value === 'string' && Boo
 const antigravityCredential = (name: string): boolean => name === 'acp_token.json' || name === 'antigravity-oauth-token'
 
 async function readSmallFile(path: string): Promise<Buffer> {
+  await assertSwitchPath(path)
   const info = await stat(path)
   if (!info.isFile() || info.size > MAX_CREDENTIAL_BYTES) throw new Error('Invalid credential file')
   const bytes = await readFile(path)
@@ -70,7 +72,7 @@ export function createAccountService({
     if (account.currentCredential) return true
     if (provider === 'antigravity') {
       for (const path of credentialPaths) {
-        const info = await stat(path).catch(() => undefined)
+        const info = await assertSwitchPath(path).then(() => stat(path)).catch(() => undefined)
         if (info?.isFile() && info.size > 2) return true
       }
       return false

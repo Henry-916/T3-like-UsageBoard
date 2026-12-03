@@ -47,7 +47,7 @@ function placePopover(panel: HTMLDivElement | null, trigger: HTMLButtonElement |
   panel.style.top = `${Math.max(edge, Math.min(top, window.innerHeight - height - edge))}px`
 }
 
-export function TopBar({ hiddenProviders, range, view, refreshing, maximized, updates, accountsOpen, onHiddenProviders, onRange, onView, onRefresh, onPrices, onAccounts, onWindow }: {
+export function TopBar({ hiddenProviders, range, view, refreshing, maximized, updates, accountsOpen, onHiddenProviders, onRange, onView, onRefresh, onPrices, onAccounts, onAutomation, onWindow }: {
   hiddenProviders: readonly UsageProviderKind[]; range: UsageRange; view: UsageView; refreshing: boolean; maximized: boolean
   updates: UpdateControls
   accountsOpen: boolean
@@ -57,6 +57,7 @@ export function TopBar({ hiddenProviders, range, view, refreshing, maximized, up
   onRefresh: () => void
   onPrices: () => void
   onAccounts: () => void
+  onAutomation: () => void
   onWindow: (action: 'minimize' | 'toggleMaximize' | 'hide') => void
 }) {
   const settingsPanel = useRef<HTMLDivElement>(null)
@@ -213,6 +214,7 @@ export function TopBar({ hiddenProviders, range, view, refreshing, maximized, up
             onToggle={(event) => placePopover(event.currentTarget, settingsTrigger.current, true)}>
             <button type="button" aria-haspopup="dialog" onClick={() => choose(onAccounts)}>账号管理</button>
             <button type="button" aria-haspopup="dialog" onClick={() => choose(onPrices)}>自定义模型价格</button>
+            <button type="button" aria-haspopup="dialog" onClick={() => choose(onAutomation)}>自动化设置</button>
             <button type="button" disabled={updates.disabled} onClick={() => choose(() => void updates.run())}>
               {updateActionLabel(updates.state, 'menu')}
             </button>

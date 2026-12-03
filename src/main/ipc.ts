@@ -1,6 +1,8 @@
 import { clipboard, ipcMain } from 'electron'
 import type { BrowserWindow, IpcMainInvokeEvent } from 'electron'
 import { usageChannels } from '../shared/ipc'
+import { automationSettingsSchema, cancelAutoRedeemSchema } from '../shared/automationTypes'
+import type { AutomationSettings, AutomationSnapshot } from '../shared/automationTypes'
 import { pricingSettingsSchema, providerSchema, uiPreferencesSchema, usageSummaryInputSchema } from '../shared/types'
 import type { PricePreset, UsageProviderKind, UsageSummary, UsageSummaryInput } from '../shared/types'
 import { accountChangesSchema, addManualAccountSchema, startAccountLoginSchema } from '../shared/limitsTypes'
@@ -11,6 +13,15 @@ import type { createLimitsService } from './limits/service'
 import type { createAccountLoginManager } from './accounts/loginManager'
 import type { createUpdater } from './updater'
 import type { createTrayPanel } from './trayPanel'
+
+interface AutomationIpc {
+  getSnapshot(): AutomationSnapshot
+  saveSettings(settings: AutomationSettings): Promise<AutomationSnapshot>
+  cancel(input: { accountKey: string; creditId: string }): Promise<AutomationSnapshot>
+  dismiss(): void
+  getWindow(): BrowserWindow | undefined
+  resize(height: number): void
+}
 
 export function registerIpc(
   getWindow: () => BrowserWindow | undefined,
@@ -23,7 +34,8 @@ export function registerIpc(
   openExternal: (url: string) => Promise<void>,
   tray: ReturnType<typeof createTrayPanel>,
   switchAccount: (id: string) => Promise<AccountsReport>,
-  getPricePresets: () => Promise<PricePreset[]>
+  getPricePresets: () => Promise<PricePreset[]>,
+  automation: AutomationIpc
 ): void {
   function matches(event: IpcMainInvokeEvent, window: BrowserWindow | undefined): window is BrowserWindow {
     return !!window && !window.isDestroyed() && event.sender === window.webContents
@@ -40,6 +52,37 @@ export function registerIpc(
   function mainOrTray(event: IpcMainInvokeEvent): void {
     if (!matches(event, getWindow())) ownTray(event)
   }
+  function reminderOnly(event: IpcMainInvokeEvent): void {
+    if (!matches(event, automation.getWindow())) throw new Error('Untrusted reminder IPC sender')
+  }
+  function mainOrReminder(event: IpcMainInvokeEvent): void {
+    if (!matches(event, getWindow())) reminderOnly(event)
+  }
+
+  ipcMain.handle(usageChannels.getAutomationState, event => {
+    mainOrReminder(event)
+    return automation.getSnapshot()
+  })
+  ipcMain.handle(usageChannels.saveAutomationSettings, (event, input: unknown) => {
+    ownWindow(event)
+    const parsed = automationSettingsSchema.safeParse(input)
+    if (!parsed.success) throw new Error('自动化设置无效。')
+    return automation.saveSettings(parsed.data)
+  })
+  ipcMain.handle(usageChannels.cancelAutoRedeem, (event, input: unknown) => {
+    mainOrReminder(event)
+    const parsed = cancelAutoRedeemSchema.safeParse(input)
+    if (!parsed.success) throw new Error('重置券参数无效。')
+    return automation.cancel(parsed.data)
+  })
+  ipcMain.handle(usageChannels.dismissCreditReminder, event => {
+    reminderOnly(event)
+    automation.dismiss()
+  })
+  ipcMain.handle(usageChannels.reminderResize, (event, height: unknown) => {
+    reminderOnly(event)
+    if (typeof height === 'number' && Number.isFinite(height)) automation.resize(height)
+  })
 
   ipcMain.handle(usageChannels.trayResize, (event, height: unknown) => {
     ownTray(event)

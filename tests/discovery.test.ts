@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
@@ -54,6 +54,21 @@ test('discovers ACP first and retains hidden and credentialless history director
     expect(accounts.map(account => account.dataDir)).toEqual(dirs)
     expect(accounts[0].credentialPaths).toContain(join(dirs[0], 'acp_token.json'))
     expect(await discoverAccounts({ ...config, hiddenAccountIds: [accounts[0].id] }, options)).toEqual(accounts)
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('does not discover overrides pointing into an isolated mock T3 home', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'usage-discovery-protected-'))
+  try {
+    const mockProtected = join(home, '.t3')
+    const alias = join(home, 'redirected')
+    await mkdir(mockProtected)
+    await symlink(mockProtected, alias, 'junction')
+    const config = await readConfig(join(home, 'app'))
+    config.accounts = [{ id: 'manual-fixture', provider: 'claude', displayName: 'Fixture', dataDir: alias }]
+    expect(await discoverAccounts(config, { home, env: { CODEX_HOME: mockProtected, CLAUDE_CONFIG_DIR: alias } })).toEqual([])
   } finally {
     await rm(home, { recursive: true, force: true })
   }

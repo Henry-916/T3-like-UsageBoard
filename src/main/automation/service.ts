@@ -1,0 +1,1115 @@
+import { randomUUID } from 'node:crypto'
+import { setTimeout as sleep } from 'node:timers/promises'
+import type {
+  AutomationHistoryEntry, AutomationSettings, AutomationSnapshot, PendingAutoRedeem,
+  PersistedCreditState
+} from '../../shared/automationTypes'
+import type {
+  ConsumeResetCreditOutcome, LimitAccountReading, LimitsReport, LimitWindow
+} from '../../shared/limitsTypes'
+import type { UsageProviderKind } from '../../shared/types'
+import { antigravityFamilyKey } from '../../shared/usageLimits'
+import { identityKey, normalizeEmail } from '../accounts/identities'
+import { createAutomationStateStore, type AutomationState, type WakeupCooldown } from './stateStore'
+
+const MINUTE = 60_000
+const HOUR = 60 * MINUTE
+const SESSION_FALLBACK_MINUTES = 300
+const SESSION_REFRESH_LAG = 15_000
+const UNTOUCHED_TOLERANCE = 90_000
+const EXPIRED_TOLERANCE = 30_000
+const WAKEUP_COOLDOWN = 4 * HOUR
+const WAKEUP_RETRY_MS = 5 * MINUTE
+const AUTO_REDEEM_LEAD = 5 * MINUTE
+const LATE_CANCEL_BUFFER = 60_000
+const LATE_MIN_REMAINING = 20_000
+const AUTO_REDEEM_MARGIN = 10_000
+const MAX_TIMEOUT = 2_000_000_000
+const WAKEUP_REFRESH_DELAY = 3_000
+/** Internal write-ahead marker; a crash here must never replay an irreversible redemption. */
+const PENDING_REDEEM_DETAIL = 'auto-redeem:submitted'
+
+/** Fixed, whitelisted summaries only; executor messages are never persisted verbatim. */
+const SAFE_FAILURE_SUMMARIES: Record<string, string> = {
+  expired: '登录已过期',
+  login_expired: '登录已过期',
+  login: '登录已过期',
+  cli_missing: '未安装所需的命令行工具',
+  not_installed: '未安装所需的命令行工具',
+  credential_missing: '未找到账号凭据',
+  no_credential: '未找到账号凭据',
+  timeout: '执行超时',
+  failed: '执行失败',
+  unsupported: '当前账号不支持自动发消息',
+  rate_limited: '请求受限，请稍后重试'
+}
+
+const WAKEUP_PROVIDERS = ['antigravity', 'codex', 'claude'] as const
+type WakeupProvider = typeof WAKEUP_PROVIDERS[number]
+
+export interface AutomationAccount {
+  id: string
+  provider: WakeupProvider
+  displayName: string
+  enabled: boolean
+  current?: boolean
+}
+
+export interface AutomationTimers {
+  setTimeout(handler: () => void, ms: number): unknown
+  clearTimeout(handle: unknown): void
+}
+
+export interface AutomationNotice {
+  title: string
+  body: string
+  tone: 'success' | 'failure'
+}
+
+export interface AutomationServiceOptions {
+  userData?: string
+  stateFile?: string
+  getSettings: () => AutomationSettings | Promise<AutomationSettings>
+  getReport?: () => LimitsReport | undefined
+  /** `limits.refreshForAutomation()`: waits any in-flight refresh, then starts a fresh one. */
+  refresh: () => Promise<LimitsReport>
+  /** `limits.exclusiveAutomation()`: waits switches/manual redemptions without blocking refresh. */
+  exclusive?: <T>(operation: () => Promise<T>) => Promise<T>
+  /** `limits.consumeResetCredit(accountId, expectedCreditId)`. */
+  consumeCredit?: (accountId: string, expectedCreditId: string) => Promise<ConsumeResetCreditOutcome>
+  wakeup: (account: AutomationAccount, window: LimitWindow) => Promise<void>
+  publish?: (snapshot: AutomationSnapshot) => void
+  showReminder?: (pending: PendingAutoRedeem[]) => void
+  dismissReminder?: () => void
+  notify?: (notice: AutomationNotice) => void
+  now?: () => number
+  timers?: AutomationTimers
+  delay?: (ms: number) => Promise<void>
+}
+
+export interface AutomationService {
+  ready: Promise<void>
+  start(): void
+  /** Clears timers immediately, refuses new work, then drains jobs and queued state writes. */
+  stop(): Promise<void>
+  /** Feed every `limits` onUpdate report; progress reports are observed but only settled ones transition. */
+  observe(report: LimitsReport): void
+  /** Waits queued report work, serialized account work and one-shot checks (tests / shutdown). */
+  idle(): Promise<void>
+  settingsChanged(next?: AutomationSettings): Promise<void>
+  getSnapshot(): AutomationSnapshot
+  cancelAutoRedeem(accountKey: string, creditId: string): Promise<AutomationSnapshot>
+  dismissCreditReminder(): void
+}
+
+const DEFAULT_SETTINGS: AutomationSettings = {
+  resetWakeup: {
+    providers: { antigravity: false, codex: false, claude: false },
+    excludedAccountIds: []
+  },
+  codexAutoRedeem: { enabled: false, leadMinutes: 180, excludedAccountIds: [] }
+}
+
+const defaultTimers: AutomationTimers = {
+  setTimeout(handler, ms) {
+    const handle = globalThis.setTimeout(handler, ms)
+    ;(handle as { unref?: () => void }).unref?.()
+    return handle
+  },
+  clearTimeout(handle) {
+    globalThis.clearTimeout(handle as ReturnType<typeof globalThis.setTimeout>)
+  }
+}
+
+const cloneSettings = (settings: AutomationSettings): AutomationSettings => ({
+  resetWakeup: {
+    providers: {
+      antigravity: settings.resetWakeup.providers.antigravity === true,
+      codex: settings.resetWakeup.providers.codex === true,
+      claude: settings.resetWakeup.providers.claude === true
+    },
+    excludedAccountIds: [...settings.resetWakeup.excludedAccountIds]
+  },
+  codexAutoRedeem: {
+    enabled: settings.codexAutoRedeem.enabled === true,
+    leadMinutes: settings.codexAutoRedeem.leadMinutes,
+    excludedAccountIds: [...settings.codexAutoRedeem.excludedAccountIds]
+  }
+})
+
+const maskEmail = (email: string): string => {
+  const [local, domain] = email.split('@')
+  return `${local.slice(0, 1)}***@${domain}`
+}
+
+/** Persist/notify only a projection: real e-mail addresses never leave the renderer view. */
+export function maskAccountName(value: string): string {
+  const email = normalizeEmail(value)
+  if (email) return maskEmail(email)
+  const clean = value.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 40)
+  return clean || '账号'
+}
+
+/** Convert executor failures to a fixed whitelisted label; raw messages are never stored. */
+export function safeFailureSummary(value: unknown, fallback: string): string {
+  const message = value instanceof Error ? value.message.trim().toLowerCase()
+    : typeof value === 'string' ? value.trim().toLowerCase() : ''
+  return SAFE_FAILURE_SUMMARIES[message] ?? fallback
+}
+
+const tokenKey = (provider: string, accountKey: string, familyKey: string): string =>
+  `${provider}:${accountKey}:${familyKey}`
+
+const creditKey = (accountKey: string, creditId: string): string => `${accountKey}:${creditId}`
+
+function parseCreditKey(key: string): { accountKey: string; creditId: string } {
+  const split = key.indexOf(':')
+  return split < 0
+    ? { accountKey: key, creditId: '' }
+    : { accountKey: key.slice(0, split), creditId: key.slice(split + 1) }
+}
+
+function parseTokenKey(key: string): { provider: WakeupProvider; accountKey: string; familyKey: string } | undefined {
+  const first = key.indexOf(':')
+  const second = key.indexOf(':', first + 1)
+  if (first < 0 || second < 0) return undefined
+  const provider = key.slice(0, first)
+  if (!WAKEUP_PROVIDERS.includes(provider as WakeupProvider)) return undefined
+  return { provider: provider as WakeupProvider, accountKey: key.slice(first + 1, second), familyKey: key.slice(second + 1) }
+}
+
+const isWakeupProvider = (provider: UsageProviderKind): provider is WakeupProvider =>
+  WAKEUP_PROVIDERS.includes(provider as WakeupProvider)
+
+const familyKeyFor = (provider: WakeupProvider, windowId: string): string =>
+  provider === 'antigravity' ? antigravityFamilyKey(windowId) : 'session'
+
+const isTerminal = (status: PersistedCreditState['status']): boolean =>
+  status === 'cancelled' || status === 'redeemed' || status === 'skipped' || status === 'failed'
+
+function accountKeyFor(account: Pick<LimitAccountReading, 'provider' | 'displayName' | 'id'>): string {
+  const email = normalizeEmail(account.displayName)
+  return identityKey(account.provider, email ? `email:${email}` : `id:${account.id}`)
+}
+
+function toAccountView(account: LimitAccountReading): AutomationAccount {
+  return {
+    id: account.id,
+    provider: account.provider as WakeupProvider,
+    displayName: account.displayName,
+    enabled: true,
+    ...(account.current !== undefined ? { current: account.current } : {})
+  }
+}
+
+export function createAutomationService(options: AutomationServiceOptions): AutomationService {
+  const now = options.now ?? Date.now
+  const timers = options.timers ?? defaultTimers
+  const delay = options.delay ?? ((ms: number) => sleep(ms, undefined, { ref: false }))
+  const exclusive = options.exclusive ?? (<T>(operation: () => Promise<T>): Promise<T> => operation())
+  const store = createAutomationStateStore({ userData: options.userData, file: options.stateFile, now })
+
+  let settings = cloneSettings(DEFAULT_SETTINGS)
+  let settingsTouched = false
+  let booted = false
+  let stopped = false
+  let started = false
+  let initialReport: LimitsReport | undefined
+  let latestSettled: LimitsReport | undefined
+  let pendingKeys = new Set<string>()
+  const dismissedKeys = new Set<string>()
+  /** `${provider}:${accountKey}:${window.id}` -> last live session reading. */
+  const observed = new Map<string, { usedPercent: number; resetsAt?: string; checkedAt: number }>()
+  let liveAccounts = new Map<string, LimitAccountReading>()
+  const timerHandles = new Map<string, unknown>()
+  const accountChains = new Map<string, Promise<unknown>>()
+  const pendingJobs = new Set<Promise<unknown>>()
+  const runningWakeups = new Set<string>()
+  const runningCredits = new Set<string>()
+  /** Runtime-only retry intents; deliberately not rebuilt from persisted failures after reboot. */
+  const retryEpisodes = new Map<string, number>()
+  const cancelIntents = new Set<string>()
+  const dispatchedCredits = new Set<string>()
+  let reportQueue: Promise<void> = Promise.resolve()
+  let releaseStop: () => void = () => undefined
+  const stoppedSignal = new Promise<void>(resolve => { releaseStop = resolve })
+
+  const iso = (ms: number): string => new Date(ms).toISOString()
+
+  function track<T>(promise: Promise<T>): Promise<T> {
+    pendingJobs.add(promise)
+    void promise.then(
+      () => pendingJobs.delete(promise),
+      () => pendingJobs.delete(promise)
+    )
+    return promise
+  }
+
+  function serialize<T>(key: string, task: () => Promise<T>): Promise<T> {
+    const previous = accountChains.get(key) ?? Promise.resolve()
+    const next = previous.catch(() => undefined).then(task)
+    accountChains.set(key, next)
+    void next.then(
+      () => { if (accountChains.get(key) === next) accountChains.delete(key) },
+      () => { if (accountChains.get(key) === next) accountChains.delete(key) }
+    )
+    return track(next)
+  }
+
+  function clearTimer(key: string): void {
+    const handle = timerHandles.get(key)
+    if (handle === undefined) {
+      timerHandles.delete(key)
+      return
+    }
+    timers.clearTimeout(handle)
+    timerHandles.delete(key)
+  }
+
+  function armTimer(key: string, at: number, task: () => Promise<void> | void): void {
+    clearTimer(key)
+    if (stopped) return
+    const wait = Math.max(0, at - now())
+    const handle = timers.setTimeout(() => {
+      timerHandles.delete(key)
+      if (stopped) return
+      if (now() < at) {
+        armTimer(key, at, task)
+        return
+      }
+      track(Promise.resolve().then(task).catch(() => undefined))
+    }, Math.min(wait, MAX_TIMEOUT))
+    timerHandles.set(key, handle)
+  }
+
+  function addHistory(
+    draft: AutomationState,
+    entry: Omit<AutomationHistoryEntry, 'id' | 'timestamp'>,
+    accountKey?: string
+  ): void {
+    const id = accountKey ? `${accountKey}:${randomUUID()}` : randomUUID()
+    draft.history.unshift({ id, timestamp: iso(now()), ...entry })
+    if (draft.history.length > 20) draft.history.length = 20
+  }
+
+  const cooldownFor = (key: string): WakeupCooldown | undefined => store.get().wakeupCooldowns[key]
+
+  function excluded(excludedIds: readonly string[], account: LimitAccountReading): boolean {
+    return excludedIds.includes(account.id) || excludedIds.includes(accountKeyFor(account))
+  }
+
+  function wakeupEnabled(account: LimitAccountReading): boolean {
+    if (!isWakeupProvider(account.provider)) return false
+    return settings.resetWakeup.providers[account.provider] === true
+      && !excluded(settings.resetWakeup.excludedAccountIds, account)
+  }
+
+  function creditEnabled(account: LimitAccountReading): boolean {
+    return account.provider === 'codex' && settings.codexAutoRedeem.enabled === true
+      && !excluded(settings.codexAutoRedeem.excludedAccountIds, account)
+  }
+
+  function weeklySpent(account: LimitAccountReading, familyKey: string): boolean {
+    if (account.provider === 'antigravity') {
+      return account.windows.some(window => window.kind === 'weekly'
+        && window.usedPercent >= 100 && antigravityFamilyKey(window.id) === familyKey)
+    }
+    return account.windows.some(window => window.kind === 'weekly' && window.usedPercent >= 100)
+  }
+
+  function findSessionWindow(account: LimitAccountReading, familyKey: string): LimitWindow | undefined {
+    if (!isWakeupProvider(account.provider)) return undefined
+    return account.windows.find(window => window.kind === 'session'
+      && familyKeyFor(account.provider as WakeupProvider, window.id) === familyKey)
+  }
+
+  function durationMs(window: LimitWindow): number {
+    return (window.windowDurationMins ?? SESSION_FALLBACK_MINUTES) * MINUTE
+  }
+
+  function windowKey(account: LimitAccountReading, window: LimitWindow): string {
+    return `${account.provider}:${accountKeyFor(account)}:${window.id}`
+  }
+
+  /** Condition 4 of the SPEC: a reset reading where the new countdown has not started yet. */
+  function isResetTransition(
+    account: LimitAccountReading,
+    window: LimitWindow,
+    previous: { usedPercent: number; resetsAt?: string } | undefined,
+    nowMs: number,
+    familyKey: string
+  ): boolean {
+    if (!previous || previous.usedPercent <= 0) return false
+    if (window.usedPercent !== 0) return false
+    if (weeklySpent(account, familyKey)) return false
+    const checkedAt = Date.parse(account.checkedAt)
+    const base = Number.isFinite(checkedAt) ? checkedAt : nowMs
+    const duration = durationMs(window)
+    const currentReset = Date.parse(window.resetsAt ?? '')
+    const previousReset = Date.parse(previous.resetsAt ?? '')
+    const nearBoundary = Number.isFinite(currentReset)
+      && Math.abs(currentReset - base - duration) <= UNTOUCHED_TOLERANCE
+    const untouched = !window.resetsAt
+      || (Number.isFinite(previousReset) && nowMs >= previousReset - EXPIRED_TOLERANCE && nearBoundary)
+    if (!untouched) return false
+    return !(Number.isFinite(currentReset) && currentReset < base + duration - UNTOUCHED_TOLERANCE)
+  }
+
+  /** Retry eligibility cannot rely on the previous reading, so use only the current boundary. */
+  function isWindowUnstarted(account: LimitAccountReading, window: LimitWindow, familyKey: string, nowMs: number): boolean {
+    if (window.usedPercent !== 0) return false
+    if (weeklySpent(account, familyKey)) return false
+    if (!window.resetsAt) return true
+    const reset = Date.parse(window.resetsAt)
+    if (!Number.isFinite(reset)) return true
+    const checkedAt = Date.parse(account.checkedAt)
+    const base = Number.isFinite(checkedAt) ? checkedAt : nowMs
+    if (reset <= base) return true
+    return Math.abs(reset - base - durationMs(window)) <= UNTOUCHED_TOLERANCE
+  }
+
+  function buildSnapshot(): AutomationSnapshot {
+    const current = now()
+    const pending: PendingAutoRedeem[] = []
+    if (settings.codexAutoRedeem.enabled) {
+      for (const credit of Object.values(store.get().creditStates)) {
+        if (credit.status !== 'reminded') continue
+        const expiresAt = Date.parse(credit.expiresAt)
+        const autoRedeemAt = Date.parse(credit.autoRedeemAt)
+        if (!Number.isFinite(expiresAt) || !Number.isFinite(autoRedeemAt) || expiresAt <= current) continue
+        // Only a fresh report for the same identity and exact ticket with credits left may surface a reminder.
+        const account = liveAccounts.get(credit.accountId)
+        if (!account || account.stale || !creditEnabled(account)) continue
+        if (account.nextResetCreditId !== credit.creditId) continue
+        if (typeof account.resetCredits !== 'number' || account.resetCredits <= 0) continue
+        pending.push({
+          accountId: account.id,
+          accountKey: credit.accountId,
+          displayName: account.displayName,
+          creditId: credit.creditId,
+          expiresAt: iso(expiresAt),
+          autoRedeemAt: iso(autoRedeemAt)
+        })
+      }
+    }
+    pending.sort((a, b) => Date.parse(a.autoRedeemAt) - Date.parse(b.autoRedeemAt))
+    return {
+      settings: cloneSettings(settings),
+      pendingCredits: pending,
+      history: store.get().history.slice(0, 20).map(entry => {
+        // New ids carry the hashed identity so the renderer can show the live e-mail
+        // after restart while the persisted record itself stays masked.
+        const match = /^([a-f0-9]{64}):/.exec(entry.id)
+        const account = match ? liveAccounts.get(match[1]) : undefined
+        return account ? { ...entry, displayName: account.displayName } : { ...entry }
+      })
+    }
+  }
+
+  function emit(): void {
+    if (stopped) return
+    const snapshot = buildSnapshot()
+    options.publish?.(snapshot)
+    const nextKeys = new Set(snapshot.pendingCredits.map(item => `${item.accountKey}:${item.creditId}`))
+    for (const key of [...dismissedKeys]) {
+      if (store.get().creditStates[key]?.status !== 'reminded') dismissedKeys.delete(key)
+    }
+    const added = [...nextKeys].some(key => !pendingKeys.has(key) && !dismissedKeys.has(key))
+    const emptied = nextKeys.size === 0 && pendingKeys.size > 0
+    pendingKeys = nextKeys
+    if (emptied) options.dismissReminder?.()
+    else if (added) options.showReminder?.(snapshot.pendingCredits)
+  }
+
+  function rememberReport(report: LimitsReport): void {
+    if (report.refreshing) return
+    latestSettled = report
+    liveAccounts = new Map(report.accounts.map(account => [accountKeyFor(account), account]))
+  }
+
+  function enqueueProcess(report: LimitsReport): Promise<void> {
+    const next = reportQueue.then(async () => {
+      if (stopped) return
+      await processReport(report)
+    })
+    reportQueue = next.catch(() => undefined)
+    return reportQueue
+  }
+
+  function observe(report: LimitsReport): void {
+    rememberReport(report)
+    if (!booted) {
+      if (!report.refreshing) initialReport = report
+      return
+    }
+    if (!report.refreshing) enqueueProcess(report)
+  }
+
+  async function processReport(report: LimitsReport): Promise<void> {
+    if (stopped || report.refreshing) return
+    const nowMs = now()
+    for (const account of report.accounts) {
+      if (account.stale || !isWakeupProvider(account.provider)) continue
+      if (!report.checkedAt) continue
+      for (const window of account.windows) {
+        if (window.kind !== 'session' || !Number.isFinite(window.usedPercent)) continue
+        const familyKey = familyKeyFor(account.provider, window.id)
+        const key = windowKey(account, window)
+        const previous = observed.get(key)
+        if (previous && previous.checkedAt > Date.parse(account.checkedAt)) continue
+        const transition = isResetTransition(account, window, previous, nowMs, familyKey)
+        observed.set(key, { usedPercent: window.usedPercent, resetsAt: window.resetsAt, checkedAt: Date.parse(account.checkedAt) })
+        if (transition && wakeupEnabled(account)) {
+          requestWakeup(account.provider, accountKeyFor(account), familyKey, 'transition')
+        }
+      }
+    }
+    // The queued report may be older than a settled report installed synchronously by observe();
+    // never regress liveAccounts/latestSettled, and schedule decisions from the newest report.
+    const latest = latestSettled ?? report
+    scheduleResetRefresh(latest, nowMs)
+    await reconcileCredits(latest, nowMs)
+    reconcileRetryEpisodes(nowMs)
+    emit()
+  }
+
+  function scheduleResetRefresh(report: LimitsReport, nowMs: number): void {
+    clearTimer('reset-refresh')
+    let earliest = Number.POSITIVE_INFINITY
+    for (const account of report.accounts) {
+      if (account.stale || !wakeupEnabled(account)) continue
+      for (const window of account.windows) {
+        if (window.kind !== 'session' || window.usedPercent <= 0) continue
+        const reset = Date.parse(window.resetsAt ?? '')
+        if (!Number.isFinite(reset)) continue
+        const target = reset + SESSION_REFRESH_LAG
+        // Keep the supplemental check when a periodic report lands inside [resetsAt, resetsAt+15s]
+        // and the window still shows usage; do not let the re-arm drop it.
+        if (target <= nowMs) continue
+        earliest = Math.min(earliest, target)
+      }
+    }
+    if (!Number.isFinite(earliest)) return
+    armTimer('reset-refresh', earliest, async () => {
+      try {
+        const reportAfter = await options.refresh()
+        observe(reportAfter)
+      } catch { /* the regular polling interval still retries. */ }
+    })
+  }
+
+  function requestWakeup(
+    provider: WakeupProvider,
+    accountKey: string,
+    familyKey: string,
+    mode: 'transition' | 'retry'
+  ): void {
+    const key = tokenKey(provider, accountKey, familyKey)
+    if (runningWakeups.has(key)) return
+    if (mode === 'retry' && !retryEpisodes.has(key)) return
+    runningWakeups.add(key)
+    void serialize(accountKey, () => runWakeup(key, provider, accountKey, familyKey, mode))
+      .catch(() => undefined)
+      .finally(() => runningWakeups.delete(key))
+  }
+
+  function armRetry(key: string, at: number): void {
+    if (stopped || !retryEpisodes.has(key)) return
+    armTimer(`wakeup-retry:${key}`, at, () => {
+      if (!retryEpisodes.has(key)) return
+      const parsed = parseTokenKey(key)
+      if (!parsed) return
+      requestWakeup(parsed.provider, parsed.accountKey, parsed.familyKey, 'retry')
+    })
+  }
+
+  function reconcileRetryEpisodes(nowMs: number): void {
+    for (const [key, nextAllowedAt] of retryEpisodes) {
+      const parsed = parseTokenKey(key)
+      const account = parsed ? liveAccounts.get(parsed.accountKey) : undefined
+      const window = parsed && account ? findSessionWindow(account, parsed.familyKey) : undefined
+      if (!parsed || !account || account.stale || !wakeupEnabled(account) || !window
+        || window.usedPercent > 0 || !isWindowUnstarted(account, window, parsed.familyKey, nowMs)) {
+        retryEpisodes.delete(key)
+        clearTimer(`wakeup-retry:${key}`)
+        continue
+      }
+      armRetry(key, nextAllowedAt)
+    }
+  }
+
+  async function runWakeup(
+    key: string,
+    provider: WakeupProvider,
+    accountKey: string,
+    familyKey: string,
+    mode: 'transition' | 'retry'
+  ): Promise<void> {
+    if (stopped) return
+    if (mode === 'retry' && !retryEpisodes.has(key)) return
+    const account = liveAccounts.get(accountKey)
+    if (!account || account.stale || !wakeupEnabled(account) || account.provider !== provider) return
+    const window = findSessionWindow(account, familyKey)
+    if (!window || !isWindowUnstarted(account, window, familyKey, now())) return
+    const cooldown = cooldownFor(key)
+    if (cooldown && now() < cooldown.nextAllowedAt) return
+    if (mode === 'retry' && cooldown?.consecutiveFailures !== 1) return
+
+    await exclusive(async () => {
+      if (stopped) return
+      if (mode === 'retry' && !retryEpisodes.has(key)) return
+
+      if (mode === 'retry') {
+        // A delayed retry must re-probe instead of trusting the report that scheduled it.
+        try { await refreshForDecision() } catch {
+          retryEpisodes.delete(key)
+          clearTimer(`wakeup-retry:${key}`)
+          return
+        }
+        if (stopped || !retryEpisodes.has(key)) return
+        const retryAccount = liveAccounts.get(accountKey)
+        const retryWindow = retryAccount ? findSessionWindow(retryAccount, familyKey) : undefined
+        if (!retryAccount || retryAccount.stale || retryAccount.provider !== provider
+          || !wakeupEnabled(retryAccount) || !retryWindow
+          || retryWindow.usedPercent > 0
+          || !isWindowUnstarted(retryAccount, retryWindow, familyKey, now())) {
+          retryEpisodes.delete(key)
+          clearTimer(`wakeup-retry:${key}`)
+          return
+        }
+      }
+
+      const live = liveAccounts.get(accountKey)
+      if (!live || live.stale || live.provider !== provider || !wakeupEnabled(live)) return
+      const liveWindow = findSessionWindow(live, familyKey)
+      if (!liveWindow || !isWindowUnstarted(live, liveWindow, familyKey, now())) return
+      const currentCooldown = cooldownFor(key)
+      if (currentCooldown && now() < currentCooldown.nextAllowedAt) return
+      if (mode === 'retry' && currentCooldown?.consecutiveFailures !== 1) return
+
+      if (mode === 'transition' && currentCooldown && currentCooldown.consecutiveFailures > 0) {
+        // A new eligible reset episode starts a fresh two-attempt budget.
+        await store.update(draft => {
+          const row = draft.wakeupCooldowns[key]
+          if (row) row.consecutiveFailures = 0
+        })
+        retryEpisodes.delete(key)
+        clearTimer(`wakeup-retry:${key}`)
+      }
+
+      const attemptedAt = now()
+      await store.update(draft => {
+        const row = draft.wakeupCooldowns[key] ?? { lastAttemptAt: 0, consecutiveFailures: 0, nextAllowedAt: 0 }
+        row.lastAttemptAt = attemptedAt
+        draft.wakeupCooldowns[key] = row
+      })
+
+      // Settings, identity or window consumption may change while the attempt marker is written.
+      if (stopped) return
+      const launch = liveAccounts.get(accountKey)
+      const launchWindow = launch ? findSessionWindow(launch, familyKey) : undefined
+      if (!launch || launch.stale || launch.provider !== provider || !wakeupEnabled(launch)
+        || !launchWindow) {
+        retryEpisodes.delete(key)
+        clearTimer(`wakeup-retry:${key}`)
+        return
+      }
+      if (launchWindow.usedPercent > 0 || !isWindowUnstarted(launch, launchWindow, familyKey, now())) {
+        retryEpisodes.delete(key)
+        clearTimer(`wakeup-retry:${key}`)
+        return
+      }
+      const launchCooldown = cooldownFor(key)
+      if (launchCooldown && now() < launchCooldown.nextAllowedAt) return
+
+      let failure: unknown
+      try {
+        await options.wakeup(toAccountView(launch), launchWindow)
+      } catch (error) {
+        failure = error
+      }
+
+      if (failure === undefined) {
+        retryEpisodes.delete(key)
+        await store.update(draft => {
+          const row = draft.wakeupCooldowns[key] ?? { lastAttemptAt: attemptedAt, consecutiveFailures: 0, nextAllowedAt: 0 }
+          row.lastAttemptAt = attemptedAt
+          row.lastSuccessAt = now()
+          row.consecutiveFailures = 0
+          row.nextAllowedAt = now() + WAKEUP_COOLDOWN
+          draft.wakeupCooldowns[key] = row
+          addHistory(draft, {
+            kind: 'wakeup', provider, displayName: maskAccountName(launch.displayName),
+            targetLabel: '额度重置自动发消息', outcome: 'ok'
+          }, accountKey)
+        })
+        clearTimer(`wakeup-retry:${key}`)
+        emit()
+        try {
+          await Promise.race([delay(WAKEUP_REFRESH_DELAY), stoppedSignal])
+          if (stopped) return
+          observe(await options.refresh())
+        } catch { /* the next regular poll re-evaluates the window. */ }
+        return
+      }
+
+      const detail = safeFailureSummary(failure, '自动发消息失败')
+      let failures = 0
+      let nextAllowedAt = 0
+      await store.update(draft => {
+        const row = draft.wakeupCooldowns[key] ?? { lastAttemptAt: attemptedAt, consecutiveFailures: 0, nextAllowedAt: 0 }
+        failures = Math.min(2, (row.consecutiveFailures ?? 0) + 1)
+        row.lastAttemptAt = attemptedAt
+        row.consecutiveFailures = failures
+        // The SPEC's 15-minute second backoff is folded under the mandatory 4-hour cooldown;
+        // a reset cycle never gets a third automated attempt.
+        row.nextAllowedAt = now() + (failures <= 1 ? WAKEUP_RETRY_MS : WAKEUP_COOLDOWN)
+        nextAllowedAt = row.nextAllowedAt
+        draft.wakeupCooldowns[key] = row
+        addHistory(draft, {
+          kind: 'wakeup', provider, displayName: maskAccountName(launch.displayName),
+          targetLabel: '额度重置自动发消息', outcome: 'failed', detail
+        }, accountKey)
+      })
+      emit()
+      options.notify?.({
+        title: '自动发消息失败',
+        body: `${maskAccountName(launch.displayName)} · ${detail}`,
+        tone: 'failure'
+      })
+      if (failures === 1) {
+        retryEpisodes.set(key, nextAllowedAt)
+        armRetry(key, nextAllowedAt)
+      } else {
+        retryEpisodes.delete(key)
+        clearTimer(`wakeup-retry:${key}`)
+      }
+    })
+  }
+
+  function armCreditCheck(key: string, at: number): void {
+    if (stopped || !Number.isFinite(at)) return
+    if (at <= now()) {
+      scheduleCreditCheck(key)
+      return
+    }
+    armTimer(`credit:${key}`, at, () => scheduleCreditCheck(key))
+  }
+
+  function scheduleCreditCheck(key: string): void {
+    if (stopped || runningCredits.has(key)) return
+    const { accountKey } = parseCreditKey(key)
+    runningCredits.add(key)
+    void serialize(accountKey, () => evaluateCredit(key))
+      .catch(() => undefined)
+      .finally(() => runningCredits.delete(key))
+  }
+
+  async function reconcileCredits(report: LimitsReport, nowMs: number): Promise<void> {
+    if (latestSettled !== report) return
+    const fresh = new Map<string, LimitAccountReading>()
+    for (const account of report.accounts) {
+      if (account.provider !== 'codex' || account.stale) continue
+      fresh.set(accountKeyFor(account), account)
+    }
+
+    const seen = new Set<string>()
+    for (const [accountKey, account] of fresh) {
+      if (!creditEnabled(account)) continue
+      const creditId = account.nextResetCreditId
+      const expiresAt = Date.parse(account.resetCreditsExpiresAt ?? '')
+      if (!creditId || !Number.isFinite(expiresAt) || expiresAt <= nowMs) continue
+      if (typeof account.resetCredits !== 'number' || account.resetCredits <= 0) continue
+      const key = creditKey(accountKey, creditId)
+      seen.add(key)
+      const state = store.get().creditStates[key]
+      if (state && isTerminal(state.status)) {
+        clearTimer(`credit:${key}`)
+        continue
+      }
+      if (state?.status === 'reminded') {
+        // A reminder persisted by an earlier process keeps its original autoRedeemAt: SPEC 3.1.2
+        // already required the cancellable notice then, so no extra post-restart grace is added.
+        armCreditCheck(key, Date.parse(state.autoRedeemAt))
+        continue
+      }
+      const remindAt = expiresAt - settings.codexAutoRedeem.leadMinutes * MINUTE
+      if (nowMs >= remindAt) scheduleCreditCheck(key)
+      else armCreditCheck(key, remindAt)
+    }
+
+    for (const [key, credit] of Object.entries(store.get().creditStates)) {
+      if (latestSettled !== report) return
+      if (credit.status !== 'reminded') {
+        clearTimer(`credit:${key}`)
+        continue
+      }
+      if (seen.has(key)) continue
+      if (Date.parse(credit.expiresAt) <= nowMs) {
+        await finalizeCredit(key, 'skipped', '重置券已过期', 'skipped', 'codex_credit_redeem')
+        continue
+      }
+      // Stale, absent, disabled and excluded accounts keep the persisted reminder and only
+      // lose their timer: a later fresh report re-verifies identity and ticket before acting.
+      const account = fresh.get(credit.accountId)
+      if (!account || !creditEnabled(account)) {
+        clearTimer(`credit:${key}`)
+        continue
+      }
+      if (account.nextResetCreditId && account.nextResetCreditId !== credit.creditId) {
+        await finalizeCredit(key, 'skipped', '重置券已变化', 'skipped', 'codex_credit_redeem')
+        continue
+      }
+      if (account.resetCredits === undefined) {
+        // Credits metadata was lost transiently: keep the persisted reminder but do not act.
+        clearTimer(`credit:${key}`)
+        continue
+      }
+      if (account.resetCredits <= 0) {
+        await finalizeCredit(key, 'skipped', '已无可用重置券', 'skipped', 'codex_credit_redeem')
+        continue
+      }
+      clearTimer(`credit:${key}`)
+    }
+  }
+
+  async function evaluateCredit(key: string): Promise<void> {
+    const state = store.get().creditStates[key]
+    if (state) {
+      if (state.status !== 'reminded') {
+        clearTimer(`credit:${key}`)
+        return
+      }
+      const autoRedeemAt = Date.parse(state.autoRedeemAt)
+      if (!Number.isFinite(autoRedeemAt)) return
+      if (now() < autoRedeemAt) {
+        armCreditCheck(key, autoRedeemAt)
+        return
+      }
+      await redeemCredit(key)
+      return
+    }
+    await remindCredit(key)
+  }
+
+  async function refreshForDecision(): Promise<LimitsReport> {
+    const report = await options.refresh()
+    observe(report)
+    return report
+  }
+
+  function liveCreditAccount(report: LimitsReport, accountKey: string): LimitAccountReading | undefined {
+    return report.accounts.find(account =>
+      account.provider === 'codex' && !account.stale && accountKeyFor(account) === accountKey)
+  }
+
+  async function remindCredit(key: string): Promise<void> {
+    const { accountKey, creditId } = parseCreditKey(key)
+    let report: LimitsReport
+    try { report = await refreshForDecision() } catch { return }
+    if (stopped) return
+    const account = liveCreditAccount(report, accountKey)
+    if (!account || !creditEnabled(account)) return
+    if (typeof account.resetCredits !== 'number' || account.resetCredits <= 0) return
+    if (account.nextResetCreditId !== creditId) return
+    const expiresAt = Date.parse(account.resetCreditsExpiresAt ?? '')
+    if (!Number.isFinite(expiresAt) || expiresAt <= now()) return
+    const hasUsage = account.windows.some(window => window.usedPercent > 0)
+    if (!hasUsage) return
+    const remaining = expiresAt - now()
+    if (remaining < LATE_MIN_REMAINING) {
+      // Never expose a reminder that cannot offer a real cancellation buffer: write a terminal
+      // skip directly so no snapshot can briefly show it.
+      const displayName = maskAccountName(account.displayName)
+      const detail = '剩余时间不足，已安全跳过'
+      await store.update(draft => {
+        if (draft.creditStates[key]) return
+        draft.creditStates[key] = {
+          status: 'skipped', accountId: accountKey, displayName, creditId,
+          expiresAt: iso(expiresAt), autoRedeemAt: iso(now()), updatedAt: now(), detail
+        }
+        addHistory(draft, {
+          kind: 'codex_credit_remind', provider: 'codex', displayName,
+          targetLabel: 'Codex 重置券', outcome: 'skipped', detail
+        }, accountKey)
+      })
+      emit()
+      return
+    }
+    const autoRedeemAt = remaining > AUTO_REDEEM_LEAD
+      ? expiresAt - AUTO_REDEEM_LEAD
+      : Math.min(expiresAt - AUTO_REDEEM_MARGIN, now() + LATE_CANCEL_BUFFER)
+    const displayName = maskAccountName(account.displayName)
+    cancelIntents.delete(key)
+    const updated = await store.update(draft => {
+      const existing = draft.creditStates[key]
+      if (existing && existing.status !== 'reminded' && isTerminal(existing.status)) return
+      draft.creditStates[key] = {
+        status: 'reminded',
+        accountId: accountKey,
+        displayName,
+        creditId,
+        expiresAt: iso(expiresAt),
+        autoRedeemAt: iso(autoRedeemAt),
+        updatedAt: now()
+      }
+      addHistory(draft, {
+        kind: 'codex_credit_remind', provider: 'codex', displayName,
+        targetLabel: 'Codex 重置券', outcome: 'ok'
+      }, accountKey)
+    })
+    if (updated.creditStates[key]?.status !== 'reminded') return
+    emit()
+    armCreditCheck(key, autoRedeemAt)
+  }
+
+  async function redeemCredit(key: string): Promise<void> {
+    const { accountKey, creditId } = parseCreditKey(key)
+    const before = store.get().creditStates[key]
+    if (!before || before.status !== 'reminded') return
+    await exclusive(async () => {
+      const gateway = store.get().creditStates[key]
+      if (!gateway || gateway.status !== 'reminded') return
+
+      let report: LimitsReport
+      try { report = await refreshForDecision() } catch (error) {
+        if (cancelIntents.has(key) || stopped) return
+        await finalizeCredit(key, 'failed', safeFailureSummary(error, '实时复检失败'), 'failed', 'codex_credit_redeem')
+        options.notify?.({ title: 'Codex 重置券自动使用失败', body: '实时复检失败，已停止自动使用。', tone: 'failure' })
+        return
+      }
+      if (stopped) return
+
+      // Cancellation may have landed while the refresh above was in flight.
+      const stillReminded = store.get().creditStates[key]
+      if (!stillReminded || stillReminded.status !== 'reminded') return
+      if (cancelIntents.has(key)) return
+
+      const account = liveCreditAccount(report, accountKey)
+      if (!account || !creditEnabled(account)) return
+      const expiresAt = Date.parse(account?.resetCreditsExpiresAt ?? '')
+      const usable = !!account
+        && (account.resetCredits ?? 0) > 0
+        && account.nextResetCreditId === creditId
+        && Number.isFinite(expiresAt) && expiresAt > now()
+        && account.windows.some(window => window.usedPercent > 0)
+      if (!usable) {
+        await finalizeCredit(key, 'skipped', '实时复检未发现可重置额度', 'skipped', 'codex_credit_redeem')
+        return
+      }
+
+      // Write ahead: an irreversible network/CLI redemption must never be replayed from a crash.
+      await store.update(draft => {
+        const row = draft.creditStates[key]
+        if (!row || row.status !== 'reminded') return
+        row.status = 'redeemed'
+        row.detail = PENDING_REDEEM_DETAIL
+        row.updatedAt = now()
+      })
+      const written = store.get().creditStates[key]
+      if (!written || written.status !== 'redeemed' || written.detail !== PENDING_REDEEM_DETAIL) return
+
+      // Every await above is a cancellation/settings/quit boundary. Recheck before dispatch.
+      if (stopped) {
+        await restorePendingCredit(key)
+        return
+      }
+      if (cancelIntents.has(key)) return
+      const launch = liveAccounts.get(accountKey)
+      if (!launch || launch.stale || !creditEnabled(launch)) {
+        await restorePendingCredit(key)
+        return
+      }
+      const launchExpires = Date.parse(launch.resetCreditsExpiresAt ?? '')
+      if (launch.nextResetCreditId !== creditId
+        || (launch.resetCredits ?? 0) <= 0
+        || !Number.isFinite(launchExpires) || launchExpires <= now()
+        || !launch.windows.some(window => window.usedPercent > 0)) {
+        await finalizeCredit(key, 'skipped', '实时复检未发现可重置额度', 'skipped', 'codex_credit_redeem')
+        return
+      }
+      if (!options.consumeCredit) {
+        await finalizeCredit(key, 'failed', '未配置重置券核销通道', 'failed', 'codex_credit_redeem')
+        return
+      }
+      if (stopped) {
+        await restorePendingCredit(key)
+        return
+      }
+
+      const displayName = maskAccountName(launch.displayName)
+      dispatchedCredits.add(key)
+      try {
+        const outcome = await options.consumeCredit(launch.id, creditId)
+        if (outcome === 'reset' || outcome === 'alreadyRedeemed') {
+          await finalizeCredit(key, 'redeemed', undefined, 'ok', 'codex_credit_redeem')
+          options.notify?.({
+            title: '已自动使用 Codex 重置券',
+            body: `${displayName} · ${outcome === 'alreadyRedeemed' ? '已确认使用' : '额度已重置'}`,
+            tone: 'success'
+          })
+        } else {
+          await finalizeCredit(key, 'skipped',
+            outcome === 'noCredit' ? '已无可用重置券' : '当前无需重置', 'skipped', 'codex_credit_redeem')
+        }
+      } catch (error) {
+        const detail = safeFailureSummary(error, '自动使用失败')
+        await finalizeCredit(key, 'failed', detail, 'failed', 'codex_credit_redeem')
+        options.notify?.({ title: 'Codex 重置券自动使用失败', body: `${displayName} · ${detail}`, tone: 'failure' })
+      } finally {
+        dispatchedCredits.delete(key)
+      }
+    })
+  }
+
+  async function finalizeCredit(
+    key: string,
+    status: PersistedCreditState['status'],
+    detail: string | undefined,
+    outcome: AutomationHistoryEntry['outcome'],
+    kind: AutomationHistoryEntry['kind']
+  ): Promise<void> {
+    clearTimer(`credit:${key}`)
+    const { accountKey } = parseCreditKey(key)
+    let displayName = '账号'
+    await store.update(draft => {
+      const credit = draft.creditStates[key]
+      if (!credit) return
+      // A user cancellation always wins; a terminal result is never rewritten by a late callback.
+      if (credit.status === 'cancelled' && status !== 'cancelled') return
+      if (status !== 'cancelled' && isTerminal(credit.status)
+        && !(credit.status === 'redeemed' && credit.detail === PENDING_REDEEM_DETAIL)) return
+      credit.status = status
+      credit.updatedAt = now()
+      if (detail === undefined) delete credit.detail
+      else credit.detail = detail
+      displayName = credit.displayName
+      addHistory(draft, {
+        kind, provider: 'codex', displayName,
+        targetLabel: 'Codex 重置券', outcome, ...(detail ? { detail } : {})
+      }, accountKey)
+    })
+    emit()
+  }
+
+  async function restorePendingCredit(key: string): Promise<void> {
+    await store.update(draft => {
+      const credit = draft.creditStates[key]
+      if (!credit || credit.status !== 'redeemed' || credit.detail !== PENDING_REDEEM_DETAIL) return
+      credit.status = 'reminded'
+      delete credit.detail
+      credit.updatedAt = now()
+    })
+  }
+
+  async function cancelAutoRedeem(accountKey: string, creditId: string): Promise<AutomationSnapshot> {
+    const key = creditKey(accountKey, creditId)
+    // Synchronous intent: a redemption still awaiting its write-ahead must see this before dispatch.
+    cancelIntents.add(key)
+    await store.update(draft => {
+      const credit = draft.creditStates[key]
+      if (!credit || dispatchedCredits.has(key)) return
+      if (credit.status === 'cancelled') return
+      const cancellable = credit.status === 'reminded'
+        || (credit.status === 'redeemed' && credit.detail === PENDING_REDEEM_DETAIL)
+      if (!cancellable) return
+      credit.status = 'cancelled'
+      credit.updatedAt = now()
+      credit.detail = '用户取消本次自动使用'
+      addHistory(draft, {
+        kind: 'codex_credit_cancel', provider: 'codex', displayName: credit.displayName,
+        targetLabel: 'Codex 重置券', outcome: 'cancelled'
+      }, accountKey)
+    })
+    clearTimer(`credit:${key}`)
+    emit()
+    return buildSnapshot()
+  }
+
+  async function loadSettings(): Promise<AutomationSettings> {
+    try {
+      return cloneSettings(await options.getSettings())
+    } catch {
+      return cloneSettings(DEFAULT_SETTINGS)
+    }
+  }
+
+  const ready: Promise<void> = (async () => {
+    await store.load()
+    if (!settingsTouched) settings = await loadSettings()
+    // A process that died between the write-ahead marker and the result must not retry blindly.
+    if (Object.values(store.get().creditStates).some(credit => credit.detail === PENDING_REDEEM_DETAIL)) {
+      await store.update(draft => {
+        for (const credit of Object.values(draft.creditStates)) {
+          if (credit.detail !== PENDING_REDEEM_DETAIL) continue
+          credit.status = 'failed'
+          credit.detail = '上次自动使用结果未知，已停止重试'
+          credit.updatedAt = now()
+        }
+      })
+    }
+    booted = true
+    const bootstrap = initialReport ?? options.getReport?.()
+    if (bootstrap) {
+      rememberReport(bootstrap)
+      if (!bootstrap.refreshing) enqueueProcess(bootstrap)
+    }
+    emit()
+  })()
+
+  return {
+    ready,
+    start(): void {
+      if (started) return
+      started = true
+      void ready.then(() => emit()).catch(() => undefined)
+    },
+    async stop(): Promise<void> {
+      stopped = true
+      releaseStop()
+      retryEpisodes.clear()
+      cancelIntents.clear()
+      for (const key of [...timerHandles.keys()]) clearTimer(key)
+      await ready.catch(() => undefined)
+      await reportQueue.catch(() => undefined)
+      await Promise.allSettled([...pendingJobs])
+      await store.flush()
+    },
+    observe,
+    async idle(): Promise<void> {
+      await ready.catch(() => undefined)
+      for (let round = 0; round < 50; round += 1) {
+        await reportQueue
+        if (!pendingJobs.size) {
+          await Promise.resolve()
+          if (!pendingJobs.size) return
+        }
+        await Promise.allSettled([...pendingJobs])
+      }
+    },
+    async settingsChanged(next?: AutomationSettings): Promise<void> {
+      settingsTouched = true
+      settings = next ? cloneSettings(next) : await loadSettings()
+      // Hide disabled/excluded reminders immediately, before any probe work.
+      emit()
+      clearTimer('reset-refresh')
+      for (const key of [...timerHandles.keys()]) {
+        if (key.startsWith('credit:') || key.startsWith('wakeup-retry:')) clearTimer(key)
+      }
+      if (latestSettled) {
+        await enqueueProcess(latestSettled)
+        reconcileRetryEpisodes(now())
+      } else {
+        reconcileRetryEpisodes(now())
+      }
+      emit()
+    },
+    getSnapshot: buildSnapshot,
+    cancelAutoRedeem,
+    dismissCreditReminder(): void {
+      pendingKeys = new Set(buildSnapshot().pendingCredits.map(item => `${item.accountKey}:${item.creditId}`))
+      for (const key of pendingKeys) dismissedKeys.add(key)
+      options.dismissReminder?.()
+    }
+  }
+}

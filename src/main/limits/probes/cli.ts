@@ -72,14 +72,68 @@ export function cliEnvironment(homeKey: 'CODEX_HOME' | 'CLAUDE_CONFIG_DIR', data
   return env
 }
 
+/** True when `path` is `root` itself or a descendant, using platform path rules. */
+export function pathWithin(root: string, path: string): boolean {
+  const normalize = (value: string): string => process.platform === 'win32' ? value.toLowerCase() : value
+  const child = relative(normalize(root), normalize(path))
+  return child === '' || (child !== '..' && !child.startsWith(`..${sep}`) && !isAbsolute(child))
+}
+
+export type IsolatedHomeKey = 'CODEX_HOME' | 'CLAUDE_CONFIG_DIR' | 'GEMINI_HOME'
+
+const isolatedEnvironmentAllow = new Set([
+  'PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'LANG', 'LC_ALL',
+  'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
+  'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'
+])
+
+/**
+ * Credential-free environment for one-shot background CLIs. Unlike `cliEnvironment`, it never
+ * inherits HOME / provider directories / API keys / custom endpoints, so user settings and hooks
+ * outside the private sandbox cannot be read or executed.
+ */
+export function isolatedCliEnvironment(
+  homeKey: IsolatedHomeKey, root: string, extra: NodeJS.ProcessEnv = {}
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {}
+  for (const key of isolatedEnvironmentAllow) {
+    const value = process.env[key] ?? (process.platform === 'win32'
+      ? Object.entries(process.env).find(([name]) => name.toUpperCase() === key)?.[1]
+      : undefined)
+    if (value !== undefined) env[key] = value
+  }
+  Object.assign(env, {
+    HOME: root,
+    USERPROFILE: root,
+    APPDATA: root,
+    LOCALAPPDATA: root,
+    XDG_CONFIG_HOME: root,
+    XDG_DATA_HOME: root,
+    XDG_CACHE_HOME: root,
+    XDG_STATE_HOME: root,
+    TEMP: root,
+    TMP: root,
+    TMPDIR: root,
+    ...(process.platform === 'win32' && /^[a-z]:\\/i.test(root)
+      ? { HOMEDRIVE: root.slice(0, 2), HOMEPATH: root.slice(2) }
+      : {})
+  })
+  env[homeKey] = root
+  return Object.assign(env, extra)
+}
+
 export async function resolveCli(command: 'codex' | 'claude'): Promise<string | undefined> {
   if (process.platform === 'win32') return resolveWindowsCli(command, process.env, process.arch)
   for (const dir of (process.env.PATH ?? '').split(delimiter).map(entry => entry.replace(/^"|"$/g, ''))) {
     if (!isAbsolute(dir)) continue
     const path = join(dir, command)
     try {
+      if (!await safeCliDirectory(dir)) continue
       await access(path, constants.X_OK)
-      return path
+      const target = await realpath(path)
+      // A PATH shim/symlink must not resolve into ~/.t3 (including a re-pointed junction).
+      if (!await safeCliDirectory(dirname(target))) continue
+      return target
     } catch { /* try next PATH entry */ }
   }
 }
@@ -87,8 +141,10 @@ export async function resolveCli(command: 'codex' | 'claude'): Promise<string | 
 async function nativeWindowsExecutable(path: string): Promise<string | undefined> {
   try {
     const target = await realpath(path)
-    if (!target.toLowerCase().endsWith('.exe') || !(await stat(target)).isFile()) return
+    if (!target.toLowerCase().endsWith('.exe')) return
+    // Reject protected physical targets before stat/read, so no bytes are examined inside ~/.t3.
     if (!await safeCliDirectory(dirname(target))) return
+    if (!(await stat(target)).isFile()) return
     // Claude's npm wrapper can ship a text placeholder at bin/claude.exe until postinstall runs.
     if (await hasPeHeader(target)) return target
   } catch { /* missing or unreadable candidate */ }

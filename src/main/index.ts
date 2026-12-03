@@ -1,7 +1,7 @@
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { mkdirSync } from 'node:fs'
-import { app, BrowserWindow, dialog, safeStorage, shell } from 'electron'
+import { app, BrowserWindow, dialog, Notification, safeStorage, shell } from 'electron'
 import type { Tray } from 'electron'
 import trayIconPath from '../../resources/tray-icon.ico?asset'
 import { usageChannels } from '../shared/ipc'
@@ -24,6 +24,11 @@ import { createTrayPanel } from './trayPanel'
 import { readAntigravityCredential, writeAntigravityCredential, compareAndWriteAntigravityCredential } from './accounts/windowsCredentials'
 import { stopAntigravityForSwitch, stopCodexForSwitch } from './accounts/windowsSwitchProcesses'
 import { assertSwitchPath, prepareAntigravitySwitch, prepareCodexSwitch, readSwitchTarget, runAccountSwitch, SwitchRollbackError } from './accounts/switchAccount'
+import { readConfig, updateConfig } from './configStore'
+import { createAutomationService } from './automation/service'
+import { createWakeupExecutor } from './automation/wakeup'
+import { createCreditReminderWindow } from './creditReminderWindow'
+import type { AutomationSettings, AutomationSnapshot } from '../shared/automationTypes'
 
 let panel: BrowserWindow | undefined
 let tray: (Tray & { refreshMenu(): void }) | undefined
@@ -113,6 +118,8 @@ if (!app.requestSingleInstanceLock()) {
     void usage.warmup().catch(() => undefined)
     const trayPanel = createTrayPanel({ iconPath: trayIconPath, showMain: showPanel,
       rendererUrl: !app.isPackaged ? process.env.ELECTRON_RENDERER_URL : undefined })
+    const creditReminder = createCreditReminderWindow({ iconPath: trayIconPath,
+      rendererUrl: !app.isPackaged ? process.env.ELECTRON_RENDERER_URL : undefined })
     const encrypt = async (text: string) => {
       if (!await safeStorage.isAsyncEncryptionAvailable()) throw new Error('Credential encryption is unavailable')
       return safeStorage.encryptStringAsync(text)
@@ -153,6 +160,7 @@ if (!app.requestSingleInstanceLock()) {
       readCurrentCredential: readAntigravityCredential,
       compareAndWriteCurrentCredential: compareAndWriteAntigravityCredential
     })
+    let automation: ReturnType<typeof createAutomationService> | undefined
     const limits = createLimitsService({
       userData,
       consumeCodexCredit: createCodexResetCreditConsumer(),
@@ -164,8 +172,63 @@ if (!app.requestSingleInstanceLock()) {
       onUpdate: (report) => {
         if (panel && !panel.webContents.isDestroyed()) panel.webContents.send(usageChannels.limitsUpdated, report)
         trayPanel.send(usageChannels.limitsUpdated, report)
+        automation?.observe(report)
       }
     })
+    let automationSettings = (await readConfig(userData)).automation
+    const stopWakeups = new AbortController()
+    const wakeup = createWakeupExecutor({ readCredential: accounts.readCredential, tokenCache })
+    const scheduler = automation = createAutomationService({
+      userData,
+      getSettings: () => automationSettings,
+      getReport: limits.get,
+      refresh: limits.refreshForAutomation,
+      exclusive: limits.exclusiveAutomation,
+      async consumeCredit(id, creditId) {
+        if (quitting || !automationSettings.codexAutoRedeem.enabled ||
+            automationSettings.codexAutoRedeem.excludedAccountIds.includes(id)) return 'noCredit'
+        return (await limits.consumeResetCredit(id, creditId)).outcome
+      },
+      async wakeup(target, window) {
+        const account = (await accounts.listInternal()).find(item => item.id === target.id && item.provider === target.provider)
+        if (!account?.enabled || account.displayName !== target.displayName || (account.current && !account.email) ||
+            !automationSettings.resetWakeup.providers[target.provider] ||
+            automationSettings.resetWakeup.excludedAccountIds.includes(target.id) || quitting) {
+          throw new Error('cancelled')
+        }
+        const result = await wakeup({
+          provider: target.provider, account: account.credentialSource ?? account,
+          windowId: window.id, signal: stopWakeups.signal
+        })
+        if (!result.ok) throw new Error(result.reason)
+      },
+      publish(snapshot) {
+        if (quitting) return
+        if (panel && !panel.isDestroyed() && !panel.webContents.isDestroyed()) {
+          panel.webContents.send(usageChannels.automationUpdated, snapshot)
+        }
+        creditReminder.send(usageChannels.automationUpdated, snapshot)
+      },
+      showReminder: () => { if (!quitting) creditReminder.show() },
+      dismissReminder: creditReminder.hide,
+      notify({ title, body }) {
+        if (quitting || !Notification.isSupported()) return
+        try { new Notification({ title, body }).show() } catch { /* Notification is best effort. */ }
+      }
+    })
+    await scheduler.ready
+    let automationSettingsWrites: Promise<unknown> = Promise.resolve()
+    function saveAutomationSettings(settings: AutomationSettings): Promise<AutomationSnapshot> {
+      const write = automationSettingsWrites.catch(() => undefined).then(async () => {
+        if (quitting) throw new Error('当前无法保存自动化设置。')
+        await updateConfig(userData, config => ({ ...config, automation: settings }))
+        automationSettings = settings
+        if (!quitting) await scheduler.settingsChanged(settings)
+        return scheduler.getSnapshot()
+      })
+      automationSettingsWrites = write
+      return write
+    }
     let activeSwitch: Promise<Awaited<ReturnType<typeof accounts.list>>> | undefined
     let rollbackFailure: SwitchRollbackError | undefined
     function switchAccount(id: string) {
@@ -197,6 +260,9 @@ if (!app.requestSingleInstanceLock()) {
           if (error instanceof SwitchRollbackError) {
             rollbackFailure = error
             limits.stop()
+            stopWakeups.abort()
+            creditReminder.hide()
+            void scheduler.stop().catch(() => undefined)
           }
           throw error
         })
@@ -224,8 +290,12 @@ if (!app.requestSingleInstanceLock()) {
     function prepareQuitForUpdate(): Promise<void> {
       quitting = true
       limits.stop()
+      stopWakeups.abort()
       trayPanel.hide()
-      cleanup ??= Promise.allSettled([login.stop(), waitForAntigravityRenewals(), activeSwitch]).then(() => {
+      creditReminder.destroy()
+      cleanup ??= Promise.allSettled([
+        login.stop(), scheduler.stop(), automationSettingsWrites, waitForAntigravityRenewals(), activeSwitch
+      ]).then(() => {
         cleaned = true
         if (tray && !tray.isDestroyed()) tray.destroy()
         tray = undefined
@@ -246,7 +316,15 @@ if (!app.requestSingleInstanceLock()) {
       void prepareQuitForUpdate().then(() => app.quit())
     })
     app.on('will-quit', updater.stop)
-    registerIpc(() => panel, userData, usage.getSummary, accounts, limits, login, updater, openExternal, trayPanel, switchAccount, usage.getPricePresets)
+    registerIpc(() => panel, userData, usage.getSummary, accounts, limits, login, updater, openExternal, trayPanel, switchAccount,
+      usage.getPricePresets, {
+        getSnapshot: scheduler.getSnapshot,
+        saveSettings: saveAutomationSettings,
+        cancel: ({ accountKey, creditId }) => scheduler.cancelAutoRedeem(accountKey, creditId),
+        dismiss: scheduler.dismissCreditReminder,
+        resize: creditReminder.resize,
+        getWindow: creditReminder.getWindow
+      })
     createPanel()
     tray = createTray(trayIconPath, userData, {
       show: trayPanel.openMain,
@@ -266,6 +344,7 @@ if (!app.requestSingleInstanceLock()) {
         }
       }
     })
+    scheduler.start()
     limits.start()
     updater.start()
   }).catch(() => {

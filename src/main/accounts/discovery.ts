@@ -4,6 +4,7 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { DiscoveredAccount, UsageProviderKind } from '../../shared/types'
 import type { AppConfig } from '../configStore'
+import { assertSwitchPath } from './switchAccount'
 
 export const providers = ['antigravity', 'opencode', 'codex', 'claude'] as const
 export const providerNames = { antigravity: 'Antigravity', opencode: 'OpenCode', codex: 'Codex', claude: 'Claude Code' }
@@ -62,7 +63,8 @@ export async function discoverAccounts(
   for (const provider of providers) {
     const seen = new Set<string>()
     for (const choice of locations(provider, env, home, true)) {
-      const dataDir = await realpath(expandDir(choice, home)).catch(() => undefined)
+      const candidate = expandDir(choice, home)
+      const dataDir = await assertSwitchPath(candidate, home).then(() => realpath(candidate)).catch(() => undefined)
       if (!dataDir || seen.has(pathKey(dataDir)) || !(await stat(dataDir).catch(() => undefined))?.isDirectory()) continue
       seen.add(pathKey(dataDir))
       add({
@@ -79,6 +81,9 @@ export async function discoverAccounts(
   for (const item of config.accounts) {
     const dataDir = item.dataDir && expandDir(item.dataDir, home)
     const credentialPath = item.credentialPath && expandDir(item.credentialPath, home)
+    const paths = [dataDir, credentialPath].filter((path): path is string => Boolean(path))
+    const safe = await Promise.all(paths.map(path => assertSwitchPath(path, home))).then(() => true, () => false)
+    if (!safe) continue
     add({
       ...item, dataDir, credentialPath, origin: 'manual', enabled: true,
       credentialPaths: [...(credentialPath ? [credentialPath] : []), ...(dataDir ? credentials[item.provider].map(name => join(dataDir, name)) : [])]

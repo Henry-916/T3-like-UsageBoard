@@ -1,0 +1,86 @@
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, expect, test } from 'vitest'
+import { readConfig, readWhatsNewStatus, updateConfig } from '../src/main/configStore'
+import { createAutomationStateStore, emptyAutomationState } from '../src/main/automation/stateStore'
+import { automationSettingsSchema } from '../src/shared/automationTypes'
+import type { AutomationHistoryEntry, PersistedCreditState } from '../src/shared/automationTypes'
+import { APP_VERSION } from '../src/shared/version'
+
+const dirs: string[] = []
+async function fixture() {
+  const dir = await mkdtemp(join(tmpdir(), 'automation-config-fixture-'))
+  dirs.push(dir)
+  return dir
+}
+afterEach(async () => {
+  await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true })))
+})
+
+test('legacy config parses with automation off and does not make a fresh install look upgraded', async () => {
+  const userData = await fixture()
+  const file = join(userData, 'config.json')
+  const settings = {
+    resetWakeup: { providers: { antigravity: false, codex: false, claude: false }, excludedAccountIds: [] },
+    codexAutoRedeem: { enabled: false, leadMinutes: 180, excludedAccountIds: [] }
+  }
+  await writeFile(file, '{}')
+  expect((await readConfig(userData)).automation).toEqual(settings)
+  expect(await readWhatsNewStatus(userData)).toEqual({ version: APP_VERSION, shouldShow: false })
+  await writeFile(file, JSON.stringify({ automation: settings }))
+  expect(await readWhatsNewStatus(userData)).toEqual({ version: APP_VERSION, shouldShow: false })
+  await writeFile(file, JSON.stringify({ preferences: { lastSeenVersion: '0.6.1' } }))
+  expect(await readWhatsNewStatus(userData)).toEqual({ version: APP_VERSION, shouldShow: true })
+})
+
+test('non-default automation counts as prior configuration and round-trips with other preferences', async () => {
+  const userData = await fixture()
+  const automation = automationSettingsSchema.parse({
+    resetWakeup: { providers: { claude: true }, excludedAccountIds: [' account-fixture '] },
+    codexAutoRedeem: { leadMinutes: 30 }
+  })
+  await updateConfig(userData, config => ({ ...config, automation, preferences: { launchAtLogin: false } }))
+  expect(await readConfig(userData)).toMatchObject({ automation, preferences: { launchAtLogin: false } })
+  expect(automation.resetWakeup.excludedAccountIds).toEqual(['account-fixture'])
+  expect(await readWhatsNewStatus(userData)).toEqual({ version: APP_VERSION, shouldShow: true })
+  const automationOnly = await fixture()
+  await writeFile(join(automationOnly, 'config.json'), JSON.stringify({ automation }))
+  expect(await readWhatsNewStatus(automationOnly)).toEqual({ version: APP_VERSION, shouldShow: true })
+  expect(automationSettingsSchema.safeParse({ codexAutoRedeem: { leadMinutes: 45 } }).success).toBe(false)
+})
+
+test('atomically replaces automation state and prunes only old terminal entries and excess history', async () => {
+  const userData = await fixture()
+  const now = Date.parse('2030-02-01T00:00:00Z')
+  const old = now - 31 * 24 * 60 * 60_000
+  const store = createAutomationStateStore({ userData, now: () => now })
+  expect(await store.load()).toEqual(emptyAutomationState())
+  const credit = (creditId: string, status: PersistedCreditState['status'], updatedAt: number,
+    expiresAt = now + 600_000): PersistedCreditState => ({
+    status, accountId: 'account-fixture', creditId, displayName: '账号',
+    expiresAt: new Date(expiresAt).toISOString(), autoRedeemAt: new Date(expiresAt - 300_000).toISOString(), updatedAt
+  })
+  const history: AutomationHistoryEntry[] = Array.from({ length: 25 }, (_, i) => ({
+    id: `entry-${i}`, timestamp: new Date(now - (25 - i) * 1_000).toISOString(), kind: 'wakeup',
+    provider: 'codex', displayName: '账号', targetLabel: '5-Hour', outcome: 'ok'
+  }))
+  await store.commit({
+    wakeupCooldowns: { 'codex:account-fixture:session': { lastAttemptAt: now, nextAllowedAt: now + 1, consecutiveFailures: 0 } },
+    creditStates: {
+      'account-fixture:old': credit('old', 'cancelled', old, old + 600_000),
+      'account-fixture:valid': credit('valid', 'cancelled', old),
+      'account-fixture:pending': credit('pending', 'reminded', old),
+      'account-fixture:recent': credit('recent', 'redeemed', now)
+    },
+    history
+  })
+  const path = join(userData, 'automation-state.json')
+  const disk = JSON.parse(await readFile(path, 'utf8'))
+  expect(Object.keys(disk.creditStates)).toEqual(['account-fixture:valid', 'account-fixture:pending', 'account-fixture:recent'])
+  expect(disk.history.map(({ id }: AutomationHistoryEntry) => id)).toEqual(history.slice(-20).reverse().map(row => row.id))
+  expect(await createAutomationStateStore({ userData, now: () => now }).load()).toEqual(disk)
+  await store.update(state => ({ ...state, history: [] }))
+  expect(JSON.parse(await readFile(path, 'utf8')).history).toEqual([])
+  expect(await readdir(userData)).toEqual(['automation-state.json'])
+})

@@ -1,6 +1,7 @@
 import type { PricePreset, PricingSettings, UiPreferences, UsageProviderKind, UsageSummary, UsageSummaryInput } from './types'
 import type { AccountChanges, AccountLoginState, AccountsReport, AddManualAccount, ConsumeResetCreditResult, LimitsReport, StartAccountLoginInput } from './limitsTypes'
 import type { UpdateState } from './updateTypes'
+import type { AutomationSettings, AutomationSnapshot } from './automationTypes'
 
 export const usageChannels = {
   minimize: 'usage:window-minimize',
@@ -43,7 +44,13 @@ export const usageChannels = {
   trayResize: 'usage:tray-resize',
   trayOpenMain: 'usage:tray-open-main',
   trayEscape: 'usage:tray-escape',
-  trayHide: 'usage:tray-hide'
+  trayHide: 'usage:tray-hide',
+  getAutomationState: 'usage:get-automation-state',
+  saveAutomationSettings: 'usage:save-automation-settings',
+  cancelAutoRedeem: 'usage:cancel-auto-redeem',
+  dismissCreditReminder: 'usage:dismiss-credit-reminder',
+  reminderResize: 'usage:reminder-resize',
+  automationUpdated: 'usage:automation-updated'
 } as const
 
 export interface UsageApi {
@@ -89,4 +96,10 @@ export interface UsageApi {
   trayOpenMain(): Promise<void>
   trayHide(): Promise<void>
   onTrayEscape(listener: () => void): () => void
+  getAutomationState(): Promise<AutomationSnapshot>
+  saveAutomationSettings(settings: AutomationSettings): Promise<AutomationSnapshot>
+  cancelAutoRedeem(input: { accountKey: string; creditId: string }): Promise<AutomationSnapshot>
+  dismissCreditReminder(): Promise<void>
+  reminderResize(height: number): Promise<void>
+  onAutomationUpdated(listener: (snapshot: AutomationSnapshot) => void): () => void
 }
