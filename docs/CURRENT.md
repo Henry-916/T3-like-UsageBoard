@@ -21,8 +21,10 @@
 
 ### 2.1 视觉与桌面窗口
 - **色彩与字体**：OLED 纯黑主画布 `#000000`（`BrowserWindow.backgroundColor` 与 CSS `--color-canvas`）、卡片 `#111111`、`16px` 根字号、主体容器 `max-width: 1024px`。随包内置 Adobe 思源宋体简体中文可变字体 [`SourceHanSerifSC-VF.otf.woff2`](../src/renderer/assets/fonts/SourceHanSerifSC-VF.otf.woff2)（OFL-1.1 完整许可见 [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md)），[globals.css](../src/renderer/styles/globals.css) 以无 `local()`、`font-display: block` 的独立族名 `"T3UsageBoard Serif SC"` 置于 `--font-sans` 首项并配合 [electron.vite.config.ts](../electron.vite.config.ts) CSP `font-src 'self'`，消除未安装字体电脑回退 `SimSun` 的观感差异（不设字体切换开关）。
+  - 由 [subset-font.py](../scripts/subset-font.py) 可复现生成字体子集，保留完整 `wght` 轴、GB2312 全部简中汉字、ASCII / 拉丁字符及原字体支持的界面字符和符号。
 - **分类条与图标**：[usagePresentation.ts](../src/renderer/usagePresentation.ts) 与 [UsageShareBar.tsx](../src/renderer/components/UsageShareBar.tsx) 的「按类型统计的费用 / token」条带在 `cost` 与 `tokens` 两种视图下均固定按 `缓存读取 → 缓存创建 → 输入 → 输出` 4 段排列（保留语义原色：25% 深灰 → 45% 中灰 → 70% 浅灰 → `#f4f4f5` 近白 + `2px` 黑缝，已移除 `未拆分` 斜纹分段；[PriceOverridesDialog.tsx](../src/renderer/components/PriceOverridesDialog.tsx) 同步改为 `缓存读取` / `缓存创建`）；应用图标母版为 [logo.svg](../resources/logo.svg) 并导出 `16/20/24/32/48/256` 多尺寸 `tray-icon.ico`。
 - **顶栏与窗口控制**：左侧面包屑 `用量` 置灰 + 高亮提供方多选触发器（原生 `popover="auto"` 多选菜单 + `uiPreferences.hiddenProviders` 持久化）；右侧时间窗（`过去 24 小时` / `7 天` / `30 天` / `90 天`）、视图切换（`费用 (C)` / `token (T)` / `账号 (A)`，底层保留 `'limits'` 枚举兼容旧偏好）均为无外框分段开关（`#0b0b0b` 槽 + `#1e1e1e` 选中态），右侧控制区含刷新、设置（含「账号管理 / 自定义模型价格 / 检查更新」）及「最小化 / 最大化（向下还原）/ 关闭到托盘」三键与主进程事件双向同步。费用总览副标题仅展示 `{sessions} 个会话`；模型详情弹窗右上角提供两阶段极速刷新（先快刷当前提供方 + `opencode.db` 增量 `rowid` 游标，再后台静默同步其余提供方，支持 `R` 键），并在存在生效单价时于标题模型名右侧提供 `CircleHelp` 浮层，以共享列轨、统一左对齐的纯数字表格（常规模型为「类型 | 价格（US$/M）」两列，峰谷模型自动切换为「类型 | 峰期（US$/M） | 谷期（US$/M）」三列）展示输入、输出、缓存读取、缓存创建，附上下文阶梯价、`峰期` / `谷期` 本地时段说明与 `自定义价格` 标记（不暴露底层数据源技术术语，支持 `Esc` 分级收起）。
+  - 主界面的「刷新 (R)」同时更新用量与额度，顶栏仅显示当前页的刷新状态，另一侧后台更新。折线图悬浮在同一时段内移动时只更新提示框位置。
 - **时段详情**：小时/天明细时间行整行可点击。核心统计和分类占比位于内容顶部，天详情接着展示本地自然日的逐小时趋势（考虑夏令时），底部为同口径模型明细。从时段下钻的模型详情只统计当前时段，且仅天详情下钻时展示当天逐小时趋势。点击模型详情标题中的模型名可展开下拉（无箭头），原地切换同一时段或当前筛选范围内的模型。时段、模型、价格设置以原生 `<dialog>` Top Layer 叠放，保留底层滚动位置和图表；`×` / `Esc` 只关闭当前层，露出下一层或回到主界面，价格设置的「取消」同理。`R` 仅刷新当前顶层的时段或模型详情；下拉打开时，`Esc` 先收起下拉，`R` 不刷新。
 - **应用内更新公告（[releaseNotes.ts](../src/shared/releaseNotes.ts)、[ReleaseNotesDialog.tsx](../src/renderer/components/ReleaseNotesDialog.tsx)）**：内置当版简体中文 Markdown 更新公告，经轻量安全解析（`###` 小节、`- ` 列表、`**加粗**`、`` `行内代码` ``，不使用 `dangerouslySetInnerHTML`）渲染；按 `config.json` 历史配置痕迹与 `preferences.lastSeenVersion` 严格区分全新安装（静默记录当前版本不弹窗）与旧版升级（主面板可见且无其他模态框时自动弹出，托盘小面板与后台静默自启期间不触发）；不保留历史版本列表，顶栏设置菜单不再提供回看入口。
 - **提供方图标**：[ProviderMark.tsx](../src/renderer/components/ProviderMark.tsx) 中 `Antigravity` 1:1 采用 T3 原版实心多色渐变图标（128×128 PNG data URI）。
@@ -37,6 +39,7 @@
 - **快捷切换账号（「设为当前」/「切换」）**：仅支持 Codex 与持有 `cliToken` 的 Antigravity（App / CLI），提供三个切号入口——「账号管理」行内 `设为当前` 弹窗、主面板「限制」页顶部非当前账号胶囊二次确认弹窗、托盘额度小面板行内 `切换` 二次确认条（[ipc.ts](../src/main/ipc.ts) 中 `switchAccount` 校验为 `mainOrTray` 并在托盘切号期间抑制外部 App 重启引发的 `blur` 自动收起）。在 [switchAccount.ts](../src/main/accounts/switchAccount.ts) 均经默认聚焦「取消」的二次确认触发；执行期持有 `limits.exclusiveSwitch` 互斥屏障，先自动加密快照或回写当前激活账号、按需保留 `.bak-usageboard-*` 备份并支持失败回滚，通过 [windowsSwitchProcesses.ts](../src/main/accounts/windowsSwitchProcesses.ts) 精准重启 `OpenAI.Codex`（`ChatGPT.exe` + `app-server`）或 `Antigravity.exe` 进程树（不误杀终端 CLI、`Antigravity IDE` 或 VS Code 下 `agy.exe`）。
 - **历史统计 vs 实时额度解耦**：
   - [usage/service.ts](../src/main/usage/service.ts)：`native` 数据目录（含无凭证历史目录与已隐藏账号目录）**始终参与历史费用与 Token 扫描**，对齐 T3 统计口径；仅被显式关闭的 `manual` 目录跳过历史扫描。
+  - 用量 Worker 在窗口初始化时预热，四家提供方并行扫描，单家同时检查或解析最多 8 个文件，按固定顺序归并。`scan-cache-<provider>.json` 分片冷启动读取一次后常驻内存，仅异步合并写入变动分片，不等待落盘才返回结果；首次升级自动迁移旧 v4 单体缓存。首屏等 UI 偏好就绪后按保存的时间范围请求一次，同一快照和费率下切换范围复用模型清单。
   - [limits/service.ts](../src/main/limits/service.ts)：「限制」页与托盘额度面板严格尊重启用状态；当前账号只探测默认激活槽位，应用内副本在激活期间冻结，切换时再回写以防 refresh token 互挤。
 - **应用内隔离登录（[loginManager.ts](../src/main/accounts/loginManager.ts)）**：
   - 「添加账号 → 提供方」采用自绘深色 `ProviderSelect` 下拉组件，选项与触发器均展示对应 `<ProviderMark />` 品牌图标（按 `Esc` 仅收起下拉而不关闭「账号管理」弹窗）；「浏览器登录」仅返回授权链接、**绝不自动拉起系统浏览器**，前端经主进程 `clipboard.writeText` 自动复制链接并在弹窗内展示只读可点击复制输入框（2 秒 `已复制链接` 提示）与显式 `打开` 按钮。
@@ -52,6 +55,7 @@
 
 ### 2.3 账号页、托盘额度小面板与特殊交互
 - **主面板「账号」页（原「限制」页）顶部对齐账号胶囊栏与额度条**：
+  - 探测并行运行，已识别账号先完成就更新读数或诊断，节流同步到主面板与托盘；全部结束后统一发布时间并保存缓存。
   - 每个提供方标题右侧按两列主栅格同行渲染有序账号胶囊栏（`current` 居最左第 1 列，胶囊 `line-height: 1.4` 完整容纳邮箱下延笔画；下方各窗口额度列严格按同一完整账号列序对齐，缺失项渲染空占位槽），下方 `32px` 额度条内不再重复显示邮箱，仅展示剩余百分比与徽章；非当前可切换的 Codex / Antigravity 胶囊常态无常驻按钮、悬停/聚焦浮现 `切换` 轻提示，点击弹出默认聚焦「取消」的二次确认切号弹窗；存在凭证过期 / 缺少 `agy` CLI / 刷新失败 `issue` 的账号胶囊禁用切号并常驻琥珀色警告图标（刷新中切换为琥珀色旋转 `LoaderCircle`），其列下额度条采用暗琥珀 45° 斜纹警示态与细琥珀内描边（刷新中叠加横向流光动画），悬停/聚焦/点击弹出精简诊断浮层（`cli_missing` 附官方安装页链接 `https://antigravity.google/product/antigravity-cli`，`manual` 过期账号附「账号管理」入口，并提供保焦「重试」按钮）。
 - **Antigravity 额度顺序、窗口命名与自动续期**：
   - Codex 会话窗口标签统一为 `5-Hour`（搭配 `Weekly` / `Monthly`）；[usageLimits.ts](../src/shared/usageLimits.ts) 对 Antigravity 窗口按模型家族优先分组再按时长排序：`Gemini · 5-hour` → `Gemini · Weekly` → `Claude & GPT (shared) · 5-hour` → `Claude & GPT (shared) · Weekly`（其他提供方相对顺序不变）。
@@ -96,6 +100,6 @@
 | 009 | `v0.5.2` | [009-v0.5.2-provider-qualified-models-and-opencode-pricing.md](specs/009-v0.5.2-provider-qualified-models-and-opencode-pricing.md) | 按上游 Provider 拆分模型统计（`<provider>/<model>`）、只读热加载 OpenCode 本地与目录定价、严格渠道隔离计价 |
 | 010 | `v0.5.3` | [010-v0.5.3-ui-refinements.md](specs/010-v0.5.3-ui-refinements.md) | 分类条重排改名（`缓存读取 → 缓存创建 → 输入 → 输出`）、托盘「指哪显哪」悬浮与 `MM月DD日 周XHH:MM`、`账号 (A)` 改名与胶囊行高修复、移除「映射到」并引入每模型唯一的原厂价格预设、OpenCode `opencode.db` v3 目录计价、预设菜单 `560px` 整行量化、托盘 7 天 `周X` 修正与异常胶囊诊断浮层 |
 | 011 | `v0.5.4` | [011-v0.5.4-whats-new-and-pricing-details.md](specs/011-v0.5.4-whats-new-and-pricing-details.md) | 全局统一 models.dev 内置快照与后台热更、峰谷预设图标与同行胶囊开关、Markdown 更新公告、模型详情两列单价表与两阶段刷新、费用总览会话数精简 |
-| 012 | `v0.6.0` | [012-v0.6.0-period-details-and-ui-refinements.md](specs/012-v0.6.0-period-details-and-ui-refinements.md) | 小时/天叠层下钻与逐级返回、模型详情原地切换、模型联想按筛选范围和用量排序、缓存单价纠偏与 `US$` 表头、账号顺序统一、跨版本更新复检、Antigravity 周额度与 5 小时额度联动 |
+| 012 | `v0.6.0` | [012-v0.6.0-period-details-and-ui-refinements.md](specs/012-v0.6.0-period-details-and-ui-refinements.md) | 小时/天叠层下钻与逐级返回、模型切换与价格联想、缓存单价纠偏、账号排序、跨版本更新复检、Antigravity 周额度联动；扫描分片与预热、图表悬浮优化、额度渐进刷新、顶栏刷新联动及字体瘦身 |
 
 > 后续每轮新需求在 `docs/specs/` 下按 `NNN-vX.Y.Z-<slug>.md` 递增新建；合入并完成版本发布后，如改变了全局默认行为，同步更新本页对应条目。

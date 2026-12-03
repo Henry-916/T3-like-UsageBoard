@@ -19,6 +19,14 @@ describe('release notes', () => {
     expect(note?.markdown).toContain('当前范围内的模型优先')
     expect(note?.markdown).toContain('继续检查最新正式版')
     expect(note?.markdown).toContain('Antigravity 周额度耗尽')
+    const optimizations = note?.markdown.split('### 优化')[1]?.split('### 修复')[0]
+    expect(optimizations).toContain('提前预热')
+    expect(optimizations).toContain('并行扫盘')
+    expect(optimizations).toContain('常驻内存，按提供方分片异步落盘')
+    expect(optimizations).toContain('不重绘折线图')
+    expect(optimizations).toContain('账号额度逐步显示')
+    expect(optimizations).toContain('顶栏刷新同时更新用量和额度')
+    expect(optimizations).toContain('内置思源宋体瘦身')
   })
 
   it('never falls back to an older bundled history', () => {
