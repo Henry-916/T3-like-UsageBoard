@@ -114,29 +114,42 @@ it.each([
   expect(blocked?.resetsAt).toBe(resetTime)
 })
 
-it('uses the unexpired CLI file when ACP is missing, falling back to model quotas without inventing cadence', async () => {
-  const readCredential = async (path: string): Promise<unknown> => {
+const userInfoUrl = 'https://www.googleapis.com/oauth2/v2/userinfo'
+const quotaUrls = [
+  'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary',
+  'https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary'
+]
+
+it('reads quota summary using the unexpired CLI credential when ACP is missing', async () => {
+  const readCredential = vi.fn(async (path: string): Promise<unknown> => {
     if (path === 'acp_token.json') throw Object.assign(new Error('missing fixture'), { code: 'ENOENT' })
     return { token: { access_token: 'fake-cli', expiry: '2099-01-01T00:00:00Z' } }
-  }
+  })
   const fetch = vi.fn<typeof globalThis.fetch>(async (input, init) => {
     expect(new Headers(init?.headers).get('authorization')).toBe('Bearer fake-cli')
-    if (String(input).endsWith(':retrieveUserQuotaSummary')) return Response.json({})
-    if (String(input) === 'https://www.googleapis.com/oauth2/v2/userinfo') return new Response(null, { status: 403 })
-    expect(String(input)).toMatch(/^https:\/\/(?:daily-)?cloudcode-pa\.googleapis\.com\/v1internal:fetchAvailableModels$/)
-    return Response.json({ models: {
-      'gemini-a': { quotaInfo: { remainingFraction: 0.5 } },
-      'gemini-b': { quotaInfo: { remainingFraction: 0.25 }, weeklyQuotaInfo: { remainingFraction: 1 } }
-    } })
+    if (String(input) === userInfoUrl) return new Response(null, { status: 403 })
+    return Response.json({ buckets: [{ bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.25 }] })
   })
   expect(await probeAntigravity(account, { readCredential, fetch, signal: new AbortController().signal })).toEqual({
     kind: 'ok',
     fingerprint: createHash('sha256').update('antigravity-cli\0fake-cli').digest('hex'),
     windows: [
-      { id: 'gemini-quota', label: 'Gemini · Reported quota', kind: 'other', usedPercent: 75, modelIds: ['gemini-a', 'gemini-b'] },
-      { id: 'gemini-weekly', label: 'Gemini · Weekly', kind: 'weekly', usedPercent: 0, windowDurationMins: 10080, modelIds: ['gemini-b'] }
+      { id: 'gemini-weekly', label: 'Gemini · Weekly', kind: 'weekly', usedPercent: 75, windowDurationMins: 10080 }
     ]
   })
+  expect(readCredential.mock.calls).toEqual([['acp_token.json'], ['antigravity-oauth-token']])
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([userInfoUrl, ...quotaUrls])
+})
+
+it.each([200, 503])('returns failed without model quota fallback for an unusable summary (HTTP %i)', async (status) => {
+  const fetch = vi.fn<typeof globalThis.fetch>(async input => {
+    if (String(input) === userInfoUrl) return Response.json({})
+    return status === 200 ? Response.json({}) : new Response(null, { status })
+  })
+  expect(await probeAntigravity(account, {
+    fetch, readCredential: async () => 'fake-cli', signal: new AbortController().signal
+  })).toEqual({ kind: 'failed' })
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([userInfoUrl, ...quotaUrls])
 })
 
 it('bounds userinfo independently and keeps successful windows with a stable credential fingerprint', async () => {
@@ -267,11 +280,15 @@ it('retries quotas with new access after all 401s but not mixed endpoint failure
   const renewCliToken = vi.fn(async () => ({ kind: 'ok', token: renewed } as const))
   const probe = createAntigravityProbe({ resolveCli: async () => 'synthetic-agy', renewCliToken })
   const readCredential = async () => ({ ...cliFixture, token: { ...cliFixture.token, expiry: validUntil } })
-  expect(await probe(cliAccount, { ...cliContext((_token, url) => url.includes('daily-') ? 403 : 401), readCredential }))
-    .toEqual({ kind: 'failed' })
+  const mixed = cliContext((_token, url) => url.includes('daily-') ? 403 : 401)
+  expect(await probe(cliAccount, { ...mixed, readCredential })).toEqual({ kind: 'failed' })
+  const businessRequests = [userInfoUrl, ...quotaUrls.toReversed()]
+  expect(mixed.fetch.mock.calls.map(([url]) => url)).toEqual(businessRequests)
   expect(renewCliToken).not.toHaveBeenCalled()
-  expect(await probe(cliAccount, { ...cliContext(token => token === 'Bearer synthetic-new' ? 200 : 401), readCredential }))
+  const unauthorized = cliContext(token => token === 'Bearer synthetic-new' ? 200 : 401)
+  expect(await probe(cliAccount, { ...unauthorized, readCredential }))
     .toMatchObject({ kind: 'ok' })
+  expect(unauthorized.fetch.mock.calls.map(([url]) => url)).toEqual([...businessRequests, ...businessRequests])
   expect(renewCliToken).toHaveBeenCalledTimes(1)
 })
 

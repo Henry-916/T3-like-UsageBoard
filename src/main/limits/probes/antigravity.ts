@@ -33,11 +33,6 @@ const summary = z.object({
   groups: z.array(z.object({ displayName: z.string().optional(), buckets: z.array(bucket).optional() })).optional(),
   buckets: z.array(bucket).optional()
 })
-const models = z.object({
-  models: z.record(z.string(), z.object({
-    modelProvider: z.string().optional(), quotaInfo: quota.optional(), weeklyQuotaInfo: quota.optional()
-  }))
-})
 
 function makeWindow(
   id: string, label: string, reading: z.infer<typeof quota>, kind: LimitWindow['kind'],
@@ -92,27 +87,6 @@ function summaryWindows(body: unknown, requestedAt: number): LimitWindow[] {
       : { remainingFraction: fraction > 0 ? fraction : 1 }
     const window = makeWindow(id, label, quota, 'session', 300)
     if (window) windows.set(id, window)
-  }
-  return [...windows.values()]
-}
-
-function modelWindows(body: unknown): LimitWindow[] {
-  const windows = new Map<string, LimitWindow>()
-  for (const [id, model] of Object.entries(models.parse(body).models)) {
-    const family = model.modelProvider === 'MODEL_PROVIDER_GOOGLE' || id.startsWith('gemini-') ? 'Gemini'
-      : model.modelProvider === 'MODEL_PROVIDER_ANTHROPIC' || id.startsWith('claude-') ? 'Claude'
-      : model.modelProvider === 'MODEL_PROVIDER_OPENAI' || id.startsWith('gpt-') ? 'GPT' : undefined
-    if (!family) continue
-    for (const [suffix, reading] of [['quota', model.quotaInfo], ['weekly', model.weeklyQuotaInfo]] as const) {
-      if (!reading) continue
-      const weekly = suffix === 'weekly'
-      const window = makeWindow(`${family.toLowerCase()}-${suffix}`, `${family} · ${weekly ? 'Weekly' : 'Reported quota'}`,
-        reading, weekly ? 'weekly' : 'other', weekly ? 10080 : undefined)
-      if (!window) continue
-      const previous = windows.get(window.id)
-      const mostUsed = !previous || window.usedPercent > previous.usedPercent ? window : previous
-      windows.set(window.id, { ...mostUsed, modelIds: [...(previous?.modelIds ?? []), id] })
-    }
   }
   return [...windows.values()]
 }
@@ -351,32 +325,25 @@ async function queryQuota(
   try {
     const endpoints = method === 'oauth-business' ? [production, daily] : [daily, production]
     let allUnauthorized = true
-    const fetchWindows = async (
-      operation: 'retrieveUserQuotaSummary' | 'fetchAvailableModels',
-      parse: (body: unknown, requestedAt: number) => LimitWindow[]
-    ): Promise<LimitWindow[]> => {
-      const results = await Promise.all(endpoints.map(async endpoint => {
-        try {
-          const requestedAt = Date.now()
-          const body = await request(`${endpoint}/v1internal:${operation}`, {
-            method: 'POST',
-            headers: { ...headers, 'User-Agent': userAgent, 'Content-Type': 'application/json' },
-            body: JSON.stringify(project ? { project } : {})
-          })
-          allUnauthorized = false
-          return parse(body, requestedAt)
-        } catch (error) {
-          if (!(error instanceof AntigravityHttpError && error.status === 401)) allUnauthorized = false
-          return []
-        }
-      }))
-      ctx.signal.throwIfAborted()
-      const merged = new Map<string, LimitWindow>()
-      for (const window of results.flat()) if (!merged.has(window.id)) merged.set(window.id, window)
-      return [...merged.values()]
-    }
-    let windows = await fetchWindows('retrieveUserQuotaSummary', summaryWindows)
-    if (!windows.length) windows = await fetchWindows('fetchAvailableModels', modelWindows)
+    const results = await Promise.all(endpoints.map(async endpoint => {
+      try {
+        const requestedAt = Date.now()
+        const body = await request(`${endpoint}/v1internal:retrieveUserQuotaSummary`, {
+          method: 'POST',
+          headers: { ...headers, 'User-Agent': userAgent, 'Content-Type': 'application/json' },
+          body: JSON.stringify(project ? { project } : {})
+        })
+        allUnauthorized = false
+        return summaryWindows(body, requestedAt)
+      } catch (error) {
+        if (!(error instanceof AntigravityHttpError && error.status === 401)) allUnauthorized = false
+        return []
+      }
+    }))
+    ctx.signal.throwIfAborted()
+    const merged = new Map<string, LimitWindow>()
+    for (const window of results.flat()) if (!merged.has(window.id)) merged.set(window.id, window)
+    const windows = [...merged.values()]
     const identity = await fingerprint
     ctx.signal.throwIfAborted()
     if (!windows.length) return allUnauthorized ? { kind: 'unauthorized' } : { kind: 'failed' }
