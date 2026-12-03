@@ -1,6 +1,7 @@
 import { isValidElement, type ReactElement, type ReactNode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { filterPricePresets, filterModelCandidates, parseRows, applyPresetToRow, PriceOverridesDialog } from '../src/renderer/components/PriceOverridesDialog'
+import { UsageDialog } from '../src/renderer/components/UsageDialog'
 import type { PricePreset, PricingSettings } from '../src/shared/types'
 
 // No DOM environment is installed; run the component's callbacks and commit
@@ -1294,14 +1295,17 @@ describe('PriceOverridesDialog model picker', () => {
     expect(modelInput(nodes).props.value).toBe('aaa/first')
   })
 
-  it('closes the dialog from the cancel button', async () => {
+  it.each([false, true])('routes Cancel to Back when opened from a model (%s), otherwise to Close', async (stacked) => {
     mockApi(Promise.resolve(presets), { priceOverrides: {} })
     render()
     await Promise.resolve()
     const onClose = vi.fn()
-    const nodes = render(undefined, { onClose })
+    const onBack = stacked ? vi.fn() : undefined
+    const nodes = render(undefined, { onClose, onBack })
+    expect(nodes.find(({ type }) => type === UsageDialog)!.props).toMatchObject({ onClose, onBack, stacked })
     nodes.find(({ type, props }) => type === 'button' && props.children === '取消')!
       .props.onClick!({ currentTarget: {} as HTMLButtonElement })
-    expect(onClose).toHaveBeenCalledOnce()
+    expect(onClose).toHaveBeenCalledTimes(stacked ? 0 : 1)
+    if (onBack) expect(onBack).toHaveBeenCalledOnce()
   })
 })

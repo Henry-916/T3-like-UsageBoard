@@ -6,6 +6,7 @@ import {
   dayHourlyQuery, localDayStart, periodTitle, UsagePeriodDialog
 } from '../src/renderer/components/UsagePeriodDialog'
 import { UsageModelDialog } from '../src/renderer/components/UsageModelDialog'
+import { ModelSwitcher, modelSwitcherItems } from '../src/renderer/components/ModelSwitcher'
 import { buildUsageChartColumns, UsageProviderChart } from '../src/renderer/components/UsageProviderChart'
 import { useUsageData } from '../src/renderer/hooks/useUsageData'
 import { aggregateUsage } from '../src/main/usage/aggregation'
@@ -51,6 +52,10 @@ vi.mock('react', async (importOriginal) => ({
   useEffect: (effect: () => void, deps: readonly unknown[]) => queueEffect(effects, effect, deps),
   useLayoutEffect: (effect: () => void, deps: readonly unknown[]) => queueEffect(layoutEffects, effect, deps)
 }))
+vi.mock('react-dom', async (importOriginal) => ({
+  ...await importOriginal<typeof import('react-dom')>(),
+  createPortal: (children: ReactNode) => children
+}))
 
 let cursor = 0
 const slots: unknown[] = []
@@ -67,11 +72,17 @@ function depsChanged(previous: readonly unknown[], next: readonly unknown[]) {
   return next.length !== previous.length || next.some((dep, index) => !Object.is(dep, previous[index]))
 }
 
-function queueEffect(queue: (() => void)[], effect: () => void, deps: readonly unknown[]) {
-  const slot = useSlot(() => ({ deps: undefined as readonly unknown[] | undefined }))
+function queueEffect(queue: (() => void)[], effect: () => void | (() => void), deps: readonly unknown[]) {
+  const slot = useSlot(() => ({
+    deps: undefined as readonly unknown[] | undefined,
+    cleanup: undefined as void | (() => void)
+  }))
   if (!slot.deps || depsChanged(slot.deps, deps)) {
     slot.deps = deps
-    queue.push(effect)
+    queue.push(() => {
+      slot.cleanup?.()
+      slot.cleanup = effect()
+    })
   }
 }
 
@@ -90,15 +101,21 @@ type TestProps = {
   buckets?: readonly UsageBucket[]
   query?: UsageSummaryInput
   metric?: string
+  ref?: { current: unknown }
   onBack?: () => void
   onClose?: () => void
   onClick?: () => void
+  onKeyDown?: (event: { key: string; preventDefault: () => void; stopPropagation: () => void }) => void
   onRefresh?: () => Promise<void> | void
   onSelectModel?: (model: unknown) => void
   onCancel?: (event: { preventDefault: () => void }) => void
   'aria-label'?: string
   'aria-haspopup'?: string
   'aria-busy'?: boolean
+  'aria-expanded'?: boolean
+  'aria-selected'?: boolean
+  'data-active'?: boolean
+  role?: string
 }
 
 function elements(node: ReactNode): ReactElement<TestProps>[] {
@@ -146,7 +163,10 @@ function stubWindow(getSummary?: (query: UsageSummaryInput, refresh?: boolean) =
     addEventListener: vi.fn((type: string, listener: (event: KeyboardEvent) => void) => {
       if (type === 'keydown') listeners.push(listener)
     }),
-    removeEventListener: vi.fn()
+    removeEventListener: vi.fn((type: string, listener: (event: KeyboardEvent) => void) => {
+      const index = listeners.indexOf(listener)
+      if (type === 'keydown' && index >= 0) listeners.splice(index, 1)
+    })
   }
   vi.stubGlobal('window', windowStub)
   vi.stubGlobal('HTMLElement', class {})
@@ -335,7 +355,7 @@ describe('UsagePeriodDialog day detail', () => {
       bucket({ day: '2026-11-28', hourStart: '2026-11-28T05:00:00.000Z', provider: 'claude' })
     ])
     const getSummary = vi.fn().mockResolvedValue(daySummary)
-    stubWindow(getSummary)
+    const { listeners } = stubWindow(getSummary)
     const props = {
       period, summary: data, query: dayQuery, metric: 'cost' as const,
       hiddenProviders: new Set<UsageProviderKind>(['claude']), onRefresh: vi.fn().mockResolvedValue(undefined),
@@ -359,12 +379,39 @@ describe('UsagePeriodDialog day detail', () => {
     expect(nodes.filter(({ type }) => type === 'h3').map(({ props }) => props.children))
       .toContain('每小时费用')
     expect(nodes.some(({ type, props }) => type === 'h3' && props.children === '模型明细')).toBe(true)
-    const order = nodes.map((node) => {
-      if (node.type === 'h3' && node.props.children === '每小时费用') return 'chart'
-      if (node.type === 'dl' && node.props.className === 'model-stats') return 'stats'
-      return ''
-    })
-    expect(order.indexOf('chart')).toBeLessThan(order.indexOf('stats'))
+    const stats = byClass(nodes, 'model-stats')!
+    const shares = byClass(nodes, 'model-share-grid')!
+    expect(stats).toBeDefined()
+    expect(shares).toBeDefined()
+    expect(nodes.indexOf(stats)).toBeLessThan(nodes.indexOf(shares))
+    expect(nodes.indexOf(shares)).toBeLessThan(nodes.indexOf(chart))
+
+    const refresh = elements(byType(nodes, UsageDialog)!.props.headerActions)
+      .find(({ props }) => props['aria-label'] === '刷新用量')!
+    refresh.props.onClick!()
+    await Promise.resolve()
+    listeners[0]!({ key: 'r', preventDefault: vi.fn() } as unknown as KeyboardEvent)
+    expect(props.onRefresh).toHaveBeenCalledTimes(2)
+  })
+
+  it('removes the R listener while covered and keeps its day snapshot', async () => {
+    const getSummary = vi.fn().mockResolvedValue(data)
+    const { listeners } = stubWindow(getSummary)
+    const props = {
+      period, summary: data, query: dayQuery, metric: 'cost' as const,
+      hiddenProviders: new Set<UsageProviderKind>(), onRefresh: vi.fn(),
+      onSelectModel: vi.fn(), onClose: vi.fn()
+    }
+    renderView(() => UsagePeriodDialog(props))
+    expect(listeners).toHaveLength(1)
+    await Promise.resolve()
+    const covered = renderView(() => UsagePeriodDialog({ ...props, active: false }))
+    expect(listeners).toHaveLength(0)
+    expect(byType(covered, UsageProviderChart)).toBeDefined()
+    const returned = renderView(() => UsagePeriodDialog(props))
+    expect(listeners).toHaveLength(1)
+    expect(byClass(returned, 'skeleton-chart')).toBeUndefined()
+    expect(getSummary).toHaveBeenCalledOnce()
   })
 
   it('re-queries the day when the parent summary identity changes', async () => {
@@ -407,11 +454,41 @@ describe('UsageDialog layered close', () => {
     expect(onClose).toHaveBeenCalledTimes(2)
   })
 
-  it('ignores Escape while busy', () => {
+  it('opens natively and sends Escape or Back to the parent, but X to close', () => {
     const onClose = vi.fn()
-    const nodes = renderView(() => UsageDialog({ title: '模型', onClose, busy: true, children: body }))
+    const onBack = vi.fn()
+    const showModal = vi.fn()
+    const nodes = renderView(() => {
+      const view = UsageDialog({ title: '模型', onClose, onBack, stacked: true, children: body })
+      byType(elements(view), 'dialog')!.props.ref!.current = { showModal }
+      return view
+    })
+    expect(showModal).toHaveBeenCalledOnce()
+    expect(byClass(nodes, 'dialog-stacked')).toBeDefined()
+    const back = byClass(nodes, 'dialog-back')!
+    const close = byClass(nodes, 'dialog-close')!
+    expect(back.props['aria-label']).toBe('返回上一层')
+    expect(back.props.title).toBe('返回 (Esc)')
+    expect(close.props.title).toBe('关闭')
+    const preventDefault = vi.fn()
+    byType(nodes, 'dialog')!.props.onCancel!({ preventDefault })
+    back.props.onClick!()
+    expect(preventDefault).toHaveBeenCalledOnce()
+    expect(onBack).toHaveBeenCalledTimes(2)
+    expect(onClose).not.toHaveBeenCalled()
+    close.props.onClick!()
+    expect(onClose).toHaveBeenCalledOnce()
+  })
+
+  it('ignores Escape and disables Back and X while busy', () => {
+    const onClose = vi.fn()
+    const onBack = vi.fn()
+    const nodes = renderView(() => UsageDialog({ title: '模型', onClose, onBack, busy: true, children: body }))
     byType(nodes, 'dialog')!.props.onCancel!({ preventDefault: vi.fn() })
     expect(onClose).not.toHaveBeenCalled()
+    expect(onBack).not.toHaveBeenCalled()
+    expect(byClass(nodes, 'dialog-back')!.props.disabled).toBe(true)
+    expect(byClass(nodes, 'dialog-close')!.props.disabled).toBe(true)
   })
 })
 
@@ -509,6 +586,49 @@ describe('model detail period scoping', () => {
     await Promise.resolve()
     nodes = renderView(() => UsageModelDialog(refreshed))
     expect(byType(nodes, UsageProviderChart)).toBeTruthy()
+  })
+})
+
+describe('model switcher interaction', () => {
+  it('wraps keyboard navigation, closes only the menu on Escape, and selects an option in place', () => {
+    const model = { provider: 'codex' as const, model: 'gpt-5' }
+    const items = modelSwitcherItems([bucket(), bucket({ model: 'other', costUsd: 0.5 })], 'cost')
+    const onSelect = vi.fn()
+    const onOpenChange = vi.fn()
+    const focus = vi.fn()
+    const host = {}
+    const triggerRef = { closest: () => host, focus }
+    const mount = () => renderView(() => {
+      const view = ModelSwitcher({ model, items, metric: 'cost', onSelect, onOpenChange })
+      byClass(elements(view), 'model-switcher-trigger')!.props.ref!.current = triggerRef
+      return view
+    })
+    const key = (key: string) => ({ key, preventDefault: vi.fn(), stopPropagation: vi.fn() })
+    const first = mount()
+    byClass(first, 'model-switcher-trigger')!.props.onKeyDown!(key('ArrowDown'))
+    const opened = mount()
+    expect(byClass(opened, 'model-switcher-trigger')!.props['aria-expanded']).toBe(true)
+    expect(opened.filter(({ props }) => props.role === 'option').map(({ props }) => props['aria-selected']))
+      .toEqual([true, false])
+    byClass(opened, 'model-switcher-menu')!.props.onKeyDown!(key('ArrowUp'))
+    const wrapped = mount()
+    expect(wrapped.filter(({ props }) => props.role === 'option').map(({ props }) => props['data-active']))
+      .toEqual([false, true])
+    const escape = key('Escape')
+    byClass(wrapped, 'model-switcher-menu')!.props.onKeyDown!(escape)
+    expect(escape.preventDefault).toHaveBeenCalledOnce()
+    expect(escape.stopPropagation).toHaveBeenCalledOnce()
+    expect(onOpenChange).toHaveBeenLastCalledWith(false)
+    expect(onSelect).not.toHaveBeenCalled()
+    expect(focus).toHaveBeenCalledOnce()
+
+    const closed = mount()
+    byClass(closed, 'model-switcher-trigger')!.props.onClick!()
+    // Native Enter on the focused option and a mouse click use the same button action.
+    mount().filter(({ props }) => props.role === 'option')[1]!.props.onClick!()
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith({ provider: 'codex', model: 'other' })
+    expect(onOpenChange).toHaveBeenLastCalledWith(false)
+    expect(focus).toHaveBeenCalledTimes(2)
   })
 })
 

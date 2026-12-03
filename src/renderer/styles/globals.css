@@ -278,6 +278,18 @@ button:disabled { cursor: default; }
 .usage-dialog.wide-dialog { width: min(896px, calc(100% - 48px)); }
 .usage-dialog:modal { overscroll-behavior: contain; }
 .usage-dialog::backdrop { background: rgb(0 0 0 / 65%); overflow: hidden; overscroll-behavior: contain; }
+/* Child layers (model over period, prices over model) keep the panel beneath
+   readable as context instead of blacking the whole window out again. */
+.usage-dialog.dialog-stacked { box-shadow: 0 30px 90px #000c; }
+.usage-dialog.dialog-stacked::backdrop { background: rgb(0 0 0 / 38%); }
+/* The prices editor is wider and usually taller than the model panel under it,
+   so in a tight window it would erase that layer. Inset the top card just enough
+   to outline the parent; regular-size windows keep the original 896px frame and
+   the form still scrolls its body instead of clipping the footer. */
+@media (max-width: 900px), (max-height: 700px) {
+  .usage-dialog.dialog-stacked:has(.price-dialog-body) { max-width: calc(100% - 112px); }
+  .usage-dialog.dialog-stacked:has(.price-dialog-body) .dialog-form { max-height: calc(100dvh - 122px); }
+}
 .dialog-frame, .dialog-form { display: flex; min-height: 0; flex-direction: column; }
 .dialog-frame { max-height: calc(100dvh - 50px); }
 .dialog-header {
@@ -287,6 +299,8 @@ button:disabled { cursor: default; }
   flex: none;
 }
 .dialog-title-row { display: flex; align-items: center; gap: 6px; }
+/* The back button (30px) plus the title gap (6px) shifts the subtitle to the title text. */
+.dialog-title-row:has(.dialog-back) + p { margin-inline-start: 36px; }
 .dialog-header h2 { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 18px; font-weight: 600; overflow-wrap: anywhere; }
 .dialog-header p { margin-top: 5px; color: var(--color-subtle); font-size: 12px; }
 .dialog-header-actions { position: absolute; top: 14px; right: 14px; display: flex; align-items: center; gap: 2px; }
@@ -339,6 +353,76 @@ button:disabled { cursor: default; }
 .model-price-table + .model-price-extra { margin-top: 2px; padding-top: 4px; border-top: 1px solid var(--color-row-divider); }
 .model-price-extra { color: #c4c4ca; }
 .model-price-custom { color: var(--color-ink); }
+/* Model dialog title switcher: the heading text itself is the listbox trigger. */
+.model-switcher-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin: -4px;
+  padding: 4px;
+  border-radius: 6px;
+  color: inherit;
+  font: inherit;
+  line-height: inherit;
+  text-align: start;
+}
+.model-switcher-trigger:hover { background: var(--hover); }
+.model-switcher-trigger[aria-expanded="true"] { background: var(--control-active); }
+.model-switcher-trigger > svg:last-child { flex: none; color: var(--color-subtle); }
+.model-switcher-trigger:is(:hover, [aria-expanded="true"]) > svg:last-child { color: var(--color-ink); }
+.model-switcher-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-switcher-menu {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: 4px;
+  border: 1px solid #282828;
+  border-radius: 8px;
+  background: #111111;
+  color: var(--color-ink);
+  box-shadow: 0 20px 50px rgb(0 0 0 / 0.88);
+  flex-direction: column;
+  overflow: hidden;
+}
+.model-switcher-menu:popover-open { display: flex; }
+.model-switcher-list {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.model-switcher-option {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) 14px auto;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  flex: none;
+  padding: 0 8px;
+  border-radius: 5px;
+  text-align: start;
+}
+.model-switcher-option:is(:hover, [data-active="true"]) { background: var(--control-active); }
+.model-switcher-option .model-switcher-name { font-size: 12px; font-weight: 400; }
+.model-switcher-check {
+  display: inline-flex;
+  width: 14px;
+  height: 14px;
+  align-items: center;
+  justify-content: center;
+  color: var(--color-ink);
+}
+.model-switcher-value {
+  color: var(--color-subtle);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.model-switcher-option[aria-selected="true"] .model-switcher-value { color: #c4c4ca; }
 .model-share-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; }
 .dialog-footer {
   display: flex;
@@ -789,7 +873,7 @@ button:disabled { cursor: default; }
   .titlebar .segmented button { padding-inline: 4px; }
 }
 @media (prefers-reduced-motion: no-preference) {
-  .icon-button, .action-button { transition: color .14s ease-out, background-color .14s ease-out; }
+  .icon-button, .action-button, .model-switcher-trigger { transition: color .14s ease-out, background-color .14s ease-out; }
   .usage-dialog[open] { animation: dialog-in .16s cubic-bezier(.22, 1, .36, 1); }
   @keyframes dialog-in { from { opacity: 0; transform: translateY(5px) scale(.99); } }
 }

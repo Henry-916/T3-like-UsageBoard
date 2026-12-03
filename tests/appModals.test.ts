@@ -6,6 +6,11 @@ import { UsageModelDialog } from '../src/renderer/components/UsageModelDialog'
 import { UsagePeriodDialog } from '../src/renderer/components/UsagePeriodDialog'
 import { EMPTY_TOTALS, type UsageSummary } from '../src/shared/types'
 
+vi.mock('react', async (importOriginal) => ({
+  ...await importOriginal<typeof import('react')>(),
+  useRef: <T,>(current: T) => ({ current })
+}))
+
 function elements(node: ReactNode): ReactElement<any>[] {
   if (Array.isArray(node)) return node.flatMap(elements)
   if (!isValidElement(node)) return []
@@ -46,16 +51,23 @@ function render(modal: AppModal | null, onModal = vi.fn(), reprice = vi.fn().moc
 describe('app modal stack', () => {
   it('opens a model from the period with its period context', () => {
     const { nodes, onModal } = render({ kind: 'period', period })
+    expect(byType(nodes, UsagePeriodDialog)!.props.active).toBe(true)
     byType(nodes, UsagePeriodDialog)!.props.onSelectModel(model)
     expect(onModal).toHaveBeenCalledWith({ kind: 'model', model, fromPeriod: period })
   })
 
-  it('returns from a period-scoped model to the period on close', () => {
+  it('keeps the period underneath its model and distinguishes back from close', () => {
     const scopedModel = { kind: 'model' as const, model, fromPeriod: period }
     const { nodes, onModal } = render(scopedModel)
     const dialog = byType(nodes, UsageModelDialog)!
-    dialog.props.onClose()
+    expect(nodes[1]!.type).toBe(UsagePeriodDialog)
+    expect(nodes[2]!.type).toBe(UsageModelDialog)
+    expect(byType(nodes, UsagePeriodDialog)!.props).toMatchObject({ period, active: false })
+    expect(dialog.props).toMatchObject({ period, active: true })
+    dialog.props.onBack()
     expect(onModal).toHaveBeenLastCalledWith({ kind: 'period', period })
+    dialog.props.onClose()
+    expect(onModal).toHaveBeenLastCalledWith(null)
     dialog.props.onPrice()
     expect(onModal).toHaveBeenLastCalledWith({ kind: 'prices', model: 'gpt-5', returnTo: scopedModel })
   })
@@ -63,13 +75,23 @@ describe('app modal stack', () => {
   it('closes a model opened directly from the main table', () => {
     const { nodes, onModal } = render({ kind: 'model', model })
     const dialog = byType(nodes, UsageModelDialog)!
+    expect(dialog.props.onBack).toBeUndefined()
+    expect(byType(nodes, UsagePeriodDialog)).toBeUndefined()
     dialog.props.onClose()
     expect(onModal).toHaveBeenCalledWith(null)
     dialog.props.onPrice()
     expect(onModal).toHaveBeenLastCalledWith({ kind: 'prices', model: 'gpt-5', returnTo: { kind: 'model', model } })
   })
 
-  it('returns from prices to the model on close, cancel or save', async () => {
+  it.each([undefined, period])('switches models in place without losing period context (%j)', (fromPeriod) => {
+    const scopedModel = { kind: 'model' as const, model, ...(fromPeriod ? { fromPeriod } : {}) }
+    const next = { provider: 'claude', model: 'claude-sonnet' }
+    const { nodes, onModal } = render(scopedModel)
+    byType(nodes, UsageModelDialog)!.props.onSelectModel(next)
+    expect(onModal).toHaveBeenCalledWith({ ...scopedModel, model: next })
+  })
+
+  it('keeps period and model underneath prices; back and save restore the model, X clears the stack', async () => {
     const scopedModel = { kind: 'model' as const, model, fromPeriod: period }
     const order: string[] = []
     const onModal = vi.fn(() => { order.push('modal') })
@@ -77,8 +99,20 @@ describe('app modal stack', () => {
     const { nodes } = render({ kind: 'prices', model: 'gpt-5', returnTo: scopedModel }, onModal, reprice)
     const dialog = byType(nodes, PriceOverridesDialog)!
 
-    dialog.props.onClose()
+    expect(nodes.slice(1).map(({ type }) => type)).toEqual([UsagePeriodDialog, UsageModelDialog, PriceOverridesDialog])
+    expect(byType(nodes, UsagePeriodDialog)!.props).toMatchObject({ period, active: false })
+    expect(byType(nodes, UsageModelDialog)!.props).toMatchObject({ model, period, active: false })
+    dialog.props.onBack()
     expect(onModal).toHaveBeenLastCalledWith(scopedModel)
+    const nativeCloseOrder: string[] = []
+    nodes[0]!.props.ref.current = {
+      querySelectorAll: () => ['period', 'model', 'prices'].map((name) => ({
+        close: () => nativeCloseOrder.push(name)
+      }))
+    }
+    dialog.props.onClose()
+    expect(onModal).toHaveBeenLastCalledWith(null)
+    expect(nativeCloseOrder).toEqual(['prices', 'model', 'period'])
 
     order.length = 0
     await dialog.props.onSaved()
@@ -92,6 +126,8 @@ describe('app modal stack', () => {
     const reprice = vi.fn(async () => { order.push('reprice') })
     const { nodes } = render({ kind: 'prices' }, onModal, reprice)
     const dialog = byType(nodes, PriceOverridesDialog)!
+    expect(dialog.props.onBack).toBeUndefined()
+    expect(nodes.slice(1).map(({ type }) => type)).toEqual([PriceOverridesDialog])
 
     dialog.props.onClose()
     expect(onModal).toHaveBeenCalledWith(null)

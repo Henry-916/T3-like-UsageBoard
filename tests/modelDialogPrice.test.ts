@@ -1,8 +1,9 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, it, vi } from 'vitest'
+import { modelSwitcherItems } from '../src/renderer/components/ModelSwitcher'
 import { UsageModelDialog } from '../src/renderer/components/UsageModelDialog'
-import { EMPTY_TOTALS, type UsageProviderKind } from '../src/shared/types'
+import { EMPTY_TOTALS, type UsageBucket, type UsageProviderKind } from '../src/shared/types'
 
 vi.mock('../src/renderer/components/UsageDialog', () => ({
   UsageDialog: ({ title, subtitle, children, headerActions }: any) =>
@@ -137,4 +138,78 @@ it('shows a dash for cache rates a price does not declare', () => {
   expect(html).toContain('缓存读取')
   expect(html).toContain('缓存创建')
   expect(html.match(/>—</g)).toHaveLength(2)
+})
+
+function fill(model: string, costUsd: number, tokens: number, patch: Partial<UsageBucket> = {}): UsageBucket {
+  return {
+    day: '2026-11-24', provider: 'opencode', model, costUsd, cacheSavingsUsd: 0, costSource: 'modelPriced',
+    totals: { ...EMPTY_TOTALS, uncachedInputTokens: tokens }, unpricedRecords: 0, records: 1, sessions: 1,
+    categoryCostUsd: { input: costUsd, cacheRead: 0, cacheWrite: 0, output: 0 },
+    ...patch
+  }
+}
+
+const unpriced: Partial<UsageBucket> = {
+  costUsd: 0, costSource: 'unpriced', unpricedRecords: 1, categoryCostUsd: undefined
+}
+
+it('orders title switcher candidates exactly like the model table and keeps their figures', () => {
+  const buckets = [
+    fill('alpha', 2, 1000),
+    fill('bravo', 5, 100),
+    fill('charlie', 0, 800, unpriced),
+    fill('delta', 5, 900)
+  ]
+  const byCost = modelSwitcherItems(buckets, 'cost')
+  expect(byCost.map(({ model }) => model)).toEqual(['delta', 'bravo', 'alpha', 'charlie'])
+  expect(byCost[0]!.values.costUsd).toBe(5)
+  expect(byCost.at(-1)!.values.costUnknown).toBe(true)
+  // Two unpriced models both read US$0, so token volume decides their order.
+  const withEcho = modelSwitcherItems([...buckets, fill('echo', 0, 2000, unpriced)], 'cost')
+  expect(withEcho.slice(-2).map(({ model }) => model)).toEqual(['echo', 'charlie'])
+  expect(modelSwitcherItems(buckets, 'tokens').map(({ model }) => model))
+    .toEqual(['alpha', 'delta', 'charlie', 'bravo'])
+})
+
+it('switches models from the title trigger with the price note outside it', () => {
+  const html = renderToStaticMarkup(createElement(UsageModelDialog, {
+    model: { provider: 'opencode', model: 'alpha' },
+    buckets: [fill('alpha', 3, 300), fill('bravo', 1, 100)],
+    query: { sinceDay: '2026-11-01', untilDay: '2026-11-24', timeZone: 'Asia/Shanghai' },
+    metric: 'cost',
+    hiddenProviders: new Set<UsageProviderKind>(),
+    price: { inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 2 },
+    onRefresh: async () => undefined,
+    onPrice: () => undefined, onSelectModel: () => undefined, onClose: () => undefined
+  }))
+  expect(html).toContain('class="model-switcher-trigger"')
+  expect(html).toContain('aria-haspopup="listbox"')
+  expect(html).toContain('aria-expanded="false"')
+  const triggerEnd = html.indexOf('</button>')
+  expect(html.indexOf('alpha')).toBeLessThan(triggerEnd)
+  // The `?` price note stays outside the trigger so it never opens the menu.
+  expect(html.slice(0, triggerEnd)).not.toContain('查看生效单价')
+  expect(html.indexOf('查看生效单价')).toBeGreaterThan(triggerEnd)
+})
+
+it('keeps the static title with a single candidate or without a switch handler', () => {
+  const base = {
+    query: { sinceDay: '2026-11-01', untilDay: '2026-11-24', timeZone: 'Asia/Shanghai' },
+    metric: 'cost' as const,
+    hiddenProviders: new Set<UsageProviderKind>(),
+    onRefresh: async () => undefined,
+    onPrice: () => undefined, onClose: () => undefined
+  }
+  const single = renderToStaticMarkup(createElement(UsageModelDialog, {
+    ...base, model: { provider: 'opencode', model: 'alpha' },
+    buckets: [fill('alpha', 3, 300)], onSelectModel: () => undefined
+  }))
+  expect(single).not.toContain('model-switcher-trigger')
+  expect(single).toContain('alpha')
+
+  const noHandler = renderToStaticMarkup(createElement(UsageModelDialog, {
+    ...base, model: { provider: 'opencode', model: 'alpha' },
+    buckets: [fill('alpha', 3, 300), fill('bravo', 1, 100)]
+  }))
+  expect(noHandler).not.toContain('model-switcher-trigger')
 })

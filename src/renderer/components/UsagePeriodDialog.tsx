@@ -138,12 +138,13 @@ export function selectPeriodBuckets(buckets: readonly UsageBucket[], period: Usa
     : buckets.filter((bucket) => bucket.day === period.day)
 }
 
-export function UsagePeriodDialog({ period, summary, query, metric, hiddenProviders, onRefresh, onSelectModel, onClose }: {
+export function UsagePeriodDialog({ period, summary, query, metric, hiddenProviders, active = true, onRefresh, onSelectModel, onClose }: {
   period: UsagePeriod
   summary: UsageSummary
   query: UsageSummaryInput
   metric: UsageMetric
   hiddenProviders: ReadonlySet<UsageProviderKind>
+  active?: boolean
   onRefresh: () => Promise<void> | void
   onSelectModel: (model: UsageModel) => void
   onClose: () => void
@@ -176,6 +177,7 @@ export function UsagePeriodDialog({ period, summary, query, metric, hiddenProvid
   }, [onRefresh, refreshing])
 
   useEffect(() => {
+    if (!active) return
     function onKeyDown(event: KeyboardEvent) {
       if (event.defaultPrevented || event.isComposing || event.repeat || refreshing ||
           event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return
@@ -188,7 +190,7 @@ export function UsagePeriodDialog({ period, summary, query, metric, hiddenProvid
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [refresh, refreshing])
+  }, [active, refresh, refreshing])
 
   const { totals } = values
   const input = totals.cachedInputTokens + totals.uncachedInputTokens + totals.cacheCreationTokens
@@ -219,6 +221,18 @@ export function UsagePeriodDialog({ period, summary, query, metric, hiddenProvid
         </button>
       )}>
       <div className="dialog-body model-dialog-body">
+        <dl className="model-stats">
+          {stats.map(([label, value]) => (
+            <div className="stat" key={label}>
+              <dt>{label}</dt>
+              <dd>{value}</dd>
+            </div>
+          ))}
+        </dl>
+        <div className="model-share-grid">
+          {!values.costUnknown && <UsageShareBar label="按费用类型统计" segments={usageSegments(values, 'cost')} metric="cost" />}
+          <UsageShareBar label="按 token 类型统计" segments={usageSegments(values, 'tokens')} metric="tokens" />
+        </div>
         {!hourly && dayQuery && (
           <section className="flex min-w-0 flex-col gap-3">
             <h3 className="section-title">{trendTitle(dayQuery, chartMetric)}</h3>
@@ -234,18 +248,6 @@ export function UsagePeriodDialog({ period, summary, query, metric, hiddenProvid
             {!daySummary && day.pending && <p role="status" className="sr-only">正在读取逐小时用量</p>}
           </section>
         )}
-        <dl className="model-stats">
-          {stats.map(([label, value]) => (
-            <div className="stat" key={label}>
-              <dt>{label}</dt>
-              <dd>{value}</dd>
-            </div>
-          ))}
-        </dl>
-        <div className="model-share-grid">
-          {!values.costUnknown && <UsageShareBar label="按费用类型统计" segments={usageSegments(values, 'cost')} metric="cost" />}
-          <UsageShareBar label="按 token 类型统计" segments={usageSegments(values, 'tokens')} metric="tokens" />
-        </div>
         <section className="flex min-w-0 flex-col gap-3">
           <h3 className="section-title">模型明细</h3>
           <ModelBreakdownTable buckets={periodBuckets} values={values} metric={metric} onModel={onSelectModel} />

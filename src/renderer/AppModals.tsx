@@ -1,11 +1,11 @@
+import { useRef } from 'react'
 import type { ReleaseNote } from '../shared/releaseNotes'
 import { modelPriceKey, type UsageProviderKind, type UsageSummary, type UsageSummaryInput } from '../shared/types'
-import type { UsageMetric } from './usagePresentation'
+import type { UsageMetric, UsageModel } from './usagePresentation'
 import type { UsagePeriod } from './components/BreakdownTable'
 import { PriceOverridesDialog } from './components/PriceOverridesDialog'
 import { UsageModelDialog } from './components/UsageModelDialog'
 import { UsagePeriodDialog } from './components/UsagePeriodDialog'
-import type { UsageModel } from './usagePresentation'
 
 export type AppModal =
   | { kind: 'period'; period: UsagePeriod }
@@ -14,7 +14,7 @@ export type AppModal =
   | { kind: 'accounts' }
   | { kind: 'whatsNew'; note: ReleaseNote }
 
-/** The period → model → prices stack: every × or Escape steps one level back. */
+/** Keep the period → model → prices layers mounted in native top-layer order. */
 export function AppModals({ modal, onModal, summary, query, metric, hiddenProviders, seenModels,
   unpricedModels, windowModelTokens, refreshPeriod, refreshProvider, reprice }: {
   modal: AppModal | null
@@ -30,32 +30,46 @@ export function AppModals({ modal, onModal, summary, query, metric, hiddenProvid
   refreshProvider: (provider: UsageProviderKind) => Promise<void>
   reprice: () => Promise<void>
 }) {
-  const fromPeriod = modal?.kind === 'model' ? modal.fromPeriod : undefined
   const returnToModel = modal?.kind === 'prices' ? modal.returnTo : undefined
+  const modelLayer = modal?.kind === 'model' ? modal : returnToModel
+  const fromPeriod = modelLayer?.fromPeriod
+  const periodLayer = modal?.kind === 'period' ? modal.period : fromPeriod
+  const stack = useRef<HTMLDivElement>(null)
+  const close = () => {
+    // Close top-down so native focus restoration can reach the main-table trigger.
+    for (const layer of Array.from(stack.current?.querySelectorAll<HTMLDialogElement>('dialog:modal') ?? []).reverse()) {
+      layer.close()
+    }
+    onModal(null)
+  }
+  if (!periodLayer && !modelLayer && modal?.kind !== 'prices') return null
   return (
-    <>
-      {modal?.kind === 'period' && summary && query && (
-        <UsagePeriodDialog period={modal.period} summary={summary} query={query} metric={metric}
+    <div ref={stack}>
+      {periodLayer && summary && query && (
+        <UsagePeriodDialog period={periodLayer} summary={summary} query={query} metric={metric}
+          active={modal?.kind === 'period'}
           hiddenProviders={hiddenProviders} onRefresh={refreshPeriod}
-          onClose={() => onModal(null)}
-          onSelectModel={(model) => onModal({ kind: 'model', model, fromPeriod: modal.period })} />
+          onClose={close}
+          onSelectModel={(model) => onModal({ kind: 'model', model, fromPeriod: periodLayer })} />
       )}
-      {modal?.kind === 'model' && summary && query && (
-        <UsageModelDialog model={modal.model} buckets={summary.buckets} query={query} hiddenProviders={hiddenProviders} metric={metric}
-          period={fromPeriod}
-          price={summary.modelPrices[modelPriceKey(modal.model.provider, modal.model.model)]}
-          onRefresh={() => refreshProvider(modal.model.provider)}
-          onClose={() => onModal(fromPeriod ? { kind: 'period', period: fromPeriod } : null)}
-          onPrice={() => onModal({ kind: 'prices', model: modal.model.model, returnTo: modal })} />
+      {modelLayer && summary && query && (
+        <UsageModelDialog model={modelLayer.model} buckets={summary.buckets} query={query} hiddenProviders={hiddenProviders} metric={metric}
+          active={modal?.kind === 'model'} period={fromPeriod}
+          price={summary.modelPrices[modelPriceKey(modelLayer.model.provider, modelLayer.model.model)]}
+          onRefresh={() => refreshProvider(modelLayer.model.provider)}
+          onBack={fromPeriod ? () => onModal({ kind: 'period', period: fromPeriod }) : undefined}
+          onClose={close}
+          onSelectModel={(model) => onModal({ ...modelLayer, model })}
+          onPrice={() => onModal({ kind: 'prices', model: modelLayer.model.model, returnTo: modelLayer })} />
       )}
       {modal?.kind === 'prices' && (
         <PriceOverridesDialog initialModel={modal.model} models={seenModels}
           unpricedModels={unpricedModels} windowModelTokens={windowModelTokens} seenModelTokens={summary?.seenModelTokens}
-          onClose={() => onModal(returnToModel ?? null)} onSaved={async () => {
+          onClose={close} onBack={returnToModel ? () => onModal(returnToModel) : undefined} onSaved={async () => {
             await reprice()
             onModal(returnToModel ?? null)
           }} />
       )}
-    </>
+    </div>
   )
 }

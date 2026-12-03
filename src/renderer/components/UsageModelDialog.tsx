@@ -5,6 +5,7 @@ import { describePeakSchedules, peakPeriodLabel } from '../../shared/pricingMult
 import { formatPercent, formatTokens, formatUsd } from '../../shared/usageFormat'
 import { formatUsageCost, providerInfo, trendTitle, usageFigures, usageSegments, visibleUsage, type UsageMetric, type UsageModel } from '../usagePresentation'
 import { useDaySnapshot } from '../hooks/useDaySnapshot'
+import { ModelSwitcher, modelSwitcherItems } from './ModelSwitcher'
 import { ProviderMark } from './ProviderMark'
 import type { UsagePeriod } from './BreakdownTable'
 import { UsageDialog } from './UsageDialog'
@@ -12,12 +13,20 @@ import { dayHourlyQuery, periodTitle, selectPeriodBuckets } from './UsagePeriodD
 import { UsageProviderChart } from './UsageProviderChart'
 import { UsageShareBar } from './UsageShareBar'
 
-export function UsageModelDialog({ model, buckets, query, metric, hiddenProviders, price, period, onRefresh, onPrice, onClose }: {
+export function UsageModelDialog({ model, buckets, query, metric, hiddenProviders, price, period, active = true,
+  onRefresh, onPrice, onSelectModel, onBack, onClose }: {
   model: UsageModel; buckets: readonly UsageBucket[]; query: UsageSummaryInput; metric: UsageMetric
   hiddenProviders: ReadonlySet<UsageProviderKind>; price?: UsageModelPrice
   period?: UsagePeriod
+  /** False while another dialog sits on top: the covered copy must not answer R. */
+  active?: boolean
   onRefresh: () => Promise<void> | void
-  onPrice: () => void; onClose: () => void
+  onPrice: () => void
+  /** Provided when the dialog can switch to the other models in the same window. */
+  onSelectModel?: (model: UsageModel) => void
+  /** Present when this dialog was opened from a parent layer; Esc and ← step back. */
+  onBack?: () => void
+  onClose: () => void
 }) {
   const periodBuckets = useMemo(() => period ? selectPeriodBuckets(buckets, period) : buckets, [buckets, period])
   const filteredBuckets = useMemo(() => visibleUsage(periodBuckets, hiddenProviders), [periodBuckets, hiddenProviders])
@@ -25,7 +34,19 @@ export function UsageModelDialog({ model, buckets, query, metric, hiddenProvider
     bucket.model === model.model), [filteredBuckets, model])
   const values = useMemo(() => usageFigures(modelBuckets), [modelBuckets])
   const total = useMemo(() => usageFigures(filteredBuckets).costUsd, [filteredBuckets])
+  const switcherItems = useMemo(
+    () => onSelectModel ? modelSwitcherItems(filteredBuckets, metric) : [],
+    [filteredBuckets, metric, onSelectModel]
+  )
+  const [switcherOpen, setSwitcherOpen] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
+  const switchable = !!onSelectModel && switcherItems.length >= 2
+
+  // A refresh can drop the candidates below two and unmount the switcher before
+  // it reports closing, so never keep a stale menu flag that would eat R.
+  useEffect(() => {
+    if (!switchable) setSwitcherOpen(false)
+  }, [switchable])
 
   const dayQuery = useMemo(
     () => period?.kind === 'day' ? dayHourlyQuery(period.day, query.timeZone) : null,
@@ -45,8 +66,9 @@ export function UsageModelDialog({ model, buckets, query, metric, hiddenProvider
   }, [onRefresh, refreshing])
 
   useEffect(() => {
+    if (!active) return
     function onKeyDown(event: KeyboardEvent) {
-      if (event.defaultPrevented || event.isComposing || event.repeat || refreshing ||
+      if (event.defaultPrevented || event.isComposing || event.repeat || refreshing || switcherOpen ||
           event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return
       if (event.key.toLowerCase() !== 'r') return
       const target = event.target
@@ -57,7 +79,7 @@ export function UsageModelDialog({ model, buckets, query, metric, hiddenProvider
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [refresh, refreshing])
+  }, [active, refresh, refreshing, switcherOpen])
 
   if (hiddenProviders.has(model.provider)) return null
   const { totals } = values
@@ -79,12 +101,17 @@ export function UsageModelDialog({ model, buckets, query, metric, hiddenProvider
   const periodLabel = period ? periodTitle(period, query.timeZone) : undefined
   const subtitle = `${providerInfo[model.provider].label}${periodLabel ? ` · ${periodLabel}` : ''}${!values.costUnknown && total > 0
     ? ` · ${formatPercent(values.costUsd / total)} 费用占比` : ''}`
+  const priceNote = price ? <ModelPriceNote price={price} timeZone={query.timeZone} /> : null
   return (
-    <UsageDialog onClose={onClose}
-      title={<>
+    <UsageDialog onClose={onClose} onBack={onBack} stacked={!!onBack}
+      title={switchable && onSelectModel ? (<>
+        <ModelSwitcher model={model} items={switcherItems} metric={metric}
+          onSelect={onSelectModel} onOpenChange={setSwitcherOpen} />
+        {priceNote}
+      </>) : (<>
         <ProviderMark provider={model.provider} className="size-5" />{model.model}
-        {price && <ModelPriceNote price={price} timeZone={query.timeZone} />}
-      </>}
+        {priceNote}
+      </>)}
       subtitle={subtitle}
       headerActions={(
         <button type="button" className="icon-button" aria-label="刷新用量" title="刷新用量 (R)"
