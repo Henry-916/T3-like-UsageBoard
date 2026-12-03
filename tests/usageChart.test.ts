@@ -86,6 +86,37 @@ describe('usage chart columns', () => {
     expect(buildUsageChartColumns(buckets, query, 'tokens').columns.map(({ period, total }) => [period, total]))
       .toEqual([['2026-03-07', 100], ['2026-03-08', 100], ['2026-03-09', 0], ['2026-03-10', 100]])
   })
+
+  it('weights cache hit rate by aggregated input tokens per slot', () => {
+    const query: UsageSummaryInput = {
+      resolution: 'hour', sinceDay: '2026-10-31', untilDay: '2026-11-01', timeZone: 'America/New_York',
+      sinceTime: '2026-10-31T23:30:15-04:00', untilTime: '2026-11-01T02:30:15-05:00'
+    }
+    const buckets = aggregateUsage([
+      // These two day keys share the midnight-spanning anchored hour.
+      record('2026-11-01T03:30:15Z', { totals: { ...EMPTY_TOTALS, cachedInputTokens: 90, uncachedInputTokens: 10 } }),
+      record('2026-11-01T04:10:00Z', { totals: { ...EMPTY_TOTALS, cachedInputTokens: 10, uncachedInputTokens: 290 } }),
+      // Cache creation belongs in the denominator even without cached reads.
+      record('2026-11-01T05:45:00Z', { totals: { ...EMPTY_TOTALS, cacheCreationTokens: 10 } })
+    ], query, pricing, {})
+    const { columns } = buildUsageChartColumns(buckets, query, 'tokens')
+    expect(columns.map(({ period }) => period)).toEqual([
+      '2026-11-01T03:30:15.000Z',
+      '2026-11-01T04:30:15.000Z',
+      '2026-11-01T05:30:15.000Z',
+      '2026-11-01T06:30:15.000Z'
+    ])
+    expect(columns[0].cachedInputTokens).toBe(100)
+    expect(columns[0].inputTokens).toBe(400)
+    expect(columns[0].cacheHitRate).toBeCloseTo(0.25, 10)
+    expect(columns[1].cachedInputTokens).toBe(0)
+    expect(columns[1].inputTokens).toBe(0)
+    expect(columns[1].cacheHitRate).toBeNull()
+    expect(columns[2].cachedInputTokens).toBe(0)
+    expect(columns[2].inputTokens).toBe(10)
+    expect(columns[2].cacheHitRate).toBe(0)
+    expect(columns[3].cacheHitRate).toBeNull()
+  })
 })
 
 describe('usage chart monotone cubic curve', () => {
@@ -183,5 +214,135 @@ describe('usage chart axes', () => {
     const tokens = renderToStaticMarkup(createElement(UsageProviderChart, { buckets, query, metric: 'tokens' }))
     expect(tokens).toContain('800M')
     expect(tokens).toContain('200M')
+  })
+})
+
+describe('usage chart cache hit rate overlay', () => {
+  const query: UsageSummaryInput = { sinceDay: '2026-11-18', untilDay: '2026-11-22', timeZone: 'UTC' }
+  const buckets = aggregateUsage([
+    record('2026-11-20T12:00:00Z', {
+      totals: { ...EMPTY_TOTALS, cachedInputTokens: 75, uncachedInputTokens: 200, cacheCreationTokens: 25 }
+    })
+  ], query, pricing, {})
+
+  it('keeps the primary chart unchanged when the overlay is off', () => {
+    const html = renderToStaticMarkup(createElement(UsageProviderChart, {
+      buckets, query, metric: 'tokens'
+    }))
+    expect(html).toContain('class="ud-usage-chart"')
+    expect(html).not.toContain('ud-usage-chart-dual')
+    expect(html).not.toContain('ud-usage-chart-y-right')
+    expect(html).not.toContain('#4ea885')
+    expect(html).not.toContain('与缓存命中率')
+  })
+
+  it('renders the 0–100% axis and a dashed curve pinned inside the plot', () => {
+    const html = renderToStaticMarkup(createElement(UsageProviderChart, {
+      buckets, query, metric: 'tokens', showCacheHitRate: true
+    }))
+    expect(html).toContain('ud-usage-chart-dual')
+    expect(html).toContain('ud-usage-chart-y-right')
+    for (const tick of ['0%', '25%', '50%', '75%', '100%']) expect(html).toContain(`>${tick}</span>`)
+    expect(html).toContain('与缓存命中率"')
+    const path = html.match(/<path d="([^"]+)"[^>]*stroke="#4ea885"[^>]*stroke-dasharray="4 3"/)
+    expect(path).not.toBeNull()
+    expect(path![0]).toContain('fill="none"')
+    const ys = [...path![1].matchAll(/,\s*(-?\d+(?:\.\d+)?)/g)].map(([, value]) => Number(value))
+    expect(ys.length).toBeGreaterThan(2)
+    expect(ys.every((value) => value >= 10 && value <= 260)).toBe(true)
+    // Empty periods ride the 0% baseline; the populated day sits at 25%.
+    expect(ys[0]).toBeCloseTo(260, 6)
+    expect(ys).toContain(197.5)
+  })
+
+  it('marks a single populated slot with a dashed rate stub', () => {
+    const day: UsageSummaryInput = { sinceDay: '2026-11-20', untilDay: '2026-11-20', timeZone: 'UTC' }
+    const dayBuckets = aggregateUsage([
+      record('2026-11-20T12:00:00Z', {
+        totals: { ...EMPTY_TOTALS, cachedInputTokens: 75, uncachedInputTokens: 200, cacheCreationTokens: 25 }
+      })
+    ], day, pricing, {})
+    const html = renderToStaticMarkup(createElement(UsageProviderChart, {
+      buckets: dayBuckets, query: day, metric: 'tokens', showCacheHitRate: true
+    }))
+    expect(html).toMatch(/<line[^>]*x1="474"[^>]*x2="486"[^>]*stroke-dasharray="4 3"/)
+  })
+
+  it('draws no curve and only the 0% tick when the window has no input', () => {
+    const emptyQuery: UsageSummaryInput = { sinceDay: '2026-11-18', untilDay: '2026-11-18', timeZone: 'UTC' }
+    const html = renderToStaticMarkup(createElement(UsageProviderChart, {
+      buckets: [], query: emptyQuery, metric: 'tokens', showCacheHitRate: true
+    }))
+    expect(html).toContain('ud-usage-chart-y-right')
+    expect(html.match(/>0%<\/span>/g)).toHaveLength(1)
+    expect(html).not.toContain('stroke-dasharray="4 3"')
+  })
+})
+
+function textContent(node: ReactNode): string {
+  return Children.toArray(node).map((child) => {
+    if (typeof child === 'string' || typeof child === 'number') return String(child)
+    if (isValidElement<{ children?: ReactNode }>(child)) return textContent(child.props.children)
+    return ''
+  }).join('')
+}
+
+describe('usage chart cache hit rate readings', () => {
+  const query: UsageSummaryInput = { sinceDay: '2026-11-18', untilDay: '2026-11-22', timeZone: 'UTC' }
+  const buckets = aggregateUsage([
+    record('2026-11-20T12:00:00Z', {
+      totals: { ...EMPTY_TOTALS, cachedInputTokens: 75, uncachedInputTokens: 200, cacheCreationTokens: 25 }
+    })
+  ], query, pricing, {})
+
+  function reading(period: string, focused: boolean) {
+    const style = { transform: '' }
+    const plane = {
+      clientWidth: 300, clientHeight: 200,
+      getBoundingClientRect: () => ({ width: 300, height: 200, left: 0, top: 0 })
+    }
+    vi.mocked(React.useState)
+      .mockImplementationOnce(() => [null, vi.fn()])
+      .mockImplementationOnce(() => [period, vi.fn()])
+      .mockImplementationOnce(() => [focused, vi.fn()])
+    vi.mocked(React.useRef)
+      .mockImplementationOnce(() => ({ current: plane }))
+      .mockImplementationOnce(() => ({ current: { style, offsetWidth: 100, offsetHeight: 40 } }))
+      .mockImplementationOnce(() => ({ current: null }))
+      .mockImplementationOnce(() => ({ current: null }))
+      .mockImplementationOnce(() => ({ current: 0 }))
+    vi.mocked(React.useLayoutEffect).mockImplementationOnce(() => {}).mockImplementationOnce(() => {})
+    vi.mocked(React.useMemo).mockImplementationOnce(compute => compute())
+    vi.mocked(React.useCallback).mockImplementationOnce(callback => callback)
+    vi.mocked(React.useId).mockReturnValueOnce('test-chart')
+    return UsageProviderChart({ buckets, query, metric: 'tokens', showCacheHitRate: true })
+  }
+
+  type Element = ReactElement<{ className?: string; children?: ReactNode; 'aria-live'?: string }>
+
+  function part(children: ReactNode, test: (element: Element) => boolean): Element | undefined {
+    return Children.toArray(children).find((element): element is Element =>
+      isValidElement<Element['props']>(element) && test(element as Element)
+    )
+  }
+
+  it('reports a dash for a selected slot without input tokens', () => {
+    const view = reading('2026-11-19', true)
+    const plot = part(view.props.children, ({ props }) => props.className === 'ud-usage-chart-plot')
+    const tip = part(plot?.props.children, ({ props }) => props.className === 'ud-usage-chart-tip')
+    const rate = part(tip?.props.children, ({ props }) =>
+      props.className === 'ud-usage-chart-row ud-usage-chart-rate')
+    expect(rate && textContent(rate)).toBe('缓存命中率—')
+  })
+
+  it('announces the formatted rate in the tooltip and the live region', () => {
+    const view = reading('2026-11-20', true)
+    const plot = part(view.props.children, ({ props }) => props.className === 'ud-usage-chart-plot')
+    const tip = part(plot?.props.children, ({ props }) => props.className === 'ud-usage-chart-tip')
+    const rate = part(tip?.props.children, ({ props }) =>
+      props.className === 'ud-usage-chart-row ud-usage-chart-rate')
+    expect(rate && textContent(rate)).toBe('缓存命中率25.0%')
+    const live = part(plot?.props.children, ({ props }) => props['aria-live'] === 'polite')
+    expect(textContent(live)).toContain('缓存命中率 25.0%')
   })
 })

@@ -162,6 +162,58 @@ const unpriced: Partial<UsageBucket> = {
   costUsd: 0, costSource: 'unpriced', unpricedRecords: 1, categoryCostUsd: undefined
 }
 
+it('shows the cache hit rate legend over the model trend chart in both views', () => {
+  for (const metric of ['cost', 'tokens'] as const) {
+    const html = renderToStaticMarkup(createElement(UsageModelDialog, {
+      model: { provider: 'codex', model: 'gpt' },
+      buckets: [fill('gpt', 3, 300, {
+        provider: 'codex',
+        totals: { ...EMPTY_TOTALS, cachedInputTokens: 100, uncachedInputTokens: 300 }
+      })],
+      query: { sinceDay: '2026-11-01', untilDay: '2026-11-24', timeZone: 'Asia/Shanghai' },
+      metric,
+      hiddenProviders: new Set<UsageProviderKind>(),
+      onRefresh: async () => undefined,
+      onPrice: () => undefined, onClose: () => undefined
+    }))
+    expect(html).toContain('model-chart-header')
+    expect(html).toContain('model-chart-legend')
+    expect(html).toContain('ud-usage-chart-swatch')
+    expect(html).toContain('缓存命中率')
+    // The dual axis renders on the right of the plot with the full 0%–100% scale.
+    expect(html).toContain('ud-usage-chart-dual')
+    expect(html).toContain('ud-usage-chart-y-right')
+    for (const tick of ['0%', '25%', '50%', '75%', '100%']) expect(html).toContain(`>${tick}<`)
+    // The 4-grid keeps the shared cache hit rate helper (100 / 400).
+    expect(html).toContain('25.0%')
+  }
+})
+
+it('falls back to the token chart with the cache hit rate axis for unpriced models', () => {
+  const html = renderToStaticMarkup(createElement(UsageModelDialog, {
+    model: { provider: 'codex', model: 'gpt' },
+    buckets: [fill('gpt', 0, 300, {
+      provider: 'codex', costSource: 'unpriced', unpricedRecords: 1, categoryCostUsd: undefined,
+      totals: { ...EMPTY_TOTALS, cachedInputTokens: 150, uncachedInputTokens: 450 }
+    })],
+    query: { sinceDay: '2026-11-01', untilDay: '2026-11-24', timeZone: 'Asia/Shanghai' },
+    // The cost view still charts tokens for an unpriced model.
+    metric: 'cost',
+    hiddenProviders: new Set<UsageProviderKind>(),
+    onRefresh: async () => undefined,
+    onPrice: () => undefined, onClose: () => undefined
+  }))
+  expect(html).toContain('每天处理的 token')
+  expect(html).not.toContain('每天费用')
+  expect(html).toContain('ud-usage-chart-dual')
+  expect(html).toContain('ud-usage-chart-y-right')
+  expect(html).toContain('>100%<')
+  expect(html).toContain('model-chart-legend')
+  expect(html).toContain('缓存命中率')
+  // 150 / (150 + 450) input tokens.
+  expect(html).toContain('25.0%')
+})
+
 it('orders title switcher candidates exactly like the model table and keeps their figures', () => {
   const buckets = [
     fill('alpha', 2, 1000),

@@ -1,5 +1,8 @@
-import { totalTokens, type UsageBucket, type UsageProviderKind, type UsageSummary, type UsageSummaryInput } from '../shared/types'
-import { formatTokens, formatUsd } from '../shared/usageFormat'
+import {
+  totalTokens, type UsageBucket, type UsageProviderKind, type UsageSummary, type UsageSummaryInput,
+  type UsageTokenTotals
+} from '../shared/types'
+import { formatPercent, formatTokens, formatUsd } from '../shared/usageFormat'
 import { sumUsageBuckets } from '../shared/usageMerge'
 
 export type UsageMetric = 'cost' | 'tokens'
@@ -86,6 +89,17 @@ export function usageFigures(buckets: readonly UsageBucket[]) {
 }
 
 export type UsageFigures = ReturnType<typeof usageFigures>
+
+/** Share of input tokens served from cache; `null` when no input tokens were processed. */
+export function cacheHitRate(totals: UsageTokenTotals): number | null {
+  const input = totals.cachedInputTokens + totals.uncachedInputTokens + totals.cacheCreationTokens
+  return input > 0 ? totals.cachedInputTokens / input : null
+}
+
+export function formatCacheHitRate(totals: UsageTokenTotals): string {
+  const rate = cacheHitRate(totals)
+  return rate === null ? '—' : formatPercent(rate)
+}
 
 export interface UsageModel {
   provider: UsageProviderKind

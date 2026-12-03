@@ -3,7 +3,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import type { UsageBucket, UsageModelPrice, UsageProviderKind, UsageSummaryInput } from '../../shared/types'
 import { describePeakSchedules, peakPeriodLabel } from '../../shared/pricingMultipliers'
 import { formatPercent, formatTokens, formatUsd } from '../../shared/usageFormat'
-import { formatUsageCost, providerInfo, trendTitle, usageFigures, usageSegments, visibleUsage, type UsageMetric, type UsageModel } from '../usagePresentation'
+import { formatUsageCost, formatCacheHitRate, providerInfo, trendTitle, usageFigures, usageSegments, visibleUsage, type UsageMetric, type UsageModel } from '../usagePresentation'
 import { useDaySnapshot } from '../hooks/useDaySnapshot'
 import { ModelSwitcher, modelSwitcherItems } from './ModelSwitcher'
 import { ProviderMark } from './ProviderMark'
@@ -83,13 +83,12 @@ export function UsageModelDialog({ model, buckets, query, metric, hiddenProvider
 
   if (hiddenProviders.has(model.provider)) return null
   const { totals } = values
-  const input = totals.cachedInputTokens + totals.uncachedInputTokens + totals.cacheCreationTokens
   const pricedTokens = values.tokens - values.unpricedTokens
   const stats = [
     ['费用', formatUsageCost(values)],
     ['token', formatTokens(values.tokens)],
     ['每百万 token', values.costUnknown || pricedTokens <= 0 ? '—' : formatUsd(values.costUsd / pricedTokens * 1_000_000)],
-    ['缓存命中率', input > 0 ? formatPercent(totals.cachedInputTokens / input) : '—']
+    ['缓存命中率', formatCacheHitRate(totals)]
   ]
   const chartMetric = values.costUnknown ? 'tokens' : metric
   const daySummary = day.summary
@@ -130,7 +129,14 @@ export function UsageModelDialog({ model, buckets, query, metric, hiddenProvider
         </dl>
         {(!period || period.kind === 'day') && (
           <section className="flex min-w-0 flex-col gap-3">
-            <h3 className="section-title">{trendTitle(trendQuery, chartMetric)}</h3>
+            <div className="model-chart-header">
+              <h3 className="section-title">{trendTitle(trendQuery, chartMetric)}</h3>
+              {!(dayQuery && day.failed) && (
+                <span className="model-chart-legend" aria-hidden="true">
+                  <span className="ud-usage-chart-swatch" />缓存命中率
+                </span>
+              )}
+            </div>
             {dayQuery ? (day.failed
               ? (
                 <div className="inline-notice">
@@ -140,9 +146,9 @@ export function UsageModelDialog({ model, buckets, query, metric, hiddenProvider
                   </div>
                 </div>
               )
-              : daySummary ? <UsageProviderChart buckets={dayModelBuckets} query={dayQuery} metric={chartMetric} />
+              : daySummary ? <UsageProviderChart buckets={dayModelBuckets} query={dayQuery} metric={chartMetric} showCacheHitRate />
                 : <div className="skeleton skeleton-chart" aria-hidden="true" />)
-              : <UsageProviderChart buckets={modelBuckets} query={query} metric={chartMetric} />}
+              : <UsageProviderChart buckets={modelBuckets} query={query} metric={chartMetric} showCacheHitRate />}
             {dayQuery && !daySummary && day.pending && <p role="status" className="sr-only">正在读取逐小时用量</p>}
           </section>
         )}

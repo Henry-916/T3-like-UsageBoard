@@ -1,6 +1,7 @@
 import { createElement, isValidElement, type ReactElement, type ReactNode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { TimeTable, type UsagePeriod } from '../src/renderer/components/BreakdownTable'
+import { CostTokenView } from '../src/renderer/components/CostTokenView'
 import { UsageDialog } from '../src/renderer/components/UsageDialog'
 import {
   dayHourlyQuery, localDayStart, periodTitle, UsagePeriodDialog
@@ -101,6 +102,7 @@ type TestProps = {
   buckets?: readonly UsageBucket[]
   query?: UsageSummaryInput
   metric?: string
+  showCacheHitRate?: boolean
   ref?: { current: unknown }
   onClose?: () => void
   onClick?: (event?: { detail: number }) => void
@@ -145,6 +147,16 @@ function byClass(nodes: ReactElement<TestProps>[], name: string) {
 
 function byType(nodes: ReactElement<TestProps>[], type: unknown) {
   return nodes.find((node) => node.type === type)
+}
+
+// The harness renders components directly, so a chart element can be committed on
+// its own. Hook slots are global: clear them to give the chart a fresh sequence.
+function renderChart(node: ReactElement<TestProps>) {
+  slots.length = 0
+  effects.length = 0
+  layoutEffects.length = 0
+  const props = node.props as unknown as Parameters<typeof UsageProviderChart>[0]
+  return renderView(() => UsageProviderChart(props))
 }
 
 function stubWindow(getSummary?: (query: UsageSummaryInput, refresh?: boolean) => Promise<UsageSummary>) {
@@ -510,6 +522,8 @@ describe('model detail period scoping', () => {
     expect(dialog.props.subtitle).toBe('Codex · 90.9% 费用占比')
     expect(nodes.some(({ type }) => type === UsageProviderChart)).toBe(true)
     expect(byType(nodes, UsageProviderChart)!.props.query).toBe(dayQuery)
+    expect(byType(nodes, UsageProviderChart)!.props.showCacheHitRate).toBe(true)
+    expect(byClass(nodes, 'model-chart-legend')).toBeDefined()
     expect(nodes.filter(({ type }) => type === 'dd').map(({ props }) => props.children)[0]).toBe('US$10.00')
   })
 
@@ -521,11 +535,13 @@ describe('model detail period scoping', () => {
     expect(nodes.filter(({ type }) => type === 'dd').map(({ props }) => props.children))
       .toEqual(['US$1.00', '2K', 'US$500.00', '33.3%'])
     expect(nodes.some(({ type }) => type === UsageProviderChart)).toBe(false)
+    expect(byClass(nodes, 'model-chart-legend')).toBeUndefined()
   })
 
   it('aggregates only the selected day and charts that model over its 24 hours', async () => {
     const daySummary = summary([
-      bucket({ day: '2026-11-28', hourStart: '2026-11-27T16:30:00.000Z', costUsd: 0.5 }),
+      // Aligned to the first hourly column (local midnight in Asia/Shanghai).
+      bucket({ day: '2026-11-28', hourStart: '2026-11-27T16:00:00.000Z', costUsd: 0.5 }),
       bucket({ day: '2026-11-28', hourStart: '2026-11-28T05:00:00.000Z', provider: 'claude', costUsd: 5 }),
       bucket({ day: '2026-11-28', hourStart: '2026-11-28T06:00:00.000Z', model: 'other', costUsd: 5 })
     ])
@@ -549,6 +565,14 @@ describe('model detail period scoping', () => {
     expect(chart.props.query).toEqual(hourly)
     expect(chart.props.buckets).toHaveLength(1)
     expect(chart.props.buckets![0]!.model).toBe('gpt-5')
+    expect(chart.props.showCacheHitRate).toBe(true)
+    expect(byClass(refreshed, 'model-chart-legend')).toBeDefined()
+    // Render the chart commit itself: the right 0%–100% axis is real markup, not just a prop.
+    const chartNodes = renderChart(chart)
+    expect(byClass(chartNodes, 'ud-usage-chart-dual')).toBeDefined()
+    const axis = byClass(chartNodes, 'ud-usage-chart-y-right')!
+    expect(elements(axis.props.children).map(({ props }) => props.children))
+      .toEqual(['0%', '25%', '50%', '75%', '100%'])
   })
 
   it('keeps the inline retry visible when a re-read fails after a good snapshot', async () => {
@@ -572,6 +596,7 @@ describe('model detail period scoping', () => {
     expect(nodes.some(({ type, props: node }) =>
       type === 'p' && node.children === '无法读取逐小时用量。')).toBe(true)
     expect(nodes.some(({ type }) => type === UsageProviderChart)).toBe(false)
+    expect(byClass(nodes, 'model-chart-legend')).toBeUndefined()
 
     fail = false
     nodes.find(({ type, props: node }) => type === 'button' && node.children === '重试')!.props.onClick!()
@@ -579,6 +604,45 @@ describe('model detail period scoping', () => {
     await Promise.resolve()
     nodes = renderView(() => UsageModelDialog(refreshed))
     expect(byType(nodes, UsageProviderChart)).toBeTruthy()
+  })
+})
+
+describe('cache hit rate curve opt-in', () => {
+  const model = { provider: 'codex' as const, model: 'gpt-5' }
+  const buckets = [bucket({ hourStart: '2026-11-28T06:53:00.000Z' })]
+
+  it('opts the token-view model dialog into the cache hit rate curve', () => {
+    stubWindow()
+    const nodes = renderView(() => UsageModelDialog({
+      model, buckets, query: dayQuery, metric: 'tokens', hiddenProviders: new Set<UsageProviderKind>(),
+      onRefresh: vi.fn(), onPrice: vi.fn(), onClose: vi.fn()
+    }))
+    expect(byType(nodes, UsageProviderChart)!.props.showCacheHitRate).toBe(true)
+    expect(byClass(nodes, 'model-chart-legend')).toBeDefined()
+  })
+
+  it('keeps the day period dialog chart single-axis', async () => {
+    const getSummary = vi.fn().mockResolvedValue(summary([bucket({ hourStart: '2026-11-28T06:53:00.000Z' })]))
+    stubWindow(getSummary)
+    const props = {
+      period: { kind: 'day', day: '2026-11-28' } as UsagePeriod, summary: summary(buckets), query: dayQuery,
+      metric: 'cost' as const, hiddenProviders: new Set<UsageProviderKind>(),
+      onRefresh: vi.fn(), onSelectModel: vi.fn(), onClose: vi.fn()
+    }
+    renderView(() => UsagePeriodDialog(props))
+    await Promise.resolve()
+    const nodes = renderView(() => UsagePeriodDialog(props))
+    const chart = byType(nodes, UsageProviderChart)!
+    expect(chart.props.showCacheHitRate).toBeFalsy()
+    expect(byClass(nodes, 'model-chart-legend')).toBeUndefined()
+  })
+
+  it('keeps the overview cost/token chart single-axis', () => {
+    const nodes = renderView(() => CostTokenView({
+      summary: summary(buckets), query: dayQuery, hiddenProviders: new Set<UsageProviderKind>(),
+      metric: 'tokens', pending: false, onModel: vi.fn(), onPeriod: vi.fn()
+    }))
+    expect(byType(nodes, UsageProviderChart)!.props.showCacheHitRate).toBeFalsy()
   })
 })
 

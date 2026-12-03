@@ -1,6 +1,6 @@
 import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
 import { totalTokens, type UsageBucket, type UsageProviderKind, type UsageSummaryInput } from '../../shared/types'
-import { formatTokens, formatUsd } from '../../shared/usageFormat'
+import { formatPercent, formatTokens, formatUsd } from '../../shared/usageFormat'
 import { providerInfo, trendTitle, usageDayFormat } from '../usagePresentation'
 import { ProviderMark } from './ProviderMark'
 import '../styles/usageAnalytics.css'
@@ -16,8 +16,17 @@ const WIDTH = 960
 const HEIGHT = 260
 const TOP = 10
 const BASELINE = 260
+const RATE_COLOR = '#4ea885'
 
-type Column = { period: string; values: Record<UsageProviderKind, number>; total: number }
+type Column = {
+  period: string
+  values: Record<UsageProviderKind, number>
+  total: number
+  cachedInputTokens: number
+  inputTokens: number
+  /** [0, 1] 之间的比例；该时段无输入 token（inputTokens === 0）时为 null。 */
+  cacheHitRate: number | null
+}
 
 export function buildUsageChartColumns(
   buckets: readonly UsageBucket[],
@@ -34,7 +43,14 @@ export function buildUsageChartColumns(
   for (let ms = start; ms < end; ms += hourly ? HOUR_MS : DAY_MS) {
     const iso = new Date(ms).toISOString()
     const period = hourly ? iso : iso.slice(0, 10)
-    const column = { period, values: { antigravity: 0, opencode: 0, codex: 0, claude: 0 }, total: 0 }
+    const column: Column = {
+      period,
+      values: { antigravity: 0, opencode: 0, codex: 0, claude: 0 },
+      total: 0,
+      cachedInputTokens: 0,
+      inputTokens: 0,
+      cacheHitRate: null
+    }
     columns.push(column)
     byPeriod.set(period, column)
   }
@@ -46,7 +62,15 @@ export function buildUsageChartColumns(
     // An anchored hour spanning midnight can contain multiple day keys.
     column.values[bucket.provider] += value
     column.total += value
+    column.cachedInputTokens += bucket.totals.cachedInputTokens
+    column.inputTokens += bucket.totals.cachedInputTokens + bucket.totals.uncachedInputTokens +
+      bucket.totals.cacheCreationTokens
     present.add(bucket.provider)
+  }
+  // Weight by aggregated tokens, not by per-bucket averages, so an hour split across
+  // local midnight still reports one true ratio.
+  for (const column of columns) {
+    column.cacheHitRate = column.inputTokens > 0 ? column.cachedInputTokens / column.inputTokens : null
   }
   return { columns, providers: PROVIDERS.filter(({ id }) => present.has(id)) }
 }
@@ -159,9 +183,11 @@ interface Props {
   buckets: readonly UsageBucket[]
   query: UsageSummaryInput
   metric: Metric
+  /** Adds the secondary 0%–100% cache-hit-rate axis, curve and tooltip row. */
+  showCacheHitRate?: boolean
 }
 
-export function UsageProviderChart({ buckets, query, metric }: Props) {
+export function UsageProviderChart({ buckets, query, metric, showCacheHitRate = false }: Props) {
   const chart = useMemo(() => {
     const { columns, providers } = buildUsageChartColumns(buckets, query, metric)
     const peak = columns.reduce((max, { values }) =>
@@ -177,10 +203,25 @@ export function UsageProviderChart({ buckets, query, metric }: Props) {
         total: columns.reduce((sum, { values }) => sum + values[provider.id], 0)
       }
     }).filter(({ total }) => total > 0).sort((a, b) => b.total - a.total)
+    // The secondary axis is pinned to 0%–100%; empty periods fall to the 0% baseline
+    // so the curve keeps the same silhouette as the primary series.
+    const yRate = (rate: number) => BASELINE - rate * (BASELINE - TOP)
+    const hasCacheHitData = showCacheHitRate && columns.some(({ inputTokens }) => inputTokens > 0)
+    const ratePoints: Point[] = hasCacheHitData
+      ? columns.map((column, i) => ({ x: x(i), y: yRate(column.cacheHitRate ?? 0) }))
+      : []
+    const rateLine = hasCacheHitData ? curvePath(smoothCurve(ratePoints)) : ''
+    const rateTicks = !showCacheHitRate ? [] : (hasCacheHitData ? [0, 0.25, 0.5, 0.75, 1] : [0]).map(
+      (rate) => ({ rate, top: yRate(rate) / HEIGHT * 100 })
+    )
     const includeSeconds = Boolean(query.sinceTime && Date.parse(query.sinceTime) % 60_000)
-    return { columns, providers, scale, x, y, paths, ...periodFormatters(query, includeSeconds) }
-  }, [buckets, metric, query])
-  const { columns, providers, scale, x, y, paths, axis, detail } = chart
+    return {
+      columns, providers, scale, x, y, paths, ratePoints, rateLine, hasCacheHitData, rateTicks,
+      ...periodFormatters(query, includeSeconds)
+    }
+  }, [buckets, metric, query, showCacheHitRate])
+  const { columns, providers, scale, x, y, paths, ratePoints, rateLine, hasCacheHitData, rateTicks,
+    axis, detail } = chart
   const uid = useId()
   const plot = useRef<HTMLDivElement>(null)
   const tip = useRef<HTMLDivElement>(null)
@@ -264,17 +305,24 @@ export function UsageProviderChart({ buckets, query, metric }: Props) {
   }
 
   return (
-    <div className="ud-usage-chart">
+    <div className={showCacheHitRate ? 'ud-usage-chart ud-usage-chart-dual' : 'ud-usage-chart'}>
       <div className="ud-usage-chart-y" aria-hidden>
         {scale.ticks.filter(tick => !scale.empty || tick === 0).map(tick => (
           <span key={tick} style={{ top: `${y(tick) / HEIGHT * 100}%` }}>{formatAxis(tick, metric)}</span>
         ))}
       </div>
+      {showCacheHitRate && (
+        <div className="ud-usage-chart-y-right" aria-hidden>
+          {rateTicks.map(({ rate, top }) => (
+            <span key={rate} style={{ top: `${top}%` }}>{`${Math.round(rate * 100)}%`}</span>
+          ))}
+        </div>
+      )}
       <div
         ref={plot}
         className="ud-usage-chart-plot"
         role="group"
-        aria-label={label}
+        aria-label={showCacheHitRate ? `${label}与缓存命中率` : label}
         aria-describedby={`${uid}-help`}
         tabIndex={0}
         onFocus={event => { if (event.currentTarget.matches(':focus-visible')) setFocused(true) }}
@@ -309,6 +357,15 @@ export function UsageProviderChart({ buckets, query, metric }: Props) {
             <line key={id} x1={point.x - 6} x2={point.x + 6} y1={point.y} y2={point.y}
               stroke={color} strokeWidth={2} strokeLinecap="round" vectorEffect="non-scaling-stroke" />
           ))}
+          {showCacheHitRate && hasCacheHitData && rateLine && (
+            <path d={rateLine} fill="none" stroke={RATE_COLOR} strokeWidth="1.5" strokeDasharray="4 3"
+              strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+          )}
+          {showCacheHitRate && hasCacheHitData && columns.length === 1 && (
+            <line x1={ratePoints[0].x - 6} x2={ratePoints[0].x + 6} y1={ratePoints[0].y} y2={ratePoints[0].y}
+              stroke={RATE_COLOR} strokeWidth="1.5" strokeDasharray="4 3"
+              strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+          )}
           {column && (
             <line x1={activeX} x2={activeX} y1={TOP} y2={BASELINE} stroke="#818181" strokeWidth={1}
               vectorEffect="non-scaling-stroke" />
@@ -326,6 +383,12 @@ export function UsageProviderChart({ buckets, query, metric }: Props) {
             <div className="ud-usage-chart-row ud-usage-chart-total">
               <span>总计</span><span>{amount(column.total)}</span>
             </div>
+            {showCacheHitRate && (
+              <div className="ud-usage-chart-row ud-usage-chart-rate">
+                <span><span className="ud-usage-chart-swatch" aria-hidden="true" />缓存命中率</span>
+                <span>{column.cacheHitRate === null ? '—' : formatPercent(column.cacheHitRate)}</span>
+              </div>
+            )}
           </div>
         )}
         <span id={`${uid}-help`} className="sr-only">用左右方向键查看各时段用量。</span>
@@ -333,7 +396,10 @@ export function UsageProviderChart({ buckets, query, metric }: Props) {
           {focused && !hoverPeriod && column && [
             dateLabel,
             ...providers.map(({ id, name }) => `${name} ${amount(column.values[id])}`),
-            `总计 ${amount(column.total)}`
+            `总计 ${amount(column.total)}`,
+            ...(showCacheHitRate
+              ? [`缓存命中率 ${column.cacheHitRate === null ? '无' : formatPercent(column.cacheHitRate)}`]
+              : [])
           ].join('，')}
         </span>
       </div>

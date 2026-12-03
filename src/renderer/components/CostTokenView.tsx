@@ -74,7 +74,7 @@ export function CostTokenView({ summary, query, hiddenProviders, metric, pending
           <UsageProviderChart buckets={buckets} query={query} metric={metric} />
         </section>
       </section>
-      <TotalsStrip values={values} />
+      <TotalsStrip values={values} metric={metric} />
       <div className="overview-share">
         <UsageShareBar label={metric === 'cost' ? '按类型统计的费用' : '按类型统计的 token'} segments={usageSegments(values, metric)} metric={metric} />
       </div>

@@ -6,7 +6,10 @@ import { timeBreakdown } from '../src/renderer/components/BreakdownTable'
 import { applyPresetToRow, filterPricePresets, priceFields, type PriceRow } from '../src/renderer/components/PriceOverridesDialog'
 import { Segmented, views } from '../src/renderer/components/TopBar'
 import { UsageShareBar } from '../src/renderer/components/UsageShareBar'
-import { trendTitle, usageDayFormat, usageFigures, usageSegments, visibleUsageSummary } from '../src/renderer/usagePresentation'
+import { TotalsStrip } from '../src/renderer/components/TotalsStrip'
+import {
+  cacheHitRate, formatCacheHitRate, trendTitle, usageDayFormat, usageFigures, usageSegments, visibleUsageSummary
+} from '../src/renderer/usagePresentation'
 
 const bucket = (patch: Partial<UsageBucket> = {}): UsageBucket => ({
   day: '2026-11-24', provider: 'codex', model: 'gpt', costUsd: 0.6, cacheSavingsUsd: 0,
@@ -84,6 +87,43 @@ describe('usage overview presentation', () => {
     expect(costHtml).toContain('title="缓存读取 · US$0.20 · 26.7%"')
     const tokensHtml = renderToStaticMarkup(createElement(UsageShareBar, { label: '按类型统计的 token', segments: tokens, metric: 'tokens' }))
     expect(tokensHtml).not.toMatch(/data-pattern|未拆分|输入框/)
+  })
+
+  it('takes cache hit rate over every input token and dashes without input', () => {
+    const totals = { ...EMPTY_TOTALS, cachedInputTokens: 30, uncachedInputTokens: 50, cacheCreationTokens: 20 }
+    expect(cacheHitRate(totals)).toBeCloseTo(0.3)
+    expect(formatCacheHitRate(totals)).toBe('30.0%')
+    // Cache creation is real input spend, so it stays in the denominator.
+    expect(cacheHitRate({ ...EMPTY_TOTALS, cachedInputTokens: 10, cacheCreationTokens: 10 })).toBe(0.5)
+    expect(cacheHitRate({ ...EMPTY_TOTALS, uncachedInputTokens: 10 })).toBe(0)
+    expect(formatCacheHitRate({ ...EMPTY_TOTALS, uncachedInputTokens: 10 })).toBe('0.0%')
+    expect(cacheHitRate({ ...EMPTY_TOTALS, outputTokens: 10 })).toBeNull()
+    expect(formatCacheHitRate(EMPTY_TOTALS)).toBe('—')
+  })
+
+  it('swaps the fifth total between cache savings and the cache hit rate', () => {
+    const values = usageFigures([bucket({
+      cacheSavingsUsd: 0.25,
+      totals: { ...EMPTY_TOTALS, cachedInputTokens: 3, uncachedInputTokens: 9 }
+    })])
+    const cost = renderToStaticMarkup(createElement(TotalsStrip, { values, metric: 'cost' }))
+    expect(cost).toContain('缓存节省')
+    expect(cost).toContain('US$0.25')
+    expect(cost).not.toContain('缓存命中率')
+    const tokens = renderToStaticMarkup(createElement(TotalsStrip, { values, metric: 'tokens' }))
+    expect(tokens).toContain('缓存命中率')
+    expect(tokens).toContain('25.0%')
+    expect(tokens).not.toContain('缓存节省')
+    // The 5-column strip keeps its first four entries in order.
+    expect(tokens.match(/<dt>/g)).toHaveLength(5)
+    expect(Array.from(tokens.matchAll(/<dt>(.*?)<\/dt>/g), (match) => match[1]))
+      .toEqual(['处理的 token', '缓存的输入', '未缓存的输入', '输出', '缓存命中率'])
+
+    const empty = renderToStaticMarkup(createElement(TotalsStrip, {
+      values: usageFigures([]), metric: 'tokens'
+    }))
+    expect(empty).toContain('缓存命中率')
+    expect(empty).toContain('—')
   })
 
   it('groups the newest hour first, combining the same slot across local midnight', () => {

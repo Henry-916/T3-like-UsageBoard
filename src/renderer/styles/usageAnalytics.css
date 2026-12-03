@@ -58,6 +58,22 @@
 }
 .ud-usage-chart-y, .ud-usage-chart-x, .ud-usage-chart-plot { position: relative; min-width: 0; }
 .ud-usage-chart-y span { position: absolute; right: 0; translate: 0 -50%; white-space: nowrap; }
+.ud-usage-chart-dual { grid-template-columns: 3.65rem minmax(0, 1fr) 2.6rem; }
+.ud-usage-chart-y-right { grid-column: 3; grid-row: 1; position: relative; min-width: 0; }
+.ud-usage-chart-y-right span {
+  position: absolute;
+  left: 0;
+  translate: 0 -50%;
+  white-space: nowrap;
+  color: color-mix(in srgb, #4ea885 72%, var(--color-subtle));
+}
+.ud-usage-chart-swatch {
+  display: inline-block;
+  flex: none;
+  width: 14px;
+  height: 0;
+  border-top: 1px dashed #4ea885;
+}
 .ud-usage-chart-x { grid-column: 2; }
 .ud-usage-chart-x span { position: absolute; top: 4px; white-space: nowrap; }
 .ud-usage-chart-plot { outline: none; }
@@ -86,6 +102,19 @@
 .ud-usage-chart-row > span:last-child { margin-inline-start: auto; }
 .ud-usage-chart-total { border-top: 1px solid #1f1f1f; margin-top: 4px; padding-top: 4px; font-weight: 500; }
 .ud-usage-chart-total > span:first-child { color: inherit; }
+.ud-usage-chart-rate { margin-top: 2px; }
+.ud-usage-chart-rate > span:first-child { color: var(--color-subtle); }
+
+.model-chart-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.model-chart-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.35;
+  white-space: nowrap;
+  color: var(--color-subtle);
+}
 
 @media (max-width: 740px) {
   .usage-overview .usage-hero { grid-template-columns: minmax(0, 1fr); }

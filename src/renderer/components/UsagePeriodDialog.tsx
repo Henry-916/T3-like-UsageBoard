@@ -5,7 +5,7 @@ import type { UsageBucket, UsageProviderKind, UsageSummary, UsageSummaryInput } 
 import { formatPercent, formatTokens, formatUsd } from '../../shared/usageFormat'
 import { useDaySnapshot } from '../hooks/useDaySnapshot'
 import {
-  formatUsageCost, trendTitle, usageFigures, usageSegments, visibleUsage,
+  formatCacheHitRate, formatUsageCost, trendTitle, usageFigures, usageSegments, visibleUsage,
   type UsageMetric, type UsageModel
 } from '../usagePresentation'
 import { ModelBreakdownTable, type UsagePeriod } from './BreakdownTable'
@@ -193,13 +193,12 @@ export function UsagePeriodDialog({ period, summary, query, metric, hiddenProvid
   }, [active, refresh, refreshing])
 
   const { totals } = values
-  const input = totals.cachedInputTokens + totals.uncachedInputTokens + totals.cacheCreationTokens
   const pricedTokens = values.tokens - values.unpricedTokens
   const stats = [
     ['费用', formatUsageCost(values)],
     ['token', formatTokens(values.tokens)],
     ['每百万 token', values.costUnknown || pricedTokens <= 0 ? '—' : formatUsd(values.costUsd / pricedTokens * 1_000_000)],
-    ['缓存命中率', input > 0 ? formatPercent(totals.cachedInputTokens / input) : '—']
+    ['缓存命中率', formatCacheHitRate(totals)]
   ]
   const chartMetric = values.costUnknown ? 'tokens' : metric
   const share = metric === 'cost'
