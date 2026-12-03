@@ -278,14 +278,10 @@ function availableModels(models: readonly string[]): string[] {
   return [...unique.values()]
 }
 
-function modelMatchScore(model: string, normalized: string, tokens: readonly string[]): number {
+function matchesModel(model: string, normalized: string, tokens: readonly string[]): boolean {
   const haystack = model.toLowerCase()
   const compactHaystack = compact(haystack)
-  if (!tokens.every((token) => tokenMatches(token, haystack, compactHaystack))) return 0
-  if (haystack === normalized) return 4
-  if (haystack.startsWith(normalized)) return 3
-  if (haystack.includes(normalized)) return 2
-  return 1
+  return tokens.every((token) => tokenMatches(token, haystack, compactHaystack))
 }
 
 // Only models that actually appeared in the retained usage window are offered:
@@ -296,28 +292,58 @@ export function filterModelCandidates(
   rows: readonly { id: number; model: string }[],
   rowId: number | null,
   query: string,
-  unpricedModels: ReadonlySet<string> = new Set()
+  unpricedModels: ReadonlySet<string> = new Set(),
+  windowModelTokens: ReadonlyMap<string, number> = new Map(),
+  seenModelTokens: Readonly<Record<string, number>> = {}
 ): string[] {
   const taken = new Set(rows
     .filter((row) => row.id !== rowId)
     .map((row) => row.model.trim().toLowerCase())
     .filter(Boolean))
   const available = availableModels(models).filter((model) => !taken.has(model.toLowerCase()))
-  const unpricedRank = (model: string) => unpricedModels.has(model.toLowerCase()) ? 1 : 0
+  // Keys arrive lowercased, but lookups stay case-insensitive so both window
+  // and 92-day totals survive any caller spelling drift.
+  const windowTokens = lowerTokenMap(windowModelTokens)
+  const seenTokens = lowerTokenMap(new Map(Object.entries(seenModelTokens)))
   const normalized = query.trim().toLowerCase()
   const tokens = normalized.split(/\s+/).filter(Boolean)
-  if (tokens.length === 0) {
-    return available.sort((a, b) => unpricedRank(b) - unpricedRank(a) || a.localeCompare(b))
+  const matching = tokens.length === 0
+    ? available
+    : available.filter((model) => matchesModel(model, normalized, tokens))
+  return matching.sort((a, b) => {
+    const rankA = candidateRank(a, unpricedModels, windowTokens, seenTokens)
+    const rankB = candidateRank(b, unpricedModels, windowTokens, seenTokens)
+    return rankB.inWindow - rankA.inWindow ||
+      rankB.unpriced - rankA.unpriced ||
+      rankB.tokens - rankA.tokens ||
+      a.localeCompare(b)
+  })
+}
+
+function lowerTokenMap<T extends ReadonlyMap<string, number> | Readonly<Record<string, number>>>(source: T) {
+  const entries = source instanceof Map ? [...source.entries()] : Object.entries(source)
+  const map = new Map<string, number>()
+  for (const [name, value] of entries) {
+    const key = name.toLowerCase()
+    map.set(key, (map.get(key) ?? 0) + value)
   }
-  return available
-    .flatMap((model) => {
-      const relevance = modelMatchScore(model, normalized, tokens)
-      return relevance > 0 ? [{ model, relevance }] : []
-    })
-    .sort((a, b) => unpricedRank(b.model) - unpricedRank(a.model) ||
-      b.relevance - a.relevance ||
-      a.model.localeCompare(b.model))
-    .map(({ model }) => model)
+  return map
+}
+
+function candidateRank(
+  model: string,
+  unpricedModels: ReadonlySet<string>,
+  windowTokens: ReadonlyMap<string, number>,
+  seenTokens: ReadonlyMap<string, number>
+) {
+  const key = model.toLowerCase()
+  const windowTokensUsed = windowTokens.get(key)
+  const inWindow = windowTokensUsed !== undefined
+  return {
+    inWindow: inWindow ? 1 : 0,
+    unpriced: unpricedModels.has(key) ? 1 : 0,
+    tokens: inWindow ? windowTokensUsed : seenTokens.get(key) ?? 0
+  }
 }
 
 // Lowercase id → the canonical spelling seen in the usage records.
@@ -547,9 +573,10 @@ type PeakTip = {
   top?: number
 }
 
-export function PriceOverridesDialog({ initialModel, models, unpricedModels, onBack, onClose, onSaved }: {
+export function PriceOverridesDialog({ initialModel, models, unpricedModels, windowModelTokens, seenModelTokens, onClose, onSaved }: {
   initialModel?: string; models: readonly string[]; unpricedModels?: ReadonlySet<string>
-  onBack?: () => void; onClose: () => void; onSaved: () => void
+  windowModelTokens?: ReadonlyMap<string, number>; seenModelTokens?: Readonly<Record<string, number>>
+  onClose: () => void; onSaved: () => void
 }) {
   const [rows, setRows] = useState<PriceRow[] | null>(null)
   const [presets, setPresets] = useState<PricePreset[]>([])
@@ -563,7 +590,7 @@ export function PriceOverridesDialog({ initialModel, models, unpricedModels, onB
   const [activePreset, setActivePreset] = useState(0)
   const [presetTip, setPresetTip] = useState<PresetTip | null>(null)
   const [peakTip, setPeakTip] = useState<PeakTip | null>(null)
-  const [modelPicker, setModelPicker] = useState<{ rowId: number; browseAll: boolean } | null>(null)
+  const [modelPicker, setModelPicker] = useState<{ rowId: number } | null>(null)
   const [modelActive, setModelActive] = useState(0)
   const [modelTip, setModelTip] = useState<PresetTip | null>(null)
   const nextId = useRef(0)
@@ -615,11 +642,11 @@ export function PriceOverridesDialog({ initialModel, models, unpricedModels, onB
   )
 
   const pickerModelRow = modelPicker === null ? undefined : rows?.find((row) => row.id === modelPicker.rowId)
-  // The arrow opens the full list, so its query stays empty; typing filters.
-  const modelQuery = modelPicker === null || modelPicker.browseAll ? '' : pickerModelRow?.model ?? ''
+  const modelQuery = pickerModelRow?.model ?? ''
   const modelCandidates = modelPicker === null
     ? []
-    : filterModelCandidates(models, rows ?? [], modelPicker.rowId, modelQuery, unpricedModels)
+    : filterModelCandidates(models, rows ?? [], modelPicker.rowId, modelQuery, unpricedModels,
+      windowModelTokens, seenModelTokens)
   const activeModelIndex = Math.min(modelActive, Math.max(0, modelCandidates.length - 1))
   const modelOptionId = (index: number) => `${modelMenuId}-option-${index}`
 
@@ -664,28 +691,12 @@ export function PriceOverridesDialog({ initialModel, models, unpricedModels, onB
   }
 
   // Only the preset menu or the model menu may be in the top layer at once.
-  function openModelPicker(row: PriceRow, browseAll: boolean) {
+  function openModelPicker(row: PriceRow) {
     closePicker(false)
     modelAnchor.current = modelInputs.current.get(row.id) ?? modelAnchor.current
-    setModelPicker({ rowId: row.id, browseAll })
-    if (browseAll) {
-      const all = filterModelCandidates(models, rows ?? [], row.id, '', unpricedModels)
-      const index = all.findIndex((model) => model.toLowerCase() === row.model.trim().toLowerCase())
-      setModelActive(index < 0 ? 0 : index)
-    } else {
-      setModelActive(0)
-    }
+    setModelPicker({ rowId: row.id })
+    setModelActive(0)
     setModelTip(null)
-  }
-
-  function toggleModelPicker(row: PriceRow) {
-    if (modelPicker?.rowId === row.id && (modelPicker.browseAll || row.model.trim() === '')) {
-      closeModelPicker()
-      return
-    }
-    const input = modelInputs.current.get(row.id)
-    if (input && input.ownerDocument.activeElement !== input) focusModelInput(input, true)
-    openModelPicker(row, true)
   }
 
   function selectModel(row: PriceRow, model: string) {
@@ -696,12 +707,12 @@ export function PriceOverridesDialog({ initialModel, models, unpricedModels, onB
 
   function changeModel(row: PriceRow, value: string) {
     edit(row.id, (item) => ({ ...item, model: value }))
-    if (modelPicker?.rowId === row.id && !modelPicker.browseAll) {
+    if (modelPicker?.rowId === row.id) {
       setModelActive(0)
       setModelTip(null)
       return
     }
-    openModelPicker(row, false)
+    openModelPicker(row)
   }
 
   function blurModelRow(row: PriceRow) {
@@ -757,7 +768,7 @@ export function PriceOverridesDialog({ initialModel, models, unpricedModels, onB
     }
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault()
-      if (!open) { openModelPicker(row, false); return }
+      if (!open) { openModelPicker(row); return }
       if (modelCandidates.length === 0) return
       const step = event.key === 'ArrowDown' ? 1 : -1
       setModelActive((index) => (index + step + modelCandidates.length) % modelCandidates.length)
@@ -1023,7 +1034,7 @@ export function PriceOverridesDialog({ initialModel, models, unpricedModels, onB
   }
 
   return (
-    <UsageDialog title="自定义模型价格" wide busy={saving} onBack={onBack} onClose={onClose}>
+    <UsageDialog title="自定义模型价格" wide busy={saving} onClose={onClose}>
       <form className="dialog-form" onSubmit={(event) => void save(event)} aria-busy={saving}
         onKeyDownCapture={(event) => {
           if (event.key !== 'Escape') return
@@ -1102,16 +1113,10 @@ export function PriceOverridesDialog({ initialModel, models, unpricedModels, onB
                                       if (node && focusRow.current === row.id && !row.model) { node.focus(); focusRow.current = null }
                                     }}
                                     onFocus={() => {
-                                      if (!restoringModelFocus.current && modelPicker?.rowId !== row.id) openModelPicker(row, false)
+                                      if (!restoringModelFocus.current && modelPicker?.rowId !== row.id) openModelPicker(row)
                                     }}
                                     onChange={(event) => changeModel(row, event.target.value)}
                                     onKeyDown={(event) => onModelKeyDown(event, row)} />
-                                  <button type="button" className="price-model-chevron" tabIndex={-1}
-                                    aria-label="浏览全部已出现模型" disabled={saving}
-                                    onPointerDown={(event) => event.preventDefault()}
-                                    onClick={() => toggleModelPicker(row)}>
-                                    <ChevronDown size={13} aria-hidden="true" />
-                                  </button>
                                 </div>
                               ) : (
                                 <span className="price-model-name wrap-anywhere">{row.model}</span>
@@ -1333,7 +1338,7 @@ export function PriceOverridesDialog({ initialModel, models, unpricedModels, onB
         </div>
         <footer className="dialog-footer">
           <button type="button" className="action-button" disabled={saving}
-            onClick={() => (onBack ?? onClose)()}>取消</button>
+            onClick={onClose}>取消</button>
           <button type="submit" className="action-button primary-action" disabled={saving || rows === null || !changed}>
             {saving ? '正在保存…' : '保存'}
           </button>

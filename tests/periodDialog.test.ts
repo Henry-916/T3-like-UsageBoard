@@ -201,6 +201,12 @@ describe('usage period titles and local day bounds', () => {
     expect(localDayStart('2026-11-01', 'America/New_York')).toBe(Date.parse('2026-11-01T04:00:00.000Z'))
     // Santiago skips local midnight on 2026-09-06: the day starts at 01:00 -03.
     expect(localDayStart('2026-09-06', 'America/Santiago')).toBe(Date.parse('2026-09-06T04:00:00.000Z'))
+    // Amman repeats local midnight on 2021-10-29 (25h day): the day starts at
+    // the earliest 00:00 (+03), not the repeated second one (+02).
+    expect(localDayStart('2021-10-29', 'Asia/Amman')).toBe(Date.parse('2021-10-28T21:00:00.000Z'))
+    expect(dayHourlyQuery('2021-10-29', 'Asia/Amman')).toMatchObject({
+      sinceTime: '2021-10-28T21:00:00.000Z', untilTime: '2021-10-29T22:00:00.000Z'
+    })
     expect(dayHourlyQuery('2026-11-28', 'Asia/Shanghai')).toEqual({
       sinceDay: '2026-11-28', untilDay: '2026-11-28', timeZone: 'Asia/Shanghai', resolution: 'hour',
       sinceTime: '2026-11-27T16:00:00.000Z', untilTime: '2026-11-28T16:00:00.000Z'
@@ -353,6 +359,12 @@ describe('UsagePeriodDialog day detail', () => {
     expect(nodes.filter(({ type }) => type === 'h3').map(({ props }) => props.children))
       .toContain('每小时费用')
     expect(nodes.some(({ type, props }) => type === 'h3' && props.children === '模型明细')).toBe(true)
+    const order = nodes.map((node) => {
+      if (node.type === 'h3' && node.props.children === '每小时费用') return 'chart'
+      if (node.type === 'dl' && node.props.className === 'model-stats') return 'stats'
+      return ''
+    })
+    expect(order.indexOf('chart')).toBeLessThan(order.indexOf('stats'))
   })
 
   it('re-queries the day when the parent summary identity changes', async () => {
@@ -381,58 +393,122 @@ describe('UsagePeriodDialog day detail', () => {
   })
 })
 
-describe('UsageDialog back-step and close distinction', () => {
+describe('UsageDialog layered close', () => {
   const body = createElement('p', null, 'body')
 
-  it('steps back on Escape and on the back button, and closes only with the X', () => {
-    const onBack = vi.fn()
+  it('has no back button and closes on Escape or the X', () => {
     const onClose = vi.fn()
-    let nodes = renderView(() => UsageDialog({ title: '时段', onBack, onClose, children: body }))
-    const dialog = byType(nodes, 'dialog')!
-    const back = byClass(nodes, 'dialog-back')!
-    expect(back.props['aria-label']).toBe('返回上一层')
-    expect(back.props.title).toBe('返回 (Esc)')
-    expect(byClass(nodes, 'dialog-close')!.props.title).toBe('关闭')
-    back.props.onClick!()
-    expect(onBack).toHaveBeenCalledOnce()
-    expect(onClose).not.toHaveBeenCalled()
-
-    dialog.props.onCancel!({ preventDefault: vi.fn() })
-    expect(onBack).toHaveBeenCalledTimes(2)
-    expect(onClose).not.toHaveBeenCalled()
-
-    byClass(nodes, 'dialog-close')!.props.onClick!()
-    expect(onClose).toHaveBeenCalledOnce()
-  })
-
-  it('ignores Escape while busy and falls back to closing without a back step', () => {
-    const onBack = vi.fn()
-    const onClose = vi.fn()
-    let nodes = renderView(() => UsageDialog({ title: '时段', onBack, onClose, busy: true, children: body }))
-    byType(nodes, 'dialog')!.props.onCancel!({ preventDefault: vi.fn() })
-    expect(onBack).not.toHaveBeenCalled()
-    expect(onClose).not.toHaveBeenCalled()
-
-    nodes = renderView(() => UsageDialog({ title: '模型', onClose, children: body }))
+    const nodes = renderView(() => UsageDialog({ title: '时段', onClose, children: body }))
     expect(byClass(nodes, 'dialog-back')).toBeUndefined()
     expect(byClass(nodes, 'dialog-close')!.props.title).toBe('关闭 (Esc)')
     byType(nodes, 'dialog')!.props.onCancel!({ preventDefault: vi.fn() })
     expect(onClose).toHaveBeenCalledOnce()
+    byClass(nodes, 'dialog-close')!.props.onClick!()
+    expect(onClose).toHaveBeenCalledTimes(2)
+  })
+
+  it('ignores Escape while busy', () => {
+    const onClose = vi.fn()
+    const nodes = renderView(() => UsageDialog({ title: '模型', onClose, busy: true, children: body }))
+    byType(nodes, 'dialog')!.props.onCancel!({ preventDefault: vi.fn() })
+    expect(onClose).not.toHaveBeenCalled()
   })
 })
 
-describe('model detail back wiring', () => {
-  it('passes onBack through to UsageDialog so Escape returns to the period', () => {
+describe('model detail period scoping', () => {
+  const model = { provider: 'codex' as const, model: 'gpt-5' }
+  const periodBuckets = [
+    bucket({ hourStart: '2026-11-28T06:53:00.000Z', costUsd: 1 }),
+    bucket({ hourStart: '2026-11-28T06:53:00.000Z', provider: 'claude', costUsd: 1 }),
+    bucket({ day: '2026-11-27', hourStart: '2026-11-28T07:53:00.000Z', costUsd: 9 })
+  ]
+
+  function mount(period?: UsagePeriod, extra: Partial<Parameters<typeof UsageModelDialog>[0]> = {}) {
+    const props = {
+      model, buckets: periodBuckets, query: dayQuery, metric: 'cost' as const,
+      hiddenProviders: new Set<UsageProviderKind>(), onRefresh: vi.fn(), onPrice: vi.fn(), onClose: vi.fn(),
+      ...(period ? { period } : {}), ...extra
+    }
+    const nodes = renderView(() => UsageModelDialog(props))
+    return { nodes, props }
+  }
+
+  it('keeps the full-window data and chart when opened from the main table', () => {
     stubWindow()
-    const onBack = vi.fn()
-    const onClose = vi.fn()
-    const nodes = renderView(() => UsageModelDialog({
-      model: { provider: 'codex', model: 'gpt-5' }, buckets: [bucket()], query: dayQuery, metric: 'cost',
-      hiddenProviders: new Set<never>(), onRefresh: vi.fn(), onPrice: vi.fn(), onBack, onClose
-    }))
+    const { nodes } = mount()
     const dialog = byType(nodes, UsageDialog)!
-    expect(dialog.props.onBack).toBe(onBack)
-    expect(dialog.props.onClose).toBe(onClose)
+    expect(dialog.props.subtitle).toBe('Codex · 90.9% 费用占比')
+    expect(nodes.some(({ type }) => type === UsageProviderChart)).toBe(true)
+    expect(byType(nodes, UsageProviderChart)!.props.query).toBe(dayQuery)
+    expect(nodes.filter(({ type }) => type === 'dd').map(({ props }) => props.children)[0]).toBe('US$10.00')
+  })
+
+  it('aggregates only the selected hour and skips the single-point chart', () => {
+    stubWindow()
+    const { nodes } = mount({ kind: 'hour', hourStart: '2026-11-28T06:53:00.000Z' })
+    const dialog = byType(nodes, UsageDialog)!
+    expect(dialog.props.subtitle).toBe('Codex · 11月28日 14:53–15:53 · 50.0% 费用占比')
+    expect(nodes.filter(({ type }) => type === 'dd').map(({ props }) => props.children))
+      .toEqual(['US$1.00', '2K', 'US$500.00', '33.3%'])
+    expect(nodes.some(({ type }) => type === UsageProviderChart)).toBe(false)
+  })
+
+  it('aggregates only the selected day and charts that model over its 24 hours', async () => {
+    const daySummary = summary([
+      bucket({ day: '2026-11-28', hourStart: '2026-11-27T16:30:00.000Z', costUsd: 0.5 }),
+      bucket({ day: '2026-11-28', hourStart: '2026-11-28T05:00:00.000Z', provider: 'claude', costUsd: 5 }),
+      bucket({ day: '2026-11-28', hourStart: '2026-11-28T06:00:00.000Z', model: 'other', costUsd: 5 })
+    ])
+    const getSummary = vi.fn().mockResolvedValue(daySummary)
+    stubWindow(getSummary)
+    const { nodes } = mount({ kind: 'day', day: '2026-11-28' })
+    const hourly = dayHourlyQuery('2026-11-28', 'Asia/Shanghai')
+    expect(getSummary).toHaveBeenCalledWith(hourly)
+    const dialog = byType(nodes, UsageDialog)!
+    expect(dialog.props.subtitle).toBe('Codex · 2026年11月28日 · 50.0% 费用占比')
+    expect(nodes.filter(({ type }) => type === 'dd').map(({ props }) => props.children)[0]).toBe('US$1.00')
+    expect(byClass(nodes, 'skeleton-chart')).toBeTruthy()
+
+    await Promise.resolve()
+    const refreshed = renderView(() => UsageModelDialog({
+      model, buckets: periodBuckets, query: dayQuery, metric: 'cost',
+      hiddenProviders: new Set<UsageProviderKind>(), onRefresh: vi.fn(), onPrice: vi.fn(), onClose: vi.fn(),
+      period: { kind: 'day', day: '2026-11-28' }
+    }))
+    const chart = byType(refreshed, UsageProviderChart)!
+    expect(chart.props.query).toEqual(hourly)
+    expect(chart.props.buckets).toHaveLength(1)
+    expect(chart.props.buckets![0]!.model).toBe('gpt-5')
+  })
+
+  it('keeps the inline retry visible when a re-read fails after a good snapshot', async () => {
+    const daySummary = summary([
+      bucket({ day: '2026-11-28', hourStart: '2026-11-27T16:30:00.000Z' })
+    ])
+    let fail = false
+    const getSummary = vi.fn(() => fail ? Promise.reject(new Error('offline')) : Promise.resolve(daySummary))
+    stubWindow(getSummary)
+    const period: UsagePeriod = { kind: 'day', day: '2026-11-28' }
+    const { props } = mount(period)
+    await Promise.resolve()
+    let nodes = renderView(() => UsageModelDialog(props))
+    expect(byType(nodes, UsageProviderChart)).toBeTruthy()
+
+    fail = true
+    const refreshed = { ...props, buckets: [...props.buckets] }
+    nodes = renderView(() => UsageModelDialog(refreshed))
+    await Promise.resolve()
+    nodes = renderView(() => UsageModelDialog(refreshed))
+    expect(nodes.some(({ type, props: node }) =>
+      type === 'p' && node.children === '无法读取逐小时用量。')).toBe(true)
+    expect(nodes.some(({ type }) => type === UsageProviderChart)).toBe(false)
+
+    fail = false
+    nodes.find(({ type, props: node }) => type === 'button' && node.children === '重试')!.props.onClick!()
+    nodes = renderView(() => UsageModelDialog(refreshed))
+    await Promise.resolve()
+    nodes = renderView(() => UsageModelDialog(refreshed))
+    expect(byType(nodes, UsageProviderChart)).toBeTruthy()
   })
 })
 

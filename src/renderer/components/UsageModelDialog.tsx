@@ -4,23 +4,34 @@ import type { UsageBucket, UsageModelPrice, UsageProviderKind, UsageSummaryInput
 import { describePeakSchedules, peakPeriodLabel } from '../../shared/pricingMultipliers'
 import { formatPercent, formatTokens, formatUsd } from '../../shared/usageFormat'
 import { formatUsageCost, providerInfo, trendTitle, usageFigures, usageSegments, visibleUsage, type UsageMetric, type UsageModel } from '../usagePresentation'
+import { useDaySnapshot } from '../hooks/useDaySnapshot'
 import { ProviderMark } from './ProviderMark'
+import type { UsagePeriod } from './BreakdownTable'
 import { UsageDialog } from './UsageDialog'
+import { dayHourlyQuery, periodTitle, selectPeriodBuckets } from './UsagePeriodDialog'
 import { UsageProviderChart } from './UsageProviderChart'
 import { UsageShareBar } from './UsageShareBar'
 
-export function UsageModelDialog({ model, buckets, query, metric, hiddenProviders, price, onRefresh, onPrice, onBack, onClose }: {
+export function UsageModelDialog({ model, buckets, query, metric, hiddenProviders, price, period, onRefresh, onPrice, onClose }: {
   model: UsageModel; buckets: readonly UsageBucket[]; query: UsageSummaryInput; metric: UsageMetric
   hiddenProviders: ReadonlySet<UsageProviderKind>; price?: UsageModelPrice
+  period?: UsagePeriod
   onRefresh: () => Promise<void> | void
-  onPrice: () => void; onBack?: () => void; onClose: () => void
+  onPrice: () => void; onClose: () => void
 }) {
-  const filteredBuckets = useMemo(() => visibleUsage(buckets, hiddenProviders), [buckets, hiddenProviders])
+  const periodBuckets = useMemo(() => period ? selectPeriodBuckets(buckets, period) : buckets, [buckets, period])
+  const filteredBuckets = useMemo(() => visibleUsage(periodBuckets, hiddenProviders), [periodBuckets, hiddenProviders])
   const modelBuckets = useMemo(() => filteredBuckets.filter((bucket) => bucket.provider === model.provider &&
     bucket.model === model.model), [filteredBuckets, model])
   const values = useMemo(() => usageFigures(modelBuckets), [modelBuckets])
   const total = useMemo(() => usageFigures(filteredBuckets).costUsd, [filteredBuckets])
   const [refreshing, setRefreshing] = useState(false)
+
+  const dayQuery = useMemo(
+    () => period?.kind === 'day' ? dayHourlyQuery(period.day, query.timeZone) : null,
+    [period, query.timeZone]
+  )
+  const day = useDaySnapshot(dayQuery, buckets)
 
   // Stage 1 ends the spinner; the background stage 2 never re-locks the button.
   const refresh = useCallback(async () => {
@@ -59,14 +70,22 @@ export function UsageModelDialog({ model, buckets, query, metric, hiddenProvider
     ['缓存命中率', input > 0 ? formatPercent(totals.cachedInputTokens / input) : '—']
   ]
   const chartMetric = values.costUnknown ? 'tokens' : metric
+  const daySummary = day.summary
+  const dayModelBuckets = daySummary
+    ? visibleUsage(daySummary.buckets, hiddenProviders).filter((bucket) =>
+      bucket.provider === model.provider && bucket.model === model.model)
+    : []
+  const trendQuery = dayQuery ?? query
+  const periodLabel = period ? periodTitle(period, query.timeZone) : undefined
+  const subtitle = `${providerInfo[model.provider].label}${periodLabel ? ` · ${periodLabel}` : ''}${!values.costUnknown && total > 0
+    ? ` · ${formatPercent(values.costUsd / total)} 费用占比` : ''}`
   return (
-    <UsageDialog onClose={onClose} onBack={onBack}
+    <UsageDialog onClose={onClose}
       title={<>
         <ProviderMark provider={model.provider} className="size-5" />{model.model}
         {price && <ModelPriceNote price={price} timeZone={query.timeZone} />}
       </>}
-      subtitle={`${providerInfo[model.provider].label}${!values.costUnknown && total > 0
-        ? ` · ${formatPercent(values.costUsd / total)} 费用占比` : ''}`}
+      subtitle={subtitle}
       headerActions={(
         <button type="button" className="icon-button" aria-label="刷新用量" title="刷新用量 (R)"
           aria-busy={refreshing} disabled={refreshing} onClick={() => void refresh()}>
@@ -82,10 +101,24 @@ export function UsageModelDialog({ model, buckets, query, metric, hiddenProvider
             </div>
           ))}
         </dl>
-        <section className="flex min-w-0 flex-col gap-3">
-          <h3 className="section-title">{trendTitle(query, chartMetric)}</h3>
-          <UsageProviderChart buckets={modelBuckets} query={query} metric={chartMetric} />
-        </section>
+        {(!period || period.kind === 'day') && (
+          <section className="flex min-w-0 flex-col gap-3">
+            <h3 className="section-title">{trendTitle(trendQuery, chartMetric)}</h3>
+            {dayQuery ? (day.failed
+              ? (
+                <div className="inline-notice">
+                  <p>无法读取逐小时用量。</p>
+                  <div>
+                    <button type="button" className="action-button" onClick={day.retry}>重试</button>
+                  </div>
+                </div>
+              )
+              : daySummary ? <UsageProviderChart buckets={dayModelBuckets} query={dayQuery} metric={chartMetric} />
+                : <div className="skeleton skeleton-chart" aria-hidden="true" />)
+              : <UsageProviderChart buckets={modelBuckets} query={query} metric={chartMetric} />}
+            {dayQuery && !daySummary && day.pending && <p role="status" className="sr-only">正在读取逐小时用量</p>}
+          </section>
+        )}
         <div className="model-share-grid">
           {!values.costUnknown && <UsageShareBar label="按费用类型统计" segments={usageSegments(values, 'cost')} metric="cost" />}
           <UsageShareBar label="按 token 类型统计" segments={usageSegments(values, 'tokens')} metric="tokens" />

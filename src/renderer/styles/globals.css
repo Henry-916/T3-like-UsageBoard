@@ -289,7 +289,6 @@ button:disabled { cursor: default; }
 .dialog-title-row { display: flex; align-items: center; gap: 6px; }
 .dialog-header h2 { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 18px; font-weight: 600; overflow-wrap: anywhere; }
 .dialog-header p { margin-top: 5px; color: var(--color-subtle); font-size: 12px; }
-.dialog-title-row:has(.dialog-back) + p { margin-inline-start: 36px; }
 .dialog-header-actions { position: absolute; top: 14px; right: 14px; display: flex; align-items: center; gap: 2px; }
 .dialog-close { position: static; }
 .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 16px 20px; }

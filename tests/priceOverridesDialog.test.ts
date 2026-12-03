@@ -820,7 +820,7 @@ describe('filterModelCandidates', () => {
       .toEqual(['zai/glm-5.3', 'aaa/first', 'openai/gpt-6.2'])
   })
 
-  it('ranks unpriced, then exact, prefix, substring and separator-insensitive hits', () => {
+  it('filters by separator-insensitive tokens while keeping unpriced models first', () => {
     const pool = ['openai/gpt-6.2', 'flash/model', 'zai/flash']
     expect(filterModelCandidates(pool, [], null, 'flash'))
       .toEqual(['flash/model', 'zai/flash'])
@@ -831,6 +831,39 @@ describe('filterModelCandidates', () => {
     expect(filterModelCandidates(pool, [], null, 'gpt6.2')).toEqual(['openai/gpt-6.2'])
     expect(filterModelCandidates(pool, [], null, 'openai 6.2')).toEqual(['openai/gpt-6.2'])
     expect(filterModelCandidates(pool, [], null, 'nope')).toEqual([])
+  })
+
+  it('applies window priority, unpriced, range token volume and name to every query', () => {
+    const pool = [
+      'deepseek/deepseek-v4-pro',
+      'opencsg/deepseek-v4.1-flash',
+      'deepseek/deepseek-v4.1-flash',
+      'opencsg/deepseek-v4.1-mini'
+    ]
+    const windowTokens = new Map([
+      ['opencsg/deepseek-v4.1-flash', 4_000],
+      ['opencsg/deepseek-v4.1-mini', 100]
+    ])
+    const seenTokens = {
+      'deepseek/deepseek-v4-pro': 90_000,
+      'deepseek/deepseek-v4.1-flash': 10_000
+    }
+    const unpriced = new Set(['deepseek/deepseek-v4.1-flash'])
+    expect(filterModelCandidates(pool, [], null, '', unpriced, windowTokens, seenTokens)).toEqual([
+      'opencsg/deepseek-v4.1-flash', 'opencsg/deepseek-v4.1-mini',
+      'deepseek/deepseek-v4.1-flash', 'deepseek/deepseek-v4-pro'
+    ])
+    // Searching "deepsee" keeps the same four-level order, not prefix relevance.
+    expect(filterModelCandidates(pool, [], null, 'deepsee', unpriced, windowTokens, seenTokens)).toEqual([
+      'opencsg/deepseek-v4.1-flash', 'opencsg/deepseek-v4.1-mini',
+      'deepseek/deepseek-v4.1-flash', 'deepseek/deepseek-v4-pro'
+    ])
+    // Case-insensitive lookups still resolve the window and retained totals.
+    expect(filterModelCandidates(
+      ['DEEPSEEK/DEEPSEEK-V4.1-FLASH', 'deepseek/other'], [], null, '',
+      new Set(), new Map([['deepseek/deepseek-v4.1-flash', 10]]),
+      { 'DeepSeek/Other': 5 }
+    )).toEqual(['DEEPSEEK/DEEPSEEK-V4.1-FLASH', 'deepseek/other'])
   })
 })
 
@@ -879,7 +912,7 @@ describe('parseRows model validation', () => {
 })
 
 describe('PriceOverridesDialog model picker', () => {
-  it('focuses the unfocused model field in browse mode and does not reopen after selection', async () => {
+  it('opens on focus, filters by the field text, and keeps the caret after Enter', async () => {
     mockApi(Promise.resolve(presets), { priceOverrides: {} })
     Object.assign(window, {
       innerWidth: 800, innerHeight: 600, addEventListener: vi.fn(), removeEventListener: vi.fn()
@@ -904,34 +937,34 @@ describe('PriceOverridesDialog model picker', () => {
       ;(field.ref as (node: unknown) => void)(input)
     }
     let nodes = render(commit, props)
-    nodes.find(({ props }) => props.className === 'price-model-chevron')!
-      .props.onClick!({ currentTarget: {} as HTMLButtonElement })
-    expect(input.ownerDocument.activeElement).toBe(input)
-    expect(input.setSelectionRange).toHaveBeenLastCalledWith(14, 14)
+    modelInput(nodes).props.onFocus!({ currentTarget: {} as HTMLButtonElement })
     nodes = render(commit, props)
     expect(modelInput(nodes).props['aria-expanded']).toBe(true)
+    // A filled field narrows the list; clearing it reveals every candidate.
+    expect(optionNames(nodes)).toEqual(['openai/gpt-6.2'])
+    modelInput(nodes).props.onChange!({ target: { value: '' } })
+    nodes = render(commit, props)
     expect(optionNames(nodes)).toEqual(['aaa/first', 'openai/gpt-6.2', 'zai/glm-5.3'])
     modelInput(nodes).props.onKeyDown!({ key: 'ArrowDown', preventDefault: vi.fn() })
     nodes = render(commit, props)
     const option = nodes.find(({ props }) => props.className === 'model-picker-option' && props['aria-selected'])!
     expect(elements(option.props.children).find(({ props }) => props.className === 'model-picker-name')!.props.children)
-      .toBe('zai/glm-5.3')
+      .toBe('openai/gpt-6.2')
 
-    // Simulate a selection when the input isn't the active element, so the
-    // post-selection focus actually fires onFocus again.
+    // Selection happens while the rate field has focus, so the caret restore is observable.
     input.ownerDocument.activeElement = rateField
     option.props.onClick!({ currentTarget: {} as HTMLButtonElement })
     render(commit, props)
     nodes = render(commit, props)
+    expect(modelInput(nodes).props.value).toBe('openai/gpt-6.2')
     expect(input.ownerDocument.activeElement).toBe(input)
-    expect(input.setSelectionRange).toHaveBeenLastCalledWith(11, 11)
-    expect(modelInput(nodes).props.value).toBe('zai/glm-5.3')
+    expect(input.setSelectionRange).toHaveBeenLastCalledWith(14, 14)
     expect(modelInput(nodes).props['aria-expanded']).toBe(false)
     expect(panel.matches()).toBe(false)
     expect(panel.showPopover).toHaveBeenCalledOnce()
   })
 
-  it('closes the empty list on the first arrow click after adding a model', async () => {
+  it('opens the whole list on focus for a new empty row', async () => {
     mockApi(Promise.resolve(presets), { priceOverrides: {} })
     Object.assign(window, {
       innerWidth: 800, innerHeight: 600, addEventListener: vi.fn(), removeEventListener: vi.fn()
@@ -944,23 +977,14 @@ describe('PriceOverridesDialog model picker', () => {
     const input = fakeModelInput()
     const attach = (nodes: ReactElement<TestProps>[]) => {
       commitPanel(panel)(nodes)
-      const field = modelInput(nodes).props
-      input.focus.mockImplementation(() => {
-        if (input.ownerDocument.activeElement === input) return
-        input.ownerDocument.activeElement = input
-        field.onFocus!({ currentTarget: input as unknown as HTMLButtonElement })
-      })
-      ;(field.ref as (node: unknown) => void)(input)
+      ;(modelInput(nodes).props.ref as (node: unknown) => void)(input)
     }
     render(attach, props)
     let nodes = render(commitPanel(panel), props)
-    expect(input.ownerDocument.activeElement).toBe(input)
-    expect(modelInput(nodes).props['aria-expanded']).toBe(true)
-    nodes.find(({ props }) => props.className === 'price-model-chevron')!
-      .props.onClick!({ currentTarget: {} as HTMLButtonElement })
+    modelInput(nodes).props.onFocus!({ currentTarget: {} as HTMLButtonElement })
     nodes = render(commitPanel(panel), props)
-    expect(modelInput(nodes).props['aria-expanded']).toBe(false)
-    expect(panel.hidePopover).toHaveBeenCalledOnce()
+    expect(modelInput(nodes).props['aria-expanded']).toBe(true)
+    expect(optionNames(nodes)).toEqual(['aaa/first', 'openai/gpt-6.2', 'zai/glm-5.3'])
   })
 
   it('dismisses and validates on outside pointerdown even without an input blur', async () => {
@@ -1008,12 +1032,11 @@ describe('PriceOverridesDialog model picker', () => {
     expect(input.props['aria-expanded']).toBe(false)
     expect(input.props['aria-controls'])
       .toBe(nodes.find(({ props }) => props.role === 'listbox' && props.className === 'model-picker-list')!.props.id)
-    const chevron = nodes.find(({ props }) => props.className === 'price-model-chevron')!
-    expect(chevron.props.tabIndex).toBe(-1)
-    expect(elements(chevron.props.children)[0]!.props.size).toBe(13)
-    const preventDefault = vi.fn()
-    chevron.props.onPointerDown!({ preventDefault })
-    expect(preventDefault).toHaveBeenCalledOnce()
+    // The in-field chevron and its reserved padding are gone.
+    expect(nodes.some(({ props }) => props.className === 'price-model-chevron')).toBe(false)
+    const combobox = modelWrapper(nodes)
+    expect(elements(combobox.props.children)).toHaveLength(1)
+    expect(combobox.props.children).toBe(input)
   })
 
   it('filters while typing, marks unpriced models, and picks on Enter without submitting', async () => {
@@ -1153,44 +1176,43 @@ describe('PriceOverridesDialog model picker', () => {
     expect(396 + 40).toBeLessThanOrEqual(440)
   })
 
-  it('browses every available model from the arrow and highlights the filled one', async () => {
-    mockApi(Promise.resolve(presets), {
-      priceOverrides: { saved: { inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 2 } }
-    })
+  it('orders focused candidates by current window, unpriced, token volume, then name', async () => {
+    mockApi(Promise.resolve(presets), { priceOverrides: {} })
     Object.assign(window, {
       innerWidth: 800, innerHeight: 600, addEventListener: vi.fn(), removeEventListener: vi.fn()
     })
-    render(undefined, {
-      initialModel: 'openai/gpt-6.2', models: seenModels, unpricedModels: new Set(['zai/glm-5.3'])
-    })
+    const props = {
+      models: [...seenModels, 'opencsg/deepseek-v4.1-flash'],
+      unpricedModels: new Set(['zai/glm-5.3']),
+      windowModelTokens: new Map([
+        ['opencsg/deepseek-v4.1-flash', 5000],
+        ['aaa/first', 120]
+      ]),
+      seenModelTokens: { 'openai/gpt-6.2': 9000, 'zai/glm-5.3': 700 }
+    }
+    render(undefined, props)
     await Promise.resolve()
+    addModelRow(render(undefined, props))
     const { panel } = modelMenuPanel()
-    let nodes = render(commitPanel(panel), {
-      initialModel: 'openai/gpt-6.2', models: seenModels, unpricedModels: new Set(['zai/glm-5.3'])
-    })
+    let nodes = render(commitPanel(panel), props)
     ;(modelInput(nodes).props.ref as (node: unknown) => void)(fakeModelInput())
-    nodes.find(({ props }) => props.className === 'price-model-chevron')!
-      .props.onClick!({ currentTarget: {} as HTMLButtonElement })
-    nodes = render(commitPanel(panel), {
-      initialModel: 'openai/gpt-6.2', models: seenModels, unpricedModels: new Set(['zai/glm-5.3'])
-    })
-    expect(optionNames(nodes)).toEqual(['zai/glm-5.3', 'aaa/first', 'openai/gpt-6.2'])
-    const options = nodes.filter(({ props }) => props.className === 'model-picker-option')
-    const highlighted = options.find(({ props }) => props['aria-selected'])!
-    expect(elements(highlighted.props.children)
-      .find(({ props }) => props.className === 'model-picker-name')!.props.children).toBe('openai/gpt-6.2')
-    expect(modelInput(nodes).props['aria-activedescendant']).toBe(highlighted.props.id)
-    expect(elements(options[0]!.props.children).find(({ props }) => props.className === 'model-picker-badge')!
-      .props.children).toBe('未定价')
-    expect(elements(options[1]!.props.children).some(({ props }) => props.className === 'model-picker-badge'))
+    modelInput(nodes).props.onFocus!({ currentTarget: {} as HTMLButtonElement })
+    nodes = render(commitPanel(panel), props)
+    // Current-window models first by window tokens, then unpriced history,
+    // then the rest of history by retained tokens.
+    expect(optionNames(nodes)).toEqual([
+      'opencsg/deepseek-v4.1-flash', 'aaa/first', 'zai/glm-5.3', 'openai/gpt-6.2'
+    ])
+    const options = nodes.filter(({ props: option }) => option.className === 'model-picker-option')
+    expect(elements(options[0]!.props.children).some(({ props: child }) => child.className === 'model-picker-badge'))
       .toBe(false)
+    expect(elements(options[2]!.props.children).find(({ props: child }) => child.className === 'model-picker-badge')!
+      .props.children).toBe('未定价')
 
-    // Typing drops out of the browse list and filters again.
-    modelInput(nodes).props.onChange!({ target: { value: 'aaa' } })
-    nodes = render(commitPanel(panel), {
-      initialModel: 'openai/gpt-6.2', models: seenModels, unpricedModels: new Set(['zai/glm-5.3'])
-    })
-    expect(optionNames(nodes)).toEqual(['aaa/first'])
+    // Searching keeps the same four-level ordering, not relevance ranking.
+    modelInput(nodes).props.onChange!({ target: { value: 'deepsee' } })
+    nodes = render(commitPanel(panel), props)
+    expect(optionNames(nodes)).toEqual(['opencsg/deepseek-v4.1-flash'])
   })
 
   it('shows a quiet hint when nothing matches and closes only the list on Escape', async () => {
@@ -1272,19 +1294,12 @@ describe('PriceOverridesDialog model picker', () => {
     expect(modelInput(nodes).props.value).toBe('aaa/first')
   })
 
-  it('returns one level from the cancel button when it has a back step', async () => {
+  it('closes the dialog from the cancel button', async () => {
     mockApi(Promise.resolve(presets), { priceOverrides: {} })
     render()
     await Promise.resolve()
-    const onBack = vi.fn()
     const onClose = vi.fn()
-    let nodes = render(undefined, { onBack, onClose })
-    nodes.find(({ type, props }) => type === 'button' && props.children === '取消')!
-      .props.onClick!({ currentTarget: {} as HTMLButtonElement })
-    expect(onBack).toHaveBeenCalledOnce()
-    expect(onClose).not.toHaveBeenCalled()
-
-    nodes = render(undefined, { onClose })
+    const nodes = render(undefined, { onClose })
     nodes.find(({ type, props }) => type === 'button' && props.children === '取消')!
       .props.onClick!({ currentTarget: {} as HTMLButtonElement })
     expect(onClose).toHaveBeenCalledOnce()

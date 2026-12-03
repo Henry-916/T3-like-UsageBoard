@@ -2,7 +2,7 @@ import { readdir, realpath, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { discoverAccounts, pathKey, providers } from '../accounts/discovery'
 import { readConfig } from '../configStore'
-import { usageSummaryInputSchema } from '../../shared/types'
+import { totalTokens, usageSummaryInputSchema } from '../../shared/types'
 import { normalizeModelId } from '../../shared/modelNormalize'
 import type { PriceOverrides, UsageModelPrice, UsageProviderKind, UsageRecord, UsageSource, UsageSummary, UsageSummaryInput } from '../../shared/types'
 import { aggregateUsage, createUsageWindowFilter, mergeUsageCopies } from './aggregation'
@@ -116,8 +116,8 @@ function modelInventory(
   pricing: PricingResult,
   overrides: PriceOverrides,
   opencodePricing: OpenCodePriceTables
-): { seenModels: string[]; unpricedModels: string[] } {
-  const seen = new Set<string>()
+): Required<Pick<UsageSummary, 'seenModels' | 'unpricedModels' | 'seenModelTokens'>> {
+  const seen = new Map<string, number>()
   const unpriced = new Set<string>()
   // One representative per provider/model pair: a rateModel-carrying copy when
   // available, plus whether any copy reported a real (non-zero) total.
@@ -129,7 +129,7 @@ function modelInventory(
   for (const provider of providers) {
     for (const record of byProvider.get(provider) ?? []) {
       const model = normalizeModelId(provider, record.model)
-      seen.add(model)
+      seen.set(model, (seen.get(model) ?? 0) + totalTokens(record.totals))
       const key = `${provider}\u0000${model}`
       const nonZero = record.reportedCostUsd !== 0
       const group = groups.get(key)
@@ -148,8 +148,9 @@ function modelInventory(
     if (hasNonZeroReport) unpriced.add(model)
   }
   return {
-    seenModels: [...seen].sort(),
+    seenModels: [...seen.keys()].sort(),
     unpricedModels: [...unpriced].sort(),
+    seenModelTokens: Object.fromEntries(seen),
   }
 }
 

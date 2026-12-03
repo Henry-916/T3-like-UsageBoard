@@ -169,6 +169,8 @@ export interface UsageSummary {
   seenModels?: string[]
   /** The subset of `seenModels` whose effective rate is still missing. */
   unpricedModels?: string[]
+  /** Token totals by normalized model ID across the retained 92-day snapshot. */
+  seenModelTokens?: Record<string, number>
 }
 
 export interface UsageModelPriceTier {

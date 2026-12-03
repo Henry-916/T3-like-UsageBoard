@@ -5,9 +5,8 @@ import { UsageModelDialog } from '../src/renderer/components/UsageModelDialog'
 import { EMPTY_TOTALS, type UsageProviderKind } from '../src/shared/types'
 
 vi.mock('../src/renderer/components/UsageDialog', () => ({
-  UsageDialog: ({ title, subtitle, children, headerActions, onBack }: any) =>
-    createElement('section', null, onBack ? createElement('span', { 'data-back': 'yes' }) : null,
-      title, subtitle, headerActions, children)
+  UsageDialog: ({ title, subtitle, children, headerActions }: any) =>
+    createElement('section', null, title, subtitle, headerActions, children)
 }))
 
 it('renders a 3-column peak/off-peak table for off-peak discount models and refresh action', () => {
@@ -138,19 +137,4 @@ it('shows a dash for cache rates a price does not declare', () => {
   expect(html).toContain('缓存读取')
   expect(html).toContain('缓存创建')
   expect(html.match(/>—</g)).toHaveLength(2)
-})
-
-it('hands the back step and close action to UsageDialog separately', () => {
-  const onBack = () => undefined
-  const onClose = () => undefined
-  const html = renderToStaticMarkup(createElement(UsageModelDialog, {
-    model: { provider: 'opencode', model: 'private/model' },
-    buckets: [],
-    query: { sinceDay: '2026-11-01', untilDay: '2026-11-24', timeZone: 'Asia/Shanghai' },
-    metric: 'cost',
-    hiddenProviders: new Set<UsageProviderKind>(),
-    onRefresh: async () => undefined,
-    onPrice: () => undefined, onBack, onClose
-  }))
-  expect(html).toContain('data-back="yes"')
 })

@@ -1,8 +1,9 @@
 import { RefreshCw } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { timeZoneOffsetMinutes } from '../../shared/pricingMultipliers'
 import type { UsageBucket, UsageProviderKind, UsageSummary, UsageSummaryInput } from '../../shared/types'
 import { formatPercent, formatTokens, formatUsd } from '../../shared/usageFormat'
+import { useDaySnapshot } from '../hooks/useDaySnapshot'
 import {
   formatUsageCost, trendTitle, usageFigures, usageSegments, visibleUsage,
   type UsageMetric, type UsageModel
@@ -82,6 +83,13 @@ export function localDayStart(day: string, timeZone: string): number {
     if (next === start) break
     start = next
   }
+  // A fall-back transition can repeat local midnight, so the same calendar day
+  // has two exact 00:00 instants. The day starts at the earliest one; sampling
+  // the pre-transition offset finds it instead of keeping the converged second.
+  for (const sample of [utcMidnight - 26 * HOUR_MS, utcMidnight]) {
+    const candidate = utcMidnight - timeZoneOffsetMinutes(timeZone, sample) * MINUTE_MS
+    if (candidate < start && isLocalMidnight(candidate, day, timeZone)) start = candidate
+  }
   return isLocalMidnight(start, day, timeZone)
     ? start
     : firstInstantOfDay(day, timeZone, utcMidnight)
@@ -130,11 +138,6 @@ export function selectPeriodBuckets(buckets: readonly UsageBucket[], period: Usa
     : buckets.filter((bucket) => bucket.day === period.day)
 }
 
-function sameQuery(a: UsageSummaryInput, b: UsageSummaryInput): boolean {
-  return a.sinceDay === b.sinceDay && a.untilDay === b.untilDay && a.timeZone === b.timeZone &&
-    a.sinceTime === b.sinceTime && a.untilTime === b.untilTime
-}
-
 export function UsagePeriodDialog({ period, summary, query, metric, hiddenProviders, onRefresh, onSelectModel, onClose }: {
   period: UsagePeriod
   summary: UsageSummary
@@ -157,39 +160,8 @@ export function UsagePeriodDialog({ period, summary, query, metric, hiddenProvid
   const values = useMemo(() => usageFigures(periodBuckets), [periodBuckets])
   const windowValues = useMemo(() => usageFigures(visibleUsage(summary.buckets, hiddenProviders)),
     [hiddenProviders, summary.buckets])
-  const [dayState, setDayState] = useState<{ summary: UsageSummary; query: UsageSummaryInput } | null>(null)
-  const [dayPending, setDayPending] = useState(false)
-  const [dayFailed, setDayFailed] = useState(false)
-  const [retry, setRetry] = useState(0)
+  const day = useDaySnapshot(dayQuery, summary)
   const [refreshing, setRefreshing] = useState(false)
-  const sequence = useRef(0)
-
-  // A new day or a parent refresh/reprice (new summary identity) re-reads the
-  // in-memory hourly snapshot; stale responses never overwrite newer ones.
-  useEffect(() => {
-    if (!dayQuery) {
-      sequence.current++
-      setDayState(null)
-      setDayPending(false)
-      setDayFailed(false)
-      return
-    }
-    const id = ++sequence.current
-    let live = true
-    setDayPending(true)
-    setDayFailed(false)
-    void window.usageApi.getSummary(dayQuery).then((next) => {
-      if (!live || id !== sequence.current) return
-      setDayState({ summary: next, query: dayQuery })
-      setDayPending(false)
-    }, () => {
-      if (!live || id !== sequence.current) return
-      setDayPending(false)
-      setDayFailed(true)
-    })
-    return () => { live = false }
-    // `summary` is deliberately a dependency: its identity marks a new snapshot.
-  }, [dayQuery, retry, summary])
 
   const refresh = useCallback(async () => {
     if (refreshing) return
@@ -234,7 +206,7 @@ export function UsagePeriodDialog({ period, summary, query, metric, hiddenProvid
   const subtitle = share === null
     ? undefined
     : `${metric === 'cost' ? '占费用的' : '占 token 的'} ${formatPercent(share)}`
-  const daySummary = dayState && dayQuery && sameQuery(dayState.query, dayQuery) ? dayState.summary : null
+  const daySummary = day.summary
   const dayBuckets = daySummary ? visibleUsage(daySummary.buckets, hiddenProviders) : []
   return (
     <UsageDialog wide onClose={onClose}
@@ -247,6 +219,21 @@ export function UsagePeriodDialog({ period, summary, query, metric, hiddenProvid
         </button>
       )}>
       <div className="dialog-body model-dialog-body">
+        {!hourly && dayQuery && (
+          <section className="flex min-w-0 flex-col gap-3">
+            <h3 className="section-title">{trendTitle(dayQuery, chartMetric)}</h3>
+            {day.failed ? (
+              <div className="inline-notice">
+                <p>无法读取逐小时用量。</p>
+                <div>
+                  <button type="button" className="action-button" onClick={day.retry}>重试</button>
+                </div>
+              </div>
+            ) : daySummary ? <UsageProviderChart buckets={dayBuckets} query={dayQuery} metric={chartMetric} /> :
+              <div className="skeleton skeleton-chart" aria-hidden="true" />}
+            {!daySummary && day.pending && <p role="status" className="sr-only">正在读取逐小时用量</p>}
+          </section>
+        )}
         <dl className="model-stats">
           {stats.map(([label, value]) => (
             <div className="stat" key={label}>
@@ -259,21 +246,6 @@ export function UsagePeriodDialog({ period, summary, query, metric, hiddenProvid
           {!values.costUnknown && <UsageShareBar label="按费用类型统计" segments={usageSegments(values, 'cost')} metric="cost" />}
           <UsageShareBar label="按 token 类型统计" segments={usageSegments(values, 'tokens')} metric="tokens" />
         </div>
-        {!hourly && dayQuery && (
-          <section className="flex min-w-0 flex-col gap-3">
-            <h3 className="section-title">{trendTitle(dayQuery, chartMetric)}</h3>
-            {daySummary ? <UsageProviderChart buckets={dayBuckets} query={dayQuery} metric={chartMetric} /> :
-              dayFailed ? (
-                <div className="inline-notice">
-                  <p>无法读取逐小时用量。</p>
-                  <div>
-                    <button type="button" className="action-button" onClick={() => setRetry((value) => value + 1)}>重试</button>
-                  </div>
-                </div>
-              ) : <div className="skeleton skeleton-chart" aria-hidden="true" />}
-            {!daySummary && dayPending && <p role="status" className="sr-only">正在读取逐小时用量</p>}
-          </section>
-        )}
         <section className="flex min-w-0 flex-col gap-3">
           <h3 className="section-title">模型明细</h3>
           <ModelBreakdownTable buckets={periodBuckets} values={values} metric={metric} onModel={onSelectModel} />

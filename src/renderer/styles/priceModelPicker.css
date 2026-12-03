@@ -9,21 +9,9 @@
   min-width: 0;
 }
 
-/* Leave room for the in-field chevron without changing the 30px row height. */
-.price-model-combobox .price-model-input { width: 100%; padding-inline-end: 26px; }
-
-.price-model-chevron {
-  position: absolute;
-  inset-block: 1px;
-  inset-inline-end: 1px;
-  display: grid;
-  width: 22px;
-  place-items: center;
-  border-radius: 0 4px 4px 0;
-  color: var(--color-subtle);
-}
-.price-model-chevron:hover:not(:disabled) { color: var(--color-ink); background: rgb(255 255 255 / 0.08); }
-.price-model-chevron:disabled { opacity: .45; }
+/* The model id fills the 30px combobox with the same symmetric padding as the
+   other price fields; there is no in-field dropdown arrow. */
+.price-model-combobox .price-model-input { width: 100%; }
 
 .model-picker-menu {
   position: fixed;

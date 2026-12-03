@@ -1,33 +1,27 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { UsageApi } from '../shared/ipc'
-import { latestReleaseNote, type ReleaseNote } from '../shared/releaseNotes'
-import { modelPriceKey, type UsageProviderKind } from '../shared/types'
+import { latestReleaseNote } from '../shared/releaseNotes'
+import { totalTokens, type UsageProviderKind } from '../shared/types'
 import { APP_VERSION } from '../shared/version'
 import { AccountsDialog } from './components/AccountsDialog'
-import type { UsagePeriod } from './components/BreakdownTable'
+import { AppModals, type AppModal } from './AppModals'
 import { CostTokenView } from './components/CostTokenView'
 import { LimitsView } from './components/LimitsView'
-import { PriceOverridesDialog } from './components/PriceOverridesDialog'
 import { ReleaseNotesDialog } from './components/ReleaseNotesDialog'
 import { TopBar } from './components/TopBar'
 import { TrayPanel } from './components/TrayPanel'
-import { UsageModelDialog } from './components/UsageModelDialog'
-import { UsagePeriodDialog } from './components/UsagePeriodDialog'
 import { useLimitsData } from './hooks/useLimitsData'
 import { useUpdates } from './hooks/useUpdates'
 import { useUsageData } from './hooks/useUsageData'
-import { ranges, type UsageModel, type UsageRange, type UsageView } from './usagePresentation'
+import { ranges, visibleUsage, type UsageRange, type UsageView } from './usagePresentation'
 import './styles/globals.css'
 
 declare global {
   interface Window { usageApi: UsageApi }
 }
 
-type ModelModal = { kind: 'model'; model: UsageModel; fromPeriod?: UsagePeriod }
-type Modal = ModelModal | { kind: 'period'; period: UsagePeriod } |
-  { kind: 'prices'; model?: string; returnTo?: ModelModal } | { kind: 'accounts' } |
-  { kind: 'whatsNew'; note: ReleaseNote }
+type Modal = AppModal
 
 function App() {
   const [range, setRange] = useState<UsageRange>('30d')
@@ -50,9 +44,25 @@ function App() {
   const activeRefreshing = view === 'limits' ? limits.refreshing : refreshing
   const refreshActive = view === 'limits' ? limits.refresh : refresh
   const seenModels = useMemo(() => summary?.seenModels ?? [...new Set(summary?.buckets.map((bucket) => bucket.model))], [summary])
-  const unpricedModels = useMemo(() => new Set((summary?.unpricedModels ??
-    summary?.buckets.filter((bucket) => bucket.unpricedRecords > 0).map((bucket) => bucket.model) ?? [])
-    .map((model) => model.toLowerCase())), [summary])
+  const visibleBuckets = useMemo(
+    () => visibleUsage(summary?.buckets ?? [], hiddenProviderSet),
+    [hiddenProviderSet, summary]
+  )
+  const windowModelTokens = useMemo(() => {
+    const totals = new Map<string, number>()
+    for (const bucket of visibleBuckets) {
+      const key = bucket.model.toLowerCase()
+      totals.set(key, (totals.get(key) ?? 0) + totalTokens(bucket.totals))
+    }
+    return totals
+  }, [visibleBuckets])
+  const unpricedModels = useMemo(() => {
+    const models = new Set((summary?.unpricedModels ?? []).map((model) => model.toLowerCase()))
+    for (const bucket of visibleBuckets) {
+      if (bucket.unpricedRecords > 0) models.add(bucket.model.toLowerCase())
+    }
+    return models
+  }, [summary, visibleBuckets])
 
   const runWindowAction = useCallback(async (action: 'minimize' | 'toggleMaximize' | 'hide') => {
     setWindowError('')
@@ -183,8 +193,6 @@ function App() {
   }, [activeRefreshing, modal, refreshActive, runWindowAction, selectRange, selectView, view])
 
   const metric = view === 'tokens' ? 'tokens' : 'cost'
-  const fromPeriod = modal?.kind === 'model' ? modal.fromPeriod : undefined
-  const returnToModel = modal?.kind === 'prices' ? modal.returnTo : undefined
   return (
     <div className="app-shell">
       <TopBar hiddenProviders={hiddenProviders} range={range} view={view} refreshing={activeRefreshing} maximized={maximized}
@@ -212,28 +220,10 @@ function App() {
               pending ? <UsageSkeleton /> : null}
         </div>
       </main>
-      {modal?.kind === 'period' && summary && query && (
-        <UsagePeriodDialog period={modal.period} summary={summary} query={query} metric={metric}
-          hiddenProviders={hiddenProviderSet} onRefresh={refreshPeriod} onClose={() => setModal(null)}
-          onSelectModel={(model) => setModal({ kind: 'model', model, fromPeriod: modal.period })} />
-      )}
-      {modal?.kind === 'model' && summary && query && (
-        <UsageModelDialog model={modal.model} buckets={summary.buckets} query={query} hiddenProviders={hiddenProviderSet} metric={metric}
-          price={summary.modelPrices[modelPriceKey(modal.model.provider, modal.model.model)]}
-          onRefresh={() => refreshProvider(modal.model.provider)}
-          onBack={fromPeriod ? () => setModal({ kind: 'period', period: fromPeriod }) : undefined}
-          onClose={() => setModal(null)}
-          onPrice={() => setModal({ kind: 'prices', model: modal.model.model, returnTo: modal })} />
-      )}
-      {modal?.kind === 'prices' && (
-        <PriceOverridesDialog initialModel={modal.model} models={seenModels} unpricedModels={unpricedModels}
-          onBack={returnToModel ? () => setModal(returnToModel) : undefined}
-          onClose={() => setModal(null)} onSaved={async () => {
-            const repricing = reprice()
-            if (returnToModel) await repricing
-            setModal(returnToModel ?? null)
-          }} />
-      )}
+      <AppModals modal={modal} onModal={setModal} summary={summary} query={query} metric={metric}
+        hiddenProviders={hiddenProviderSet} seenModels={seenModels} unpricedModels={unpricedModels}
+        windowModelTokens={windowModelTokens} refreshPeriod={refreshPeriod}
+        refreshProvider={refreshProvider} reprice={reprice} />
       {modal?.kind === 'accounts' && <AccountsDialog updates={updates} onChanged={refresh}
         onClose={() => { updates.dismissFeedback(); setModal(null) }} />}
       {modal?.kind === 'whatsNew' && <ReleaseNotesDialog note={modal.note} onClose={closeReleaseNotes} />}

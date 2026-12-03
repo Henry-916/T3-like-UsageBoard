@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -278,8 +278,29 @@ test('inventories every retained model across providers and excludes priced ones
     const projects = join(claudeHome, 'projects')
     const openCode = join(home, 'opencode')
     const messages = join(openCode, 'storage', 'message', 'legacy')
+    const codexHome = join(home, '.codex')
+    const sessions = join(codexHome, 'sessions')
+    const conversations = join(home, '.gemini', 'antigravity', 'conversations')
     await mkdir(projects, { recursive: true })
     await mkdir(messages, { recursive: true })
+    await mkdir(sessions, { recursive: true })
+    await mkdir(conversations, { recursive: true })
+    const old = '2026-09-01T10:00:00Z'
+    const dbPath = join(conversations, 'inventory.db')
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec('CREATE TABLE gen_metadata (idx INTEGER, data BLOB)')
+      // Generation model 1035 (Claude Sonnet 4.6), with 15 input tokens.
+      db.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(1, Buffer.from('0a07188b082202100f', 'hex'))
+    } finally { db.close() }
+    await utimes(dbPath, new Date(old), new Date(old))
+    await writeFile(join(sessions, 'rollout-inventory.jsonl'), [
+      { timestamp: old, type: 'session_meta', payload: { id: 'codex-session' } },
+      { timestamp: old, type: 'turn_context', payload: { model: 'gpt-5' } },
+      { timestamp: old, type: 'event_msg', payload: {
+        type: 'token_count', info: { last_token_usage: { input_tokens: 30, output_tokens: 5 } }
+      } },
+    ].map(row => JSON.stringify(row)).join('\n') + '\n')
     const claudeLine = (timestamp: string, model: string, id: string, costUSD?: number) => JSON.stringify({
       type: 'assistant', timestamp, requestId: id, sessionId: 'claude-session',
       ...(costUSD === undefined ? {} : { costUSD }),
@@ -291,13 +312,17 @@ test('inventories every retained model across providers and excludes priced ones
       // with no reported total, which must still mark the model as unpriced.
       claudeLine('2026-09-01T10:00:00Z', 'retired-model-x', 'old-zero', 0),
       claudeLine('2026-09-01T11:00:00Z', 'retired-model-x', 'old-unpriced'),
+      claudeLine('2026-08-23T11:00:00Z', 'expired-model-x', 'expired'),
     ].join('\n') + '\n')
     await writeFile(join(messages, 'old.json'), JSON.stringify({
       role: 'assistant', providerID: 'CPA', modelID: 'gpt-5.6-sol',
       time: { created: Date.parse('2026-09-02T11:00:00Z') }, tokens: { input: 100 }, cost: 0.5,
     }))
     const config = await readConfig(userData)
-    config.accounts = [{ id: 'claude', provider: 'claude', displayName: 'Claude', dataDir: claudeHome }]
+    config.accounts = [
+      { id: 'claude', provider: 'claude', displayName: 'Claude', dataDir: claudeHome },
+      { id: 'codex', provider: 'codex', displayName: 'Codex', dataDir: codexHome },
+    ]
     await writeConfig(userData, config)
     const options = {
       home, env: { OPENCODE_DATA_DIR: openCode }, userData, now: () => Date.parse('2026-11-24T00:00:00Z'),
@@ -307,8 +332,11 @@ test('inventories every retained model across providers and excludes priced ones
     const summary = await createUsageService(options).getSummary(query)
     // The request window only sees the recent turn, but the inventory reaches the retained 92 days.
     expect(summary.buckets).toMatchObject([{ model: 'claude-sonnet-4-6', records: 1 }])
-    expect(summary.seenModels).toEqual(['claude-sonnet-4-6', 'cpa/gpt-5.6-sol', 'retired-model-x'])
+    expect(summary.seenModels).toEqual(['claude-sonnet-4-6', 'cpa/gpt-5.6-sol', 'gpt-5', 'retired-model-x'])
     expect(summary.unpricedModels).toEqual(['cpa/gpt-5.6-sol', 'retired-model-x'])
+    expect(summary.seenModelTokens).toEqual({
+      'claude-sonnet-4-6': 125, 'cpa/gpt-5.6-sol': 100, 'gpt-5': 35, 'retired-model-x': 220,
+    })
 
     config.priceOverrides = { 'retired-model-x': { inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 2 } }
     await writeConfig(userData, config)
@@ -324,6 +352,7 @@ test('inventories every retained model across providers and excludes priced ones
     const fullyPriced = await createUsageService(options).getSummary(query)
     expect(fullyPriced.seenModels).toEqual(summary.seenModels)
     expect(fullyPriced.unpricedModels).toEqual([])
+    expect(fullyPriced.seenModelTokens).toEqual(summary.seenModelTokens)
   } finally {
     fetchMock.mockRestore()
     await rm(home, { recursive: true, force: true })
