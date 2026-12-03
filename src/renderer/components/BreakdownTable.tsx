@@ -93,8 +93,8 @@ export function ModelBreakdownTable({ buckets, values, metric, onModel }: {
       <thead><tr>
         <th scope="col"><span aria-hidden="true">#</span><span className="sr-only">序号</span></th>
         <th scope="col">模型</th>
-        {sortColumn('cost', '费用')}
         <th scope="col" title={metric === 'cost' ? '费用占比' : 'token 占比'}>占比</th>
+        {sortColumn('cost', '费用')}
         {sortColumn('tokens', 'token')}
         {sortColumn('cacheHitRate', '缓存命中率')}
       </tr></thead>
@@ -119,10 +119,10 @@ export function ModelBreakdownTable({ buckets, values, metric, onModel }: {
                     </div>
                   )}
                 </th>
-                <td className={model.costUnknown ? undefined : 'text-ink'}>{formatUsageCost(model)}</td>
                 <td>{share === null ? '—' : formatPercent(share)}</td>
-                <td>{formatTokens(model.tokens)}</td>
-                <td>{formatCacheHitRate(model.totals)}</td>
+                <td className={sort.key === 'cost' && !model.costUnknown ? 'text-ink' : undefined}>{formatUsageCost(model)}</td>
+                <td className={sort.key === 'tokens' ? 'text-ink' : undefined}>{formatTokens(model.tokens)}</td>
+                <td className={sort.key === 'cacheHitRate' && model.hitRate !== null ? 'text-ink' : undefined}>{formatCacheHitRate(model.totals)}</td>
               </tr>
             )
           })}

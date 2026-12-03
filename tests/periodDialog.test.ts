@@ -152,6 +152,13 @@ function byType(nodes: ReactElement<TestProps>[], type: unknown) {
   return nodes.find((node) => node.type === type)
 }
 
+function textOf(node: ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(textOf).join('')
+  if (isValidElement<TestProps>(node)) return textOf(node.props.children)
+  return ''
+}
+
 // The harness renders components directly, so a chart element can be committed on
 // its own. Hook slots are global: clear them to give the chart a fresh sequence.
 function renderChart(node: ReactElement<TestProps>) {
@@ -642,6 +649,19 @@ describe('model breakdown cache hit rate column', () => {
       .map(({ props }) => String(props.children))
   }
 
+  function rowSummaries(nodes: ReactElement<TestProps>[]) {
+    return nodes.filter(({ type, props }) => type === 'tr' && props.className === 'model-row').map((row) => {
+      const children = elements(row.props.children as ReactNode)
+      const cells = children.filter(({ type }) => type === 'td')
+      return {
+        model: String(children.find(({ props }) => props.className === 'min-w-0 wrap-anywhere')?.props.children),
+        cells: cells.map(({ props }) => textOf(props.children)),
+        highlighted: cells.filter(({ props }) => props.className === 'text-ink')
+          .map(({ props }) => textOf(props.children))
+      }
+    })
+  }
+
   it('sorts both ways by cache hit rate and keeps no-input models last', () => {
     let nodes = mountTable()
     const header = () => nodes.find(({ type, props }) =>
@@ -686,8 +706,54 @@ describe('model breakdown cache hit rate column', () => {
       ModelBreakdownTable(table.props as unknown as Parameters<typeof ModelBreakdownTable>[0]))
     const headers = tableNodes.filter(({ type, props }) => type === 'th' && props.scope === 'col')
     expect(headers).toHaveLength(6)
+    expect(headers.map(({ props }) => textOf(props.children)))
+      .toEqual(['#序号', '模型', '占比', '费用', 'token', '缓存命中率'])
     expect(tableNodes.some(({ type, props }) => type === 'button' &&
       String(props['aria-label']).startsWith('按缓存命中率'))).toBe(true)
+    const bodyRows = rowSummaries(tableNodes)
+    expect(bodyRows).toHaveLength(1)
+    // 占比 moved ahead of 费用; the cache hit rate stays last.
+    expect(bodyRows[0]!.cells.slice(1)).toEqual(['100.0%', 'US$1.00', '2K', '33.3%'])
+  })
+
+  it('moves the highlight to the cache hit rate column while sorting by it', () => {
+    const rates: Record<string, string | null> = {
+      alpha: '50.0%', bravo: '80.0%', charlie: '20.0%', delta: null, echo: null,
+      foxtrot: '0.0%', golf: '50.0%', hotel: '50.0%'
+    }
+    let nodes = mountTable()
+    const header = () => nodes.find(({ type, props }) =>
+      type === 'button' && String(props['aria-label']).startsWith('按缓存命中率'))!
+    for (const direction of ['descending', 'ascending'] as const) {
+      header().props.onClick!()
+      nodes = mountTable()
+      expect(nodes.find(({ type, props }) => type === 'th' && props['aria-sort'] === direction)).toBeDefined()
+      for (const row of rowSummaries(nodes)) {
+        const rate = rates[row.model]!
+        // Exactly one lit cell per input row (true 0% included); none for no-input rows.
+        expect(row.highlighted).toEqual(rate === null ? [] : [rate])
+        expect(row.cells.at(-1)).toBe(rate ?? '—')
+        expect(row.cells).toHaveLength(5)
+      }
+    }
+  })
+
+  it('highlights cost or token independently of the starting sort', () => {
+    let nodes = mountTable()
+    const header = (label: string) => nodes.find(({ type, props }) =>
+      type === 'button' && String(props['aria-label']).startsWith(`按${label}`))!
+    header('token').props.onClick!()
+    nodes = mountTable()
+    const tokens = rowSummaries(nodes)
+    expect(tokens.every((row) => row.highlighted.length === 1 &&
+      !row.highlighted[0]!.startsWith('US$'))).toBe(true)
+    expect(tokens.find(({ model }) => model === 'golf')!.highlighted).toEqual(['300'])
+    expect(tokens.find(({ model }) => model === 'delta')!.highlighted).toEqual(['1K'])
+
+    header('费用').props.onClick!()
+    nodes = mountTable()
+    expect(rowSummaries(nodes).map(({ highlighted }) => highlighted))
+      .toEqual(rows.map(() => ['US$1.00']))
   })
 
   it('leaves the time table columns unchanged', () => {

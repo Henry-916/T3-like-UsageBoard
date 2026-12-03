@@ -126,7 +126,7 @@ describe('usage overview presentation', () => {
     expect(empty).toContain('—')
   })
 
-  it('adds the cache hit rate as the sixth sortable model column', () => {
+  it('orders the model table columns and values with 占比 before 费用', () => {
     const buckets = [
       bucket({ model: 'alpha', totals: { ...EMPTY_TOTALS, cachedInputTokens: 30, uncachedInputTokens: 70 } }),
       bucket({ model: 'beta', totals: { ...EMPTY_TOTALS, cachedInputTokens: 1, uncachedInputTokens: 1999 } }),
@@ -136,22 +136,44 @@ describe('usage overview presentation', () => {
     const html = renderToStaticMarkup(createElement(ModelBreakdownTable, {
       buckets, values: usageFigures(buckets), metric: 'tokens', onModel: () => {}
     }))
-    expect(Array.from(html.matchAll(/<th scope="col"/g))).toHaveLength(6)
-    expect(html.lastIndexOf('缓存命中率')).toBeGreaterThan(html.lastIndexOf('token'))
-    const lastCell = (model: string) => {
+    const labels = Array.from(html.matchAll(/<th scope="col"[^>]*>([\s\S]*?)<\/th>/g),
+      (match) => match[1].replace(/<[^>]*>/g, ''))
+    expect(labels).toEqual(['#序号', '模型', '占比', '费用', 'token', '缓存命中率'])
+    const cells = (model: string) => {
       const row = html.match(new RegExp(`<tr class="model-row">(?:(?!</tr>).)*?${model}(?:(?!</tr>).)*?</tr>`))?.[0] ?? ''
-      return Array.from(row.matchAll(/<td[^>]*>(.*?)<\/td>/g), (match) => match[1]).at(-1)
+      return Array.from(row.matchAll(/<td[^>]*>(.*?)<\/td>/g), (match) => match[1])
     }
-    expect(lastCell('alpha')).toBe('30.0%')
+    // 占比 now precedes 费用, then token, then the cache hit rate.
+    expect(cells('alpha').slice(1)).toEqual(['4.6%', 'US$0.60', '100', '30.0%'])
     // A true 0% from real input stays a percentage; no input at all dashes out.
-    expect(lastCell('gamma')).toBe('0.0%')
-    expect(lastCell('delta')).toBe('—')
+    expect(cells('gamma').at(-1)).toBe('0.0%')
+    expect(cells('delta').at(-1)).toBe('—')
     expect(html).toContain('&lt;0.1%')
 
     const empty = renderToStaticMarkup(createElement(ModelBreakdownTable, {
       buckets: [], values: usageFigures([]), metric: 'cost', onModel: () => {}
     }))
     expect(empty).toContain('colSpan="6"')
+  })
+
+  it('highlights only the active sort column in the model table', () => {
+    const buckets = [
+      bucket({ model: 'alpha', costUsd: 0.5, totals: { ...EMPTY_TOTALS, cachedInputTokens: 30, uncachedInputTokens: 70 } }),
+      bucket({
+        model: 'unpriced', costUsd: 0, costSource: 'unpriced', unpricedRecords: 1, categoryCostUsd: undefined,
+        totals: { ...EMPTY_TOTALS, outputTokens: 10 }
+      })
+    ]
+    const values = usageFigures(buckets)
+    const markup = (metric: 'cost' | 'tokens') => renderToStaticMarkup(createElement(ModelBreakdownTable, {
+      buckets, values, metric, onModel: () => {}
+    }))
+    const highlighted = (html: string) =>
+      Array.from(html.matchAll(/<td class="text-ink">(.*?)<\/td>/g), (match) => match[1])
+    // Default cost sort: one lit priced cost cell; the unpriced row stays subtle.
+    expect(highlighted(markup('cost'))).toEqual(['US$0.50'])
+    // Default token sort: the token column lights up instead of the cost column.
+    expect(highlighted(markup('tokens'))).toEqual(['100', '10'])
   })
 
   it('groups the newest hour first, combining the same slot across local midnight', () => {
