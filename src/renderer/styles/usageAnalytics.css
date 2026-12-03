@@ -56,13 +56,19 @@
   line-height: 1.35;
   font-variant-numeric: tabular-nums;
 }
-.ud-usage-chart-y, .ud-usage-chart-x, .ud-usage-chart-plot { position: relative; min-width: 0; }
+.ud-usage-chart-y, .ud-usage-chart-x, .ud-usage-chart-plot, .ud-usage-chart-rate-y {
+  position: relative;
+  min-width: 0;
+}
 .ud-usage-chart-y span { position: absolute; right: 0; translate: 0 -50%; white-space: nowrap; }
-.ud-usage-chart-dual { grid-template-columns: 3.65rem minmax(0, 1fr) 2.6rem; }
-.ud-usage-chart-y-right { grid-column: 3; grid-row: 1; position: relative; min-width: 0; }
-.ud-usage-chart-y-right span {
+.ud-usage-chart-with-rate {
+  grid-template-columns: 3.65rem minmax(0, 1fr);
+  grid-template-rows: 13.5rem 1.5rem 4rem 1rem;
+}
+.ud-usage-chart-rate-y { grid-column: 1; grid-row: 3; }
+.ud-usage-chart-rate-y span {
   position: absolute;
-  left: 0;
+  right: 0;
   translate: 0 -50%;
   white-space: nowrap;
   color: color-mix(in srgb, #4ea885 72%, var(--color-subtle));
@@ -70,25 +76,30 @@
 .ud-usage-chart-swatch {
   display: inline-block;
   flex: none;
-  width: 14px;
-  height: 0;
-  border-top: 1.5px solid #4ea885;
-}
-.ud-usage-chart-rate-dot {
-  position: absolute;
-  z-index: 1;
-  width: 5px;
-  height: 5px;
-  border-radius: 999px;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
   background: #4ea885;
-  translate: -50% -50%;
-  pointer-events: none;
 }
 .ud-usage-chart-x { grid-column: 2; }
 .ud-usage-chart-x span { position: absolute; top: 4px; white-space: nowrap; }
 .ud-usage-chart-plot { outline: none; }
 .ud-usage-chart-plot:focus-visible { outline: 1px solid var(--focus); outline-offset: 4px; border-radius: 3px; }
 .ud-usage-chart-plot > svg { position: absolute; inset: 0; display: block; width: 100%; height: 100%; overflow: visible; }
+.ud-usage-chart-with-rate .ud-usage-chart-plot {
+  grid-column: 2;
+  grid-row: 1 / 4;
+  display: grid;
+  grid-template-rows: 13.5rem 1.5rem 4rem;
+}
+.ud-usage-chart-with-rate .ud-usage-chart-plot > svg {
+  position: static;
+  inset: auto;
+}
+.ud-usage-chart-primary-svg { grid-row: 1; }
+.ud-usage-chart-rate-svg { grid-row: 3; }
+.ud-usage-chart-with-rate .ud-usage-chart-y { grid-column: 1; grid-row: 1; }
+.ud-usage-chart-with-rate .ud-usage-chart-x { grid-column: 2; grid-row: 4; }
 .ud-usage-chart-tip {
   position: absolute;
   z-index: 2;

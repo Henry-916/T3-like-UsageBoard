@@ -1,4 +1,4 @@
-import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
+import { Fragment, useCallback, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
 import { totalTokens, type UsageBucket, type UsageProviderKind, type UsageSummaryInput } from '../../shared/types'
 import { formatPercent, formatTokens, formatUsd } from '../../shared/usageFormat'
 import { providerInfo, trendTitle, usageDayFormat } from '../usagePresentation'
@@ -16,6 +16,9 @@ const WIDTH = 960
 const HEIGHT = 260
 const TOP = 10
 const BASELINE = 260
+const RATE_HEIGHT = 64
+const RATE_TOP = 4
+const RATE_BASELINE = 64
 const RATE_COLOR = '#4ea885'
 
 type Column = {
@@ -183,7 +186,7 @@ interface Props {
   buckets: readonly UsageBucket[]
   query: UsageSummaryInput
   metric: Metric
-  /** Adds the secondary 0%–100% cache-hit-rate axis, curve and tooltip row. */
+  /** Adds a linked 0%–100% cache-hit-rate mini bar chart and tooltip row. */
   showCacheHitRate?: boolean
 }
 
@@ -203,47 +206,37 @@ export function UsageProviderChart({ buckets, query, metric, showCacheHitRate = 
         total: columns.reduce((sum, { values }) => sum + values[provider.id], 0)
       }
     }).filter(({ total }) => total > 0).sort((a, b) => b.total - a.total)
-    // The secondary axis is pinned to 0%–100%; empty periods break the line instead
-    // of falling to the 0% baseline, so gaps never read as a real zero-hit rate.
-    const yRate = (rate: number) => BASELINE - rate * (BASELINE - TOP)
+    // The mini bar chart is its own 64px viewBox; each unit maps to one CSS pixel.
+    const yRate = (rate: number) => RATE_BASELINE - rate * (RATE_BASELINE - RATE_TOP)
     // Opt-out short-circuits before the extra scan, keeping the single-axis path untouched.
     const hasCacheHitData = showCacheHitRate && columns.some(({ inputTokens }) => inputTokens > 0)
-    const rateLines: { period: string; d: string }[] = []
-    const rateDots: { period: string; left: number; top: number }[] = []
-    if (hasCacheHitData) {
-      type RatePoint = { period: string; x: number; y: number }
-      let run: RatePoint[] = []
-      const flush = () => {
-        if (run.length > 1) {
-          rateLines.push({ period: run[0].period, d: curvePath(smoothCurve(run)) })
-        } else if (run.length === 1) {
-          const [point] = run
-          rateDots.push({
-            period: point.period,
-            left: point.x / WIDTH * 100,
-            top: point.y / HEIGHT * 100
-          })
-        }
-        run = []
-      }
-      for (let index = 0; index < columns.length; index += 1) {
-        const column = columns[index]
+    const barW = columns.length < 2 ? 24 : Math.max(4, Math.min(24, (WIDTH / (columns.length - 1)) * 0.56))
+    const rateBars = hasCacheHitData
+      ? columns.flatMap((column, index) => {
         const rate = column.cacheHitRate
-        if (rate === null) flush()
-        else run.push({ period: column.period, x: x(index), y: yRate(rate) })
-      }
-      flush()
-    }
-    const rateTicks = !showCacheHitRate ? [] : (hasCacheHitData ? [0, 0.25, 0.5, 0.75, 1] : [0]).map(
-      (rate) => ({ rate, top: yRate(rate) / HEIGHT * 100 })
-    )
+        if (rate === null) return []
+        const width = barW
+        const barX = Math.max(0, Math.min(WIDTH - width, x(index) - width / 2))
+        // Zero is a real reading: a 2px solid foot on the baseline, never an empty slot.
+        const isZero = rate === 0
+        const y = isZero ? RATE_BASELINE - 2 : Math.min(RATE_BASELINE - 2, yRate(rate))
+        return [{
+          index, period: column.period, x: barX, width, rate, y,
+          height: isZero ? 2 : RATE_BASELINE - y, isZero
+        }]
+      })
+      : []
+    // One coordinate map feeds both the horizontal guides and the left-hand labels.
+    const rateTicks = showCacheHitRate
+      ? [0, 0.5, 1].map((rate) => ({ rate, top: yRate(rate) / RATE_HEIGHT * 100, y: yRate(rate) }))
+      : []
     const includeSeconds = Boolean(query.sinceTime && Date.parse(query.sinceTime) % 60_000)
     return {
-      columns, providers, scale, x, y, paths, rateLines, rateDots, hasCacheHitData, rateTicks,
+      columns, providers, scale, x, y, paths, hasCacheHitData, rateBars, rateTicks,
       ...periodFormatters(query, includeSeconds)
     }
   }, [buckets, metric, query, showCacheHitRate])
-  const { columns, providers, scale, x, y, paths, rateLines, rateDots, hasCacheHitData, rateTicks,
+  const { columns, providers, scale, x, y, paths, hasCacheHitData, rateBars, rateTicks,
     axis, detail } = chart
   const uid = useId()
   const plot = useRef<HTMLDivElement>(null)
@@ -328,15 +321,15 @@ export function UsageProviderChart({ buckets, query, metric, showCacheHitRate = 
   }
 
   return (
-    <div className={showCacheHitRate ? 'ud-usage-chart ud-usage-chart-dual' : 'ud-usage-chart'}>
+    <div className={showCacheHitRate ? 'ud-usage-chart ud-usage-chart-with-rate' : 'ud-usage-chart'}>
       <div className="ud-usage-chart-y" aria-hidden>
         {scale.ticks.filter(tick => !scale.empty || tick === 0).map(tick => (
           <span key={tick} style={{ top: `${y(tick) / HEIGHT * 100}%` }}>{formatAxis(tick, metric)}</span>
         ))}
       </div>
       {showCacheHitRate && (
-        <div className="ud-usage-chart-y-right" aria-hidden>
-          {rateTicks.map(({ rate, top }) => (
+        <div className="ud-usage-chart-rate-y" aria-hidden>
+          {rateTicks.filter(({ rate }) => hasCacheHitData || rate === 0).map(({ rate, top }) => (
             <span key={rate} style={{ top: `${top}%` }}>{`${Math.round(rate * 100)}%`}</span>
           ))}
         </div>
@@ -356,7 +349,8 @@ export function UsageProviderChart({ buckets, query, metric, showCacheHitRate = 
         onPointerDown={event => { if (event.pointerType === 'touch') trackPointer(event) }}
         onPointerCancel={clearPointer}
       >
-        <svg aria-hidden="true" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} preserveAspectRatio="none">
+        <svg className="ud-usage-chart-primary-svg" aria-hidden="true" viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
+          preserveAspectRatio="none">
           <defs>
             {paths.map(({ id, color }) => (
               <linearGradient key={id} id={`${uid}-${id}`} x1="0" x2="0" y1="0" y2="1">
@@ -380,19 +374,38 @@ export function UsageProviderChart({ buckets, query, metric, showCacheHitRate = 
             <line key={id} x1={point.x - 6} x2={point.x + 6} y1={point.y} y2={point.y}
               stroke={color} strokeWidth={2} strokeLinecap="round" vectorEffect="non-scaling-stroke" />
           ))}
-          {showCacheHitRate && hasCacheHitData && rateLines.map(({ period, d }) => (
-            <path key={period} d={d} fill="none" stroke={RATE_COLOR} strokeWidth="1.5"
-              strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
-          ))}
           {column && (
             <line x1={activeX} x2={activeX} y1={TOP} y2={BASELINE} stroke="#818181" strokeWidth={1}
               vectorEffect="non-scaling-stroke" />
           )}
         </svg>
-        {showCacheHitRate && hasCacheHitData && rateDots.map(({ period, left, top }) => (
-          <span key={period} className="ud-usage-chart-rate-dot" aria-hidden="true"
-            style={{ left: `${left}%`, top: `${top}%` }} />
-        ))}
+        {showCacheHitRate && (
+          <svg className="ud-usage-chart-rate-svg" aria-hidden="true" viewBox={`0 0 ${WIDTH} ${RATE_HEIGHT}`}
+            preserveAspectRatio="none">
+            {rateTicks.map(({ rate, y: guideY }) => (
+              <line key={rate} x1="0" x2={WIDTH} y1={guideY} y2={guideY}
+                stroke={rate === 0 ? 'rgb(255 255 255 / 0.14)' : 'rgb(255 255 255 / 0.08)'}
+                vectorEffect="non-scaling-stroke" />
+            ))}
+            {rateBars.map(({ index, period, x: barX, y: barY, width, height, isZero }) => (
+              <Fragment key={period}>
+                {isZero ? (
+                  <rect x={barX} y={barY} width={width} height={height} fill={RATE_COLOR} />
+                ) : (
+                  <>
+                    <rect x={barX} y={barY} width={width} height={height} fill={RATE_COLOR}
+                      fillOpacity={index === active ? 0.48 : 0.28} />
+                    <rect x={barX} y={barY} width={width} height={1.5} fill={RATE_COLOR} />
+                  </>
+                )}
+              </Fragment>
+            ))}
+            {column && (
+              <line x1={activeX} x2={activeX} y1={RATE_TOP} y2={RATE_BASELINE} stroke="#818181" strokeWidth={1}
+                vectorEffect="non-scaling-stroke" />
+            )}
+          </svg>
+        )}
         {column && (
           <div className="ud-usage-chart-tip" ref={tip} aria-hidden="true">
             <div className="ud-usage-chart-date">{dateLabel}</div>
