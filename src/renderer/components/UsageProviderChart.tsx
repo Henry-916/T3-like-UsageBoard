@@ -203,24 +203,47 @@ export function UsageProviderChart({ buckets, query, metric, showCacheHitRate = 
         total: columns.reduce((sum, { values }) => sum + values[provider.id], 0)
       }
     }).filter(({ total }) => total > 0).sort((a, b) => b.total - a.total)
-    // The secondary axis is pinned to 0%–100%; empty periods fall to the 0% baseline
-    // so the curve keeps the same silhouette as the primary series.
+    // The secondary axis is pinned to 0%–100%; empty periods break the line instead
+    // of falling to the 0% baseline, so gaps never read as a real zero-hit rate.
     const yRate = (rate: number) => BASELINE - rate * (BASELINE - TOP)
+    // Opt-out short-circuits before the extra scan, keeping the single-axis path untouched.
     const hasCacheHitData = showCacheHitRate && columns.some(({ inputTokens }) => inputTokens > 0)
-    const ratePoints: Point[] = hasCacheHitData
-      ? columns.map((column, i) => ({ x: x(i), y: yRate(column.cacheHitRate ?? 0) }))
-      : []
-    const rateLine = hasCacheHitData ? curvePath(smoothCurve(ratePoints)) : ''
+    const rateLines: { period: string; d: string }[] = []
+    const rateDots: { period: string; left: number; top: number }[] = []
+    if (hasCacheHitData) {
+      type RatePoint = { period: string; x: number; y: number }
+      let run: RatePoint[] = []
+      const flush = () => {
+        if (run.length > 1) {
+          rateLines.push({ period: run[0].period, d: curvePath(smoothCurve(run)) })
+        } else if (run.length === 1) {
+          const [point] = run
+          rateDots.push({
+            period: point.period,
+            left: point.x / WIDTH * 100,
+            top: point.y / HEIGHT * 100
+          })
+        }
+        run = []
+      }
+      for (let index = 0; index < columns.length; index += 1) {
+        const column = columns[index]
+        const rate = column.cacheHitRate
+        if (rate === null) flush()
+        else run.push({ period: column.period, x: x(index), y: yRate(rate) })
+      }
+      flush()
+    }
     const rateTicks = !showCacheHitRate ? [] : (hasCacheHitData ? [0, 0.25, 0.5, 0.75, 1] : [0]).map(
       (rate) => ({ rate, top: yRate(rate) / HEIGHT * 100 })
     )
     const includeSeconds = Boolean(query.sinceTime && Date.parse(query.sinceTime) % 60_000)
     return {
-      columns, providers, scale, x, y, paths, ratePoints, rateLine, hasCacheHitData, rateTicks,
+      columns, providers, scale, x, y, paths, rateLines, rateDots, hasCacheHitData, rateTicks,
       ...periodFormatters(query, includeSeconds)
     }
   }, [buckets, metric, query, showCacheHitRate])
-  const { columns, providers, scale, x, y, paths, ratePoints, rateLine, hasCacheHitData, rateTicks,
+  const { columns, providers, scale, x, y, paths, rateLines, rateDots, hasCacheHitData, rateTicks,
     axis, detail } = chart
   const uid = useId()
   const plot = useRef<HTMLDivElement>(null)
@@ -357,20 +380,19 @@ export function UsageProviderChart({ buckets, query, metric, showCacheHitRate = 
             <line key={id} x1={point.x - 6} x2={point.x + 6} y1={point.y} y2={point.y}
               stroke={color} strokeWidth={2} strokeLinecap="round" vectorEffect="non-scaling-stroke" />
           ))}
-          {showCacheHitRate && hasCacheHitData && rateLine && (
-            <path d={rateLine} fill="none" stroke={RATE_COLOR} strokeWidth="1.5" strokeDasharray="4 3"
+          {showCacheHitRate && hasCacheHitData && rateLines.map(({ period, d }) => (
+            <path key={period} d={d} fill="none" stroke={RATE_COLOR} strokeWidth="1.5"
               strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
-          )}
-          {showCacheHitRate && hasCacheHitData && columns.length === 1 && (
-            <line x1={ratePoints[0].x - 6} x2={ratePoints[0].x + 6} y1={ratePoints[0].y} y2={ratePoints[0].y}
-              stroke={RATE_COLOR} strokeWidth="1.5" strokeDasharray="4 3"
-              strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
-          )}
+          ))}
           {column && (
             <line x1={activeX} x2={activeX} y1={TOP} y2={BASELINE} stroke="#818181" strokeWidth={1}
               vectorEffect="non-scaling-stroke" />
           )}
         </svg>
+        {showCacheHitRate && hasCacheHitData && rateDots.map(({ period, left, top }) => (
+          <span key={period} className="ud-usage-chart-rate-dot" aria-hidden="true"
+            style={{ left: `${left}%`, top: `${top}%` }} />
+        ))}
         {column && (
           <div className="ud-usage-chart-tip" ref={tip} aria-hidden="true">
             <div className="ud-usage-chart-date">{dateLabel}</div>

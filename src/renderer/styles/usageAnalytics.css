@@ -72,7 +72,17 @@
   flex: none;
   width: 14px;
   height: 0;
-  border-top: 1px dashed #4ea885;
+  border-top: 1.5px solid #4ea885;
+}
+.ud-usage-chart-rate-dot {
+  position: absolute;
+  z-index: 1;
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: #4ea885;
+  translate: -50% -50%;
+  pointer-events: none;
 }
 .ud-usage-chart-x { grid-column: 2; }
 .ud-usage-chart-x span { position: absolute; top: 4px; white-space: nowrap; }

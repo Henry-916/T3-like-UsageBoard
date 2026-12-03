@@ -225,6 +225,40 @@ describe('usage chart cache hit rate overlay', () => {
     })
   ], query, pricing, {})
 
+  const rate = (timestamp: string, cached: number, uncached: number) => record(timestamp, {
+    totals: { ...EMPTY_TOTALS, cachedInputTokens: cached, uncachedInputTokens: uncached }
+  })
+
+  function chartHtml(days: [number, number], records: UsageRecord[]): string {
+    const range: UsageSummaryInput = {
+      sinceDay: `2026-11-${String(days[0]).padStart(2, '0')}`,
+      untilDay: `2026-11-${String(days[1]).padStart(2, '0')}`,
+      timeZone: 'UTC'
+    }
+    const rows = aggregateUsage(records, range, pricing, {})
+    return renderToStaticMarkup(createElement(UsageProviderChart, {
+      buckets: rows, query: range, metric: 'tokens', showCacheHitRate: true
+    }))
+  }
+
+  function paths(html: string): string[] {
+    return [...html.matchAll(/<path d="([^"]+)"[^>]* stroke="#4ea885"[^>]*>/g)]
+      .map(([path, d]) => {
+        expect(path).toContain('fill="none"')
+        expect(path).not.toContain('stroke-dasharray')
+        return d
+      })
+  }
+
+  function ys(d: string): number[] {
+    return [...d.matchAll(/,\s*(-?\d+(?:\.\d+)?)/g)].map(([, y]) => Number(y))
+  }
+
+  function dots(html: string): { left: number; top: number }[] {
+    return [...html.matchAll(/<span class="ud-usage-chart-rate-dot"[^>]*style="left:([\d.]+)%;top:([\d.]+)%"/g)]
+      .map(([, left, top]) => ({ left: Number(left), top: Number(top) }))
+  }
+
   it('keeps the primary chart unchanged when the overlay is off', () => {
     const html = renderToStaticMarkup(createElement(UsageProviderChart, {
       buckets, query, metric: 'tokens'
@@ -234,38 +268,86 @@ describe('usage chart cache hit rate overlay', () => {
     expect(html).not.toContain('ud-usage-chart-y-right')
     expect(html).not.toContain('#4ea885')
     expect(html).not.toContain('与缓存命中率')
+    expect(html).not.toContain('ud-usage-chart-rate-dot')
   })
 
-  it('renders the 0–100% axis and a dashed curve pinned inside the plot', () => {
-    const html = renderToStaticMarkup(createElement(UsageProviderChart, {
-      buckets, query, metric: 'tokens', showCacheHitRate: true
-    }))
+  it('splits solid runs at empty periods without touching the 0% baseline', () => {
+    const html = chartHtml([18, 24], [
+      rate('2026-11-18T12:00:00Z', 25, 75),
+      rate('2026-11-19T12:00:00Z', 50, 50),
+      rate('2026-11-21T12:00:00Z', 75, 25),
+      rate('2026-11-22T12:00:00Z', 100, 0)
+    ])
     expect(html).toContain('ud-usage-chart-dual')
     expect(html).toContain('ud-usage-chart-y-right')
     for (const tick of ['0%', '25%', '50%', '75%', '100%']) expect(html).toContain(`>${tick}</span>`)
     expect(html).toContain('与缓存命中率"')
-    const path = html.match(/<path d="([^"]+)"[^>]*stroke="#4ea885"[^>]*stroke-dasharray="4 3"/)
-    expect(path).not.toBeNull()
-    expect(path![0]).toContain('fill="none"')
-    const ys = [...path![1].matchAll(/,\s*(-?\d+(?:\.\d+)?)/g)].map(([, value]) => Number(value))
-    expect(ys.length).toBeGreaterThan(2)
-    expect(ys.every((value) => value >= 10 && value <= 260)).toBe(true)
-    // Empty periods ride the 0% baseline; the populated day sits at 25%.
-    expect(ys[0]).toBeCloseTo(260, 6)
-    expect(ys).toContain(197.5)
+    const lines = paths(html)
+    expect(lines).toHaveLength(2)
+    const first = ys(lines[0])
+    const second = ys(lines[1])
+    // 25% → 197.5, 50% → 135; 75% → 72.5, 100% → 10.
+    expect(Math.min(...first)).toBeCloseTo(135, 6)
+    expect(Math.max(...first)).toBeCloseTo(197.5, 6)
+    expect(Math.min(...second)).toBeCloseTo(10, 6)
+    expect(Math.max(...second)).toBeCloseTo(72.5, 6)
+    expect([...first, ...second]).not.toContain(260)
+    expect(lines[0].startsWith('M0.00')).toBe(true)
+    expect(lines[1].startsWith('M480.00')).toBe(true)
+    expect(dots(html)).toEqual([])
   })
 
-  it('marks a single populated slot with a dashed rate stub', () => {
-    const day: UsageSummaryInput = { sinceDay: '2026-11-20', untilDay: '2026-11-20', timeZone: 'UTC' }
-    const dayBuckets = aggregateUsage([
-      record('2026-11-20T12:00:00Z', {
-        totals: { ...EMPTY_TOTALS, cachedInputTokens: 75, uncachedInputTokens: 200, cacheCreationTokens: 25 }
-      })
-    ], day, pricing, {})
-    const html = renderToStaticMarkup(createElement(UsageProviderChart, {
-      buckets: dayBuckets, query: day, metric: 'tokens', showCacheHitRate: true
-    }))
-    expect(html).toMatch(/<line[^>]*x1="474"[^>]*x2="486"[^>]*stroke-dasharray="4 3"/)
+  it('places an isolated multi-column point exactly on the secondary axis', () => {
+    const html = chartHtml([18, 22], [rate('2026-11-20T12:00:00Z', 25, 75)])
+    expect(paths(html)).toEqual([])
+    const found = dots(html)
+    expect(found).toHaveLength(1)
+    expect(found[0].left).toBeCloseTo(50, 10)
+    expect(found[0].top).toBeCloseTo((260 - 0.25 * 250) / 260 * 100, 10)
+  })
+
+  it('draws a one-column singleton as a dot at its exact position', () => {
+    const html = chartHtml([20, 20], [rate('2026-11-20T12:00:00Z', 100, 0)])
+    expect(paths(html)).toEqual([])
+    expect(html).not.toContain('stroke="#4ea885"')
+    const found = dots(html)
+    expect(found).toHaveLength(1)
+    expect(found[0].left).toBeCloseTo(50, 10)
+    expect(found[0].top).toBeCloseTo((260 - 250) / 260 * 100, 10)
+  })
+
+  it('renders a run plus an isolated dot when populated periods alternate', () => {
+    const html = chartHtml([18, 22], [
+      rate('2026-11-18T12:00:00Z', 25, 75),
+      rate('2026-11-19T12:00:00Z', 50, 50),
+      rate('2026-11-21T12:00:00Z', 75, 25)
+    ])
+    const lines = paths(html)
+    expect(lines).toHaveLength(1)
+    expect(Math.min(...ys(lines[0]))).toBeCloseTo(135, 6)
+    expect(Math.max(...ys(lines[0]))).toBeCloseTo(197.5, 6)
+    const found = dots(html)
+    expect(found).toHaveLength(1)
+    expect(found[0].left).toBeCloseTo(75, 10)
+    expect(found[0].top).toBeCloseTo((260 - 0.75 * 250) / 260 * 100, 10)
+  })
+
+  it('treats a genuine 0% as a valid run and a valid dot', () => {
+    const runHtml = chartHtml([18, 20], [
+      rate('2026-11-18T12:00:00Z', 0, 100),
+      rate('2026-11-19T12:00:00Z', 0, 100)
+    ])
+    const lines = paths(runHtml)
+    expect(lines).toHaveLength(1)
+    expect(ys(lines[0]).every((value) => Math.abs(value - 260) < 1e-9)).toBe(true)
+    expect(dots(runHtml)).toEqual([])
+
+    const dotHtml = chartHtml([18, 20], [rate('2026-11-19T12:00:00Z', 0, 100)])
+    expect(paths(dotHtml)).toEqual([])
+    const found = dots(dotHtml)
+    expect(found).toHaveLength(1)
+    expect(found[0].left).toBeCloseTo(50, 10)
+    expect(found[0].top).toBeCloseTo(100, 10)
   })
 
   it('draws no curve and only the 0% tick when the window has no input', () => {
@@ -275,7 +357,8 @@ describe('usage chart cache hit rate overlay', () => {
     }))
     expect(html).toContain('ud-usage-chart-y-right')
     expect(html.match(/>0%<\/span>/g)).toHaveLength(1)
-    expect(html).not.toContain('stroke-dasharray="4 3"')
+    expect(html).not.toContain('stroke="#4ea885"')
+    expect(dots(html)).toEqual([])
   })
 })
 
