@@ -16,6 +16,42 @@ function account(id: string, usedPercent: number, resetsAt?: string): LimitAccou
 }
 
 describe('poolUsageLimits', () => {
+  it('includes a week-blocked Antigravity session in the three-account pool without a 5h cadence', () => {
+    const accounts = ['a', 'b', 'c'].map(id => account(id, 0))
+    for (const reading of accounts) {
+      reading.windows.push({ id: '3p-5h', label: '5-hour', kind: 'session', usedPercent: 0, windowDurationMins: 300 })
+    }
+    accounts[0].windows.push({ id: '3p-weekly', label: 'Weekly', kind: 'weekly', usedPercent: 100, resetsAt: lastReset })
+    const pools = poolUsageLimits(accounts, nowMs)
+    const pool = pools.find(item => item.windowId === '3p-5h')!
+    expect(pool.accounts[0]).toMatchObject({ remainingPercent: 0, resetsAt: lastReset, windowDurationMins: undefined })
+    expect(pool.accounts[0].recoveryPercent).toBeCloseTo(100 / 3)
+    expect(pool.meanRemainingPercent).toBeCloseTo(200 / 3)
+    expect(pool.nextReset?.at).toBe(lastReset)
+    expect(pool.nextReset?.shares.map(share => share.accountId)).toEqual(['a'])
+    expect(pool.nextReset?.shares[0].recoveryPercent).toBeCloseTo(100 / 3)
+    expect(pool.nextReset?.recoveryPercent).toBeCloseTo(100 / 3)
+    expect(pool.trend).toBeUndefined()
+    expect(pools.find(item => item.windowId === 'gemini-5h')?.accounts[0].remainingPercent).toBe(100)
+  })
+
+  it.each([
+    [firstReset, lastReset, 40, lastReset, 100],
+    [lastReset, firstReset, 40, firstReset, 60],
+    [lastReset, firstReset, 100, lastReset, 100],
+    [undefined, firstReset, 100, undefined, undefined],
+  ] as const)('uses the correct recovery for Antigravity session %s before/after week %s (%i%% used)',
+    (sessionReset, weeklyReset, usedPercent, resetsAt, recoveryPercent) => {
+      const reading = account('a', 0)
+      reading.windows = [
+        { id: '3p-5h', label: '5-hour', kind: 'session', usedPercent, resetsAt: sessionReset },
+        { id: '3p-weekly', label: 'Weekly', kind: 'weekly', usedPercent: 100, resetsAt: weeklyReset },
+      ]
+      expect(poolUsageLimits([reading], nowMs)[0].accounts[0]).toMatchObject({
+        remainingPercent: 0, resetsAt, recoveryPercent, windowDurationMins: undefined,
+      })
+    })
+
   it.each([
     {
       ids: ['gemini-5h', '3p-5h', 'gemini-weekly', '3p-weekly'],

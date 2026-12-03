@@ -4,6 +4,7 @@ import { basename } from 'node:path'
 import { z } from 'zod'
 import type { LimitsProbeContext, LimitsProbeResult, LimitWindow } from '../../../shared/limitsTypes'
 import type { DiscoveredAccount } from '../../../shared/types'
+import { antigravityFamilyKey } from '../../../shared/usageLimits'
 import { antigravityTokenKey, createAntigravityTokenCache, type AntigravityTokenCache } from '../antigravityTokenCache'
 import { cliToken, renewAgyCliToken, type CliRenewOutcome, type CliRenewParams } from './agyRenewal'
 import { resolveAgyCli } from './cli'
@@ -55,23 +56,42 @@ function makeWindow(
 function summaryWindows(body: unknown, requestedAt: number): LimitWindow[] {
   const { groups, buckets } = summary.parse(body)
   const windows = new Map<string, LimitWindow>()
+  const spentWeeklyFamilies = new Set<string>()
+  const disabledSessions: { reading: z.infer<typeof bucket>; label: string }[] = []
   for (const group of groups?.some(group => group.buckets?.length) ? groups : [{ displayName: undefined, buckets }]) {
     for (const reading of group.buckets ?? []) {
-      if (reading.disabled) continue
       const id = reading.bucketId
       const groupLabel = group.displayName?.trim()
+      const familyKey = antigravityFamilyKey(id)
       const family = id.startsWith('gemini-argon-') ? groupLabel || 'Gemini Argon'
         : id.startsWith('gemini-carbon-') ? groupLabel || 'Gemini Carbon'
         : id.startsWith('gemini-') ? 'Gemini'
         : id.startsWith('3p-') ? 'Claude & GPT (shared)' : groupLabel || id
       const kind = reading.window === 'weekly' ? 'weekly' : reading.window === '5h' ? 'session' : 'other'
       const label = kind === 'weekly' ? 'Weekly' : kind === 'session' ? '5-hour' : reading.displayName?.trim() || 'Quota'
+      if (reading.disabled) {
+        if (kind === 'session') disabledSessions.push({ reading, label: `${family} · ${label}` })
+        continue
+      }
       const duration = kind === 'weekly' ? 10080 : kind === 'session' ? 300 : undefined
       const untouched = duration !== undefined && reading.remainingFraction === 1 && reading.description === undefined &&
         Math.abs(Date.parse(reading.resetTime ?? '') - requestedAt - duration * 60_000) <= 60_000
       const window = makeWindow(id, `${family} · ${label}`, untouched ? { remainingFraction: 1 } : reading, kind, duration)
-      if (window) windows.set(id, window)
+      if (window) {
+        windows.set(id, window)
+        if (kind === 'weekly' && window.usedPercent >= 100) spentWeeklyFamilies.add(familyKey)
+      }
     }
+  }
+  for (const { reading, label } of disabledSessions) {
+    const id = reading.bucketId
+    if (windows.has(id) || !spentWeeklyFamilies.has(antigravityFamilyKey(id))) continue
+    const fraction = reading.remainingFraction ?? 1
+    const quota = reading.remainingFraction !== undefined && Number.isFinite(Date.parse(reading.resetTime ?? ''))
+      ? reading
+      : { remainingFraction: fraction > 0 ? fraction : 1 }
+    const window = makeWindow(id, label, quota, 'session', 300)
+    if (window) windows.set(id, window)
   }
   return [...windows.values()]
 }

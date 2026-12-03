@@ -43,12 +43,22 @@ const clock = (timestamp?: string) => Date.parse(timestamp ?? '')
 
 type Member = { account: LimitAccountReading; window: LimitWindow; refill: number }
 
+export function antigravityFamilyKey(id: string): string {
+  if (id.startsWith('gemini-argon-')) return 'gemini-argon'
+  if (id.startsWith('gemini-carbon-')) return 'gemini-carbon'
+  if (id.startsWith('gemini-')) return 'gemini'
+  if (id.startsWith('3p-')) return '3p'
+  return id.replace(/-(?:5h|weekly|quota)$/, '')
+}
+
 // Adapted from T3 Code's poolMember: a spent overall weekly quota gates session quota.
 function memberFor(account: LimitAccountReading, window: LimitWindow, nowMs: number): Member {
   const spentWeekly = window.kind === 'session' && account.windows.find((candidate) =>
     candidate.usedPercent >= 100 &&
     (account.provider === 'codex' && candidate.kind === 'weekly' ||
-      account.provider === 'claude' && candidate.id === 'seven_day'))
+      account.provider === 'claude' && candidate.id === 'seven_day' ||
+      account.provider === 'antigravity' && candidate.kind === 'weekly' &&
+        antigravityFamilyKey(candidate.id) === antigravityFamilyKey(window.id)))
   if (!spentWeekly) return { account, window, refill: clampPercent(window.usedPercent) }
 
   const weeklyAt = clock(spentWeekly.resetsAt)
@@ -67,6 +77,9 @@ function memberFor(account: LimitAccountReading, window: LimitWindow, nowMs: num
       resetsAt = spentWeekly.resetsAt
       refill = 100 - clampPercent(window.usedPercent)
     }
+  } else if (weeklyAt > cutoff && !Number.isFinite(sessionAt) && window.usedPercent < 100) {
+    resetsAt = spentWeekly.resetsAt
+    refill = 100 - clampPercent(window.usedPercent)
   }
   return { account, window: { ...window, usedPercent: 100, resetsAt, windowDurationMins: undefined }, refill }
 }
@@ -162,10 +175,9 @@ export function poolUsageLimits(
   const firstAntigravity = pools.findIndex(isAntigravity)
   if (firstAntigravity === -1) return pools
 
-  const family = (id: string) => id.replace(/-(?:5h|weekly|quota)$/, '')
   const antigravity = pools.filter(isAntigravity).sort((a, b) =>
     Number(!a.windowId.startsWith('gemini-')) - Number(!b.windowId.startsWith('gemini-')) ||
-    family(a.windowId).localeCompare(family(b.windowId)) ||
+    antigravityFamilyKey(a.windowId).localeCompare(antigravityFamilyKey(b.windowId)) ||
     KIND_ORDER[a.kind] - KIND_ORDER[b.kind]
   )
   // Keep the first Antigravity position and the relative order of all other providers.

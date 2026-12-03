@@ -85,6 +85,35 @@ it('refreshes ACP in memory, merges daily-first quotas, and hashes the Google id
   expect(fetch.mock.calls.filter(([url]) => url === 'https://oauth2.googleapis.com/token')).toHaveLength(1)
 })
 
+it.each([
+  { spent: true, reverse: false, fraction: 1, resetTime: undefined, usedPercent: 0 },
+  { spent: true, reverse: true, fraction: 1, resetTime: undefined, usedPercent: 0 },
+  { spent: true, reverse: true, fraction: undefined, resetTime: undefined, usedPercent: 0 },
+  { spent: true, reverse: true, fraction: 0.25, resetTime: '2026-11-24T13:00:00.000Z', usedPercent: 75 },
+  { spent: false, reverse: false, fraction: 1, resetTime: undefined, usedPercent: undefined },
+])('retains only disabled 5h buckets gated by a spent weekly bucket ($spent, $reverse, $fraction)', async ({
+  spent, reverse, fraction, resetTime, usedPercent,
+}) => {
+  const buckets = [
+    { bucketId: '3p-5h', window: '5h', disabled: true, remainingFraction: fraction, resetTime },
+    { bucketId: '3p-weekly', window: 'weekly', remainingFraction: spent ? 0 : 0.5 },
+    { bucketId: 'gemini-carbon-rolling', window: '5h', disabled: true, remainingFraction: 1 },
+  ]
+  const readCredential = async (path: string) => path === 'antigravity-oauth-token'
+    ? { token: { access_token: 'fixture-weekly-gate', expiry: '2099-01-01T00:00:00Z' } } : undefined
+  const fetch = vi.fn<typeof globalThis.fetch>(async (input) =>
+    String(input).endsWith(':retrieveUserQuotaSummary')
+      ? Response.json({ buckets: reverse ? buckets.toReversed() : buckets })
+      : new Response(null, { status: 403 }))
+  const result = await createAntigravityProbe()(account, { readCredential, fetch, signal: new AbortController().signal })
+  expect(result.kind).toBe('ok')
+  if (result.kind !== 'ok') return
+  expect(result.windows.map(window => window.id)).toEqual(spent ? ['3p-weekly', '3p-5h'] : ['3p-weekly'])
+  const blocked = result.windows.find(window => window.id === '3p-5h')
+  expect(blocked?.usedPercent).toBe(usedPercent)
+  expect(blocked?.resetsAt).toBe(resetTime)
+})
+
 it('uses the unexpired CLI file when ACP is missing, falling back to model quotas without inventing cadence', async () => {
   const readCredential = async (path: string): Promise<unknown> => {
     if (path === 'acp_token.json') throw Object.assign(new Error('missing fixture'), { code: 'ENOENT' })
