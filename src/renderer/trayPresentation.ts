@@ -75,8 +75,18 @@ export function trayResetTooltip(resetsAt: string | undefined, now: number): str
   return `${pad(reset.getMonth() + 1)}月${pad(reset.getDate())}日 周${weekdays[reset.getDay()]}${pad(reset.getHours())}:${pad(reset.getMinutes())}`
 }
 
-export function trayCreditTooltip(credits: number): string | null {
-  return credits > 0 ? `${credits} 张重置券 · 可在主面板使用` : null
+export function trayCreditTooltip(credits: number, expiresAt?: string, now = Date.now()): string | null {
+  if (credits <= 0) return null
+  const at = expiresAt ? Date.parse(expiresAt) : NaN
+  if (!Number.isFinite(at)) return `${credits} 张重置券`
+  if (at <= now) return '已到期'
+  const minutes = Math.max(1, Math.floor((at - now) / 60_000))
+  const days = Math.floor(minutes / 1440)
+  const hours = Math.floor((minutes % 1440) / 60)
+  const rest = minutes % 60
+  if (days > 0) return hours > 0 ? `${days}天${hours}小时后过期` : `${days}天后过期`
+  if (hours > 0) return rest > 0 ? `${hours}小时${rest}分钟后过期` : `${hours}小时后过期`
+  return `${rest}分钟后过期`
 }
 
 export function trayPercentTooltip(

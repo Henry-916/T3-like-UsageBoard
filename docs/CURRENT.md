@@ -68,6 +68,7 @@
   - 「使用重置」仅先收起浮层并打开独立的 `使用重置券？` 二次确认弹窗，**默认聚焦「取消」防回车误触**；服务端具备 HTTP 直连优先 + CLI 回退、跨账号别名串行互斥锁、粘性 `idempotencyKey` 防重放及兑换后退避重查。
 - **托盘额度小面板（[tray.ts](../src/main/tray.ts)、[trayPanel.ts](../src/main/trayPanel.ts)、[TrayPanel.tsx](../src/renderer/components/TrayPanel.tsx)）**：
   - 左键单击托盘图标（`400ms` 去抖防双击闪跳）贴近任务栏四向边缘弹出 `360px` 宽（高度自适应、上限 `520px`）独立无边框面板（双击不额外切换主窗），采用四列固定槽位对齐（窗口短标签 + 进度条与匀速刻度 + 右对齐百分比 + 右对齐本地绝对重置时刻 `HH:mm` / `周XHH:mm` / `M/D HH:mm`，其中 `1 <= days <= 7`（含同星期几相差 7 天）统一走 `周XHH:mm`，无重置时间保留空占位槽），`current` 账号组内第 1 位显示，移除行内原生 `title` 与整行焦点捕获，改为面板顶层自绘暗色微提示按目标单元格独立命中（额度条撑满行高热区并支持满血无计时反馈、百分比精确 1 位小数、`周XHH:MM` 悬浮显示 `MM月DD日 周XHH:MM`、窗口简称/超长邮箱与重置券独立提示）、Codex 重置券只读徽章（不在小面板直接兑换）及行内二次确认切号（默认聚焦 `取消`、支持 `Esc` 分级取消与切号期 `blur` 保护），底部提供「刷新」与「打开主面板」；右键菜单首项保留「显示主面板」。
+  - 悬停托盘 Codex 重置券徽章显示过期倒计时（如 `2天16小时后过期`）；到期显示「已到期」，缺少有效到期时间时只显示券数。
 
 ### 2.4 应用更新与分发（[updater.ts](../src/main/updater.ts)）
 - **发布源与触发策略**：通过公开 GitHub Releases（当前配置 `Henry-916/T3-like-UsageBoard`）检查新版本；打包后启动延迟 `10s` 首检并每 `4h` 静默复检（404 / 离线及无新版静默忽略，仅在有新版/下载中/就绪时在顶栏显示胶囊）；设置菜单、账号管理页脚与系统托盘菜单均提供手动检查（`manual: true`）、下载与安装入口——手动检查期间在固定顶栏（[TopBar.tsx](../src/renderer/components/TopBar.tsx)）展示 `LoaderCircle` 旋转胶囊（`正在检查…`）并在页脚按钮显示 `检查中…`，无新版/失败提示渲染于固定顶栏 `.titlebar-update-feedback` 胶囊（不随页面滚动、`4s` 自动收起且支持 `×` 手动关闭）。
@@ -102,6 +103,6 @@
 | 010 | `v0.5.3` | [010-v0.5.3-ui-refinements.md](specs/010-v0.5.3-ui-refinements.md) | 分类条重排改名（`缓存读取 → 缓存创建 → 输入 → 输出`）、托盘「指哪显哪」悬浮与 `MM月DD日 周XHH:MM`、`账号 (A)` 改名与胶囊行高修复、移除「映射到」并引入每模型唯一的原厂价格预设、OpenCode `opencode.db` v3 目录计价、预设菜单 `560px` 整行量化、托盘 7 天 `周X` 修正与异常胶囊诊断浮层 |
 | 011 | `v0.5.4` | [011-v0.5.4-whats-new-and-pricing-details.md](specs/011-v0.5.4-whats-new-and-pricing-details.md) | 全局统一 models.dev 内置快照与后台热更、峰谷预设图标与同行胶囊开关、Markdown 更新公告、模型详情两列单价表与两阶段刷新、费用总览会话数精简 |
 | 012 | `v0.6.0` | [012-v0.6.0-period-details-and-ui-refinements.md](specs/012-v0.6.0-period-details-and-ui-refinements.md) | 小时/天叠层下钻与逐级返回、模型切换与价格联想、缓存单价纠偏、账号排序、跨版本更新复检、Antigravity 周额度联动；扫描分片与预热、图表悬浮优化、额度渐进刷新、顶栏刷新联动及字体瘦身 |
-| 013 | `v0.6.1` | [013-v0.6.1-cache-hit-rate.md](specs/013-v0.6.1-cache-hit-rate.md) | token 视图总计栏缓存命中率、模型详情趋势底层命中率面积折线与右侧百分比轴 |
+| 013 | `v0.6.1` | [013-v0.6.1-cache-hit-rate.md](specs/013-v0.6.1-cache-hit-rate.md) | token 视图总计栏缓存命中率、模型详情趋势底层命中率面积折线与右侧百分比轴、托盘重置券悬停显示过期倒计时 |
 
 > 后续每轮新需求在 `docs/specs/` 下按 `NNN-vX.Y.Z-<slug>.md` 递增新建；合入并完成版本发布后，如改变了全局默认行为，同步更新本页对应条目。

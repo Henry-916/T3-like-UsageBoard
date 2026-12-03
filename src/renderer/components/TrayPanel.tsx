@@ -198,7 +198,7 @@ export function TrayPanel() {
                 const confirmingHere = confirming?.accountId === account.id
                 const emailTipKey = `email:${account.id}`
                 const creditTipKey = `credit:${account.id}`
-                const creditTip = trayCreditTooltip(credits)
+                const creditTip = trayCreditTooltip(credits, account.resetCreditsExpiresAt, now)
                 return (
                   <article className="tray-account" key={account.id}>
                     <h3 className="tray-account-heading">

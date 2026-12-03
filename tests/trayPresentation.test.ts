@@ -109,7 +109,7 @@ describe('tray reset times and per-element tooltips', () => {
     expect(trayResetTooltip('invalid', base)).toBeNull()
   })
 
-  it('builds track, percent and credit tooltips including unstarted 100% windows', () => {
+  it('builds track and percent tooltips including unstarted 100% windows', () => {
     const at = local(2025, 0, 1, 13, 34)
     expect(trayQuotaTooltip({ remainingPercent: 59, resetsAt: at, stale: false }, base, 68))
       .toBe('匀速应剩 68% · 还需 1 小时 34 分')
@@ -126,8 +126,22 @@ describe('tray reset times and per-element tooltips', () => {
 
     expect(trayPercentTooltip({ remainingPercent: 91.4, stale: false })).toBe('剩余 91.4%')
     expect(trayPercentTooltip({ remainingPercent: 100, stale: true })).toBe('剩余 100% · 缓存')
-    expect(trayCreditTooltip(2)).toBe('2 张重置券 · 可在主面板使用')
-    expect(trayCreditTooltip(0)).toBeNull()
+  })
+
+  it('formats remaining credit lifetime, expiry, and missing dates', () => {
+    const now = Date.parse('2025-01-01T12:00:00Z')
+    const afterMinutes = (minutes: number) => new Date(now + minutes * 60_000).toISOString()
+    expect(trayCreditTooltip(0, afterMinutes(45), now)).toBeNull()
+    expect(trayCreditTooltip(2, afterMinutes(2 * 1440 + 16 * 60 + 9), now)).toBe('2天16小时后过期')
+    expect(trayCreditTooltip(2, afterMinutes(2 * 1440), now)).toBe('2天后过期')
+    expect(trayCreditTooltip(2, afterMinutes(94), now)).toBe('1小时34分钟后过期')
+    expect(trayCreditTooltip(2, afterMinutes(180), now)).toBe('3小时后过期')
+    expect(trayCreditTooltip(2, afterMinutes(45), now)).toBe('45分钟后过期')
+    expect(trayCreditTooltip(2, afterMinutes(0.5), now)).toBe('1分钟后过期')
+    expect(trayCreditTooltip(2, afterMinutes(0), now)).toBe('已到期')
+    expect(trayCreditTooltip(2, afterMinutes(-1), now)).toBe('已到期')
+    expect(trayCreditTooltip(2)).toBe('2 张重置券')
+    expect(trayCreditTooltip(2, 'invalid', now)).toBe('2 张重置券')
   })
 
   it('exposes tray quota details and full labels without adding focus stops', () => {
