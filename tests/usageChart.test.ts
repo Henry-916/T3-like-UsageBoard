@@ -215,6 +215,57 @@ describe('usage chart axes', () => {
     expect(tokens).toContain('800M')
     expect(tokens).toContain('200M')
   })
+
+  it('builds the CNY axis from converted amounts, keeping tidy round ticks', () => {
+    const query = { sinceDay: '2026-11-18', untilDay: '2026-11-20', timeZone: 'UTC' }
+    const priced = { ...pricing, rates: new Map([['test', {
+      standard: { input: 0, output: 0.5, cacheRead: 0, cacheWrite: 0, cacheWrite1h: 0 },
+      fast: null, ultrafast: null, tiers: [], multipliers: []
+    }]]) }
+    const buckets = aggregateUsage([
+      record('2026-11-18T12:00:00Z', {
+        reportedCostUsd: null, totals: { ...EMPTY_TOTALS, outputTokens: 10 }
+      })
+    ], query, priced, {})
+    expect(buckets.reduce((sum, row) => sum + row.costUsd, 0)).toBe(5)
+    const html = renderToStaticMarkup(createElement(UsageProviderChart, {
+      buckets, query, metric: 'cost', costDisplay: { currency: 'CNY', usdToCny: 7.25 }
+    }))
+    const axis = html.match(/<div class="ud-usage-chart-y"[\s\S]*?<\/div>/)?.[0] ?? ''
+    const labels = [...axis.matchAll(/>([^<]+)<\/span>/g)].map(([, tick]) => tick)
+    // 5 USD becomes ¥36.25, so the scale steps by whole ¥10 rather than odd fractions.
+    expect(labels).toEqual(['¥0', '¥10', '¥20', '¥30', '¥40'])
+    expect(html).not.toContain('¥9.06')
+    expect(html).not.toContain('¥14.50')
+    // Token charts ignore the currency entirely.
+    const tokens = renderToStaticMarkup(createElement(UsageProviderChart, {
+      buckets, query, metric: 'tokens', costDisplay: { currency: 'CNY', usdToCny: 7.25 }
+    }))
+    expect(tokens).toContain('处理的 token')
+    expect(tokens).not.toContain('¥')
+  })
+
+  it('keeps sub-yuan CNY peaks on whole-yuan ticks instead of fractions', () => {
+    const query = { sinceDay: '2026-11-18', untilDay: '2026-11-20', timeZone: 'UTC' }
+    const priced = { ...pricing, rates: new Map([['test', {
+      standard: { input: 0, output: 0.05, cacheRead: 0, cacheWrite: 0, cacheWrite1h: 0 },
+      fast: null, ultrafast: null, tiers: [], multipliers: []
+    }]]) }
+    // 0.5 USD * 7.25 = ¥3.625, below the old ¥1 floor for a clean tick.
+    const buckets = aggregateUsage([
+      record('2026-11-18T12:00:00Z', {
+        reportedCostUsd: null, totals: { ...EMPTY_TOTALS, outputTokens: 10 }
+      })
+    ], query, priced, {})
+    const html = renderToStaticMarkup(createElement(UsageProviderChart, {
+      buckets, query, metric: 'cost', costDisplay: { currency: 'CNY', usdToCny: 7.25 }
+    }))
+    const axis = html.match(/<div class="ud-usage-chart-y"[\s\S]*?<\/div>/)?.[0] ?? ''
+    const labels = [...axis.matchAll(/>([^<]+)<\/span>/g)].map(([, tick]) => tick)
+    expect(labels).toEqual(['¥0', '¥1', '¥2', '¥3', '¥4'])
+    expect(html).not.toContain('¥0.73')
+    expect(html).not.toContain('¥0.91')
+  })
 })
 
 describe('usage chart cache hit rate area', () => {

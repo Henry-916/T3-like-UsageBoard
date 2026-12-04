@@ -2,13 +2,14 @@ import { RefreshCw } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { timeZoneOffsetMinutes } from '../../shared/pricingMultipliers'
 import type { UsageBucket, UsageProviderKind, UsageSummary, UsageSummaryInput } from '../../shared/types'
-import { formatPercent, formatTokens, formatUsd } from '../../shared/usageFormat'
+import { formatCost, formatPercent, formatTokens, type CostDisplay } from '../../shared/usageFormat'
 import { useDaySnapshot } from '../hooks/useDaySnapshot'
 import {
-  formatCacheHitRate, formatUsageCost, trendTitle, usageFigures, usageSegments, visibleUsage,
-  type UsageMetric, type UsageModel
+  formatCacheHitRate, formatUsageCost, groupBuckets, providerInfo, trendTitle, usageFigures, usageSegments,
+  visibleUsage, type UsageMetric, type UsageModel
 } from '../usagePresentation'
 import { ModelBreakdownTable, type UsagePeriod } from './BreakdownTable'
+import { ProviderMark } from './ProviderMark'
 import { UsageDialog } from './UsageDialog'
 import { UsageProviderChart } from './UsageProviderChart'
 import { UsageShareBar } from './UsageShareBar'
@@ -138,12 +139,13 @@ export function selectPeriodBuckets(buckets: readonly UsageBucket[], period: Usa
     : buckets.filter((bucket) => bucket.day === period.day)
 }
 
-export function UsagePeriodDialog({ period, summary, query, metric, hiddenProviders, active = true, onRefresh, onSelectModel, onClose }: {
+export function UsagePeriodDialog({ period, summary, query, metric, hiddenProviders, costDisplay, active = true, onRefresh, onSelectModel, onClose }: {
   period: UsagePeriod
   summary: UsageSummary
   query: UsageSummaryInput
   metric: UsageMetric
   hiddenProviders: ReadonlySet<UsageProviderKind>
+  costDisplay?: CostDisplay
   active?: boolean
   onRefresh: () => Promise<void> | void
   onSelectModel: (model: UsageModel) => void
@@ -159,6 +161,10 @@ export function UsagePeriodDialog({ period, summary, query, metric, hiddenProvid
     [hiddenProviders, period, summary.buckets]
   )
   const values = useMemo(() => usageFigures(periodBuckets), [periodBuckets])
+  const providerRows = useMemo(() => Array.from(groupBuckets(periodBuckets, (bucket) => bucket.provider),
+    ([provider, group]) => ({ provider, figures: usageFigures(group) }))
+    .sort((a, b) => b.figures.costUsd - a.figures.costUsd || b.figures.tokens - a.figures.tokens),
+  [periodBuckets])
   const windowValues = useMemo(() => usageFigures(visibleUsage(summary.buckets, hiddenProviders)),
     [hiddenProviders, summary.buckets])
   const day = useDaySnapshot(dayQuery, summary)
@@ -195,9 +201,9 @@ export function UsagePeriodDialog({ period, summary, query, metric, hiddenProvid
   const { totals } = values
   const pricedTokens = values.tokens - values.unpricedTokens
   const stats = [
-    ['费用', formatUsageCost(values)],
+    ['费用', formatUsageCost(values, costDisplay)],
     ['token', formatTokens(values.tokens)],
-    ['每百万 token', values.costUnknown || pricedTokens <= 0 ? '—' : formatUsd(values.costUsd / pricedTokens * 1_000_000)],
+    ['每百万 token', values.costUnknown || pricedTokens <= 0 ? '—' : formatCost(values.costUsd / pricedTokens * 1_000_000, costDisplay)],
     ['缓存命中率', formatCacheHitRate(totals)]
   ]
   const chartMetric = values.costUnknown ? 'tokens' : metric
@@ -229,7 +235,7 @@ export function UsagePeriodDialog({ period, summary, query, metric, hiddenProvid
           ))}
         </dl>
         <div className="model-share-grid">
-          {!values.costUnknown && <UsageShareBar label="按费用类型统计" segments={usageSegments(values, 'cost')} metric="cost" />}
+          {!values.costUnknown && <UsageShareBar label="按费用类型统计" segments={usageSegments(values, 'cost')} metric="cost" costDisplay={costDisplay} />}
           <UsageShareBar label="按 token 类型统计" segments={usageSegments(values, 'tokens')} metric="tokens" />
         </div>
         {!hourly && dayQuery && (
@@ -242,14 +248,40 @@ export function UsagePeriodDialog({ period, summary, query, metric, hiddenProvid
                   <button type="button" className="action-button" onClick={day.retry}>重试</button>
                 </div>
               </div>
-            ) : daySummary ? <UsageProviderChart buckets={dayBuckets} query={dayQuery} metric={chartMetric} /> :
+            ) : daySummary ? <UsageProviderChart buckets={dayBuckets} query={dayQuery} metric={chartMetric} costDisplay={costDisplay} /> :
               <div className="skeleton skeleton-chart" aria-hidden="true" />}
             {!daySummary && day.pending && <p role="status" className="sr-only">正在读取逐小时用量</p>}
           </section>
         )}
         <section className="flex min-w-0 flex-col gap-3">
+          <h3 className="section-title">提供方明细</h3>
+          <table className="breakdown-table model-table" aria-label="按提供方统计">
+            <thead><tr>
+              <th scope="col">提供方</th>
+              <th scope="col">费用</th>
+              <th scope="col">token</th>
+            </tr></thead>
+            <tbody>
+              {providerRows.length === 0
+                ? <tr><td colSpan={3} className="empty-cell">这段时间暂无用量</td></tr>
+                : providerRows.map(({ provider, figures }) => (
+                  <tr className="model-row" key={provider}>
+                    <th scope="row">
+                      <span className="flex items-center gap-2">
+                        <ProviderMark provider={provider} className="size-3.5" />
+                        {providerInfo[provider].label}
+                      </span>
+                    </th>
+                    <td>{formatUsageCost(figures, costDisplay)}</td>
+                    <td>{formatTokens(figures.tokens)}</td>
+                  </tr>
+                ))}
+            </tbody>
+          </table>
+        </section>
+        <section className="flex min-w-0 flex-col gap-3">
           <h3 className="section-title">模型明细</h3>
-          <ModelBreakdownTable buckets={periodBuckets} values={values} metric={metric} onModel={onSelectModel} />
+          <ModelBreakdownTable buckets={periodBuckets} values={values} metric={metric} costDisplay={costDisplay} onModel={onSelectModel} />
         </section>
       </div>
     </UsageDialog>

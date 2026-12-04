@@ -1,6 +1,6 @@
 import { useMemo } from 'react'
 import type { UsageProviderKind, UsageSummary, UsageSummaryInput } from '../../shared/types'
-import { formatPercent } from '../../shared/usageFormat'
+import { formatPercent, type CostDisplay } from '../../shared/usageFormat'
 import {
   formatCount, formatMetric, formatUsageCost, groupBuckets, metricValue, providerInfo, providers, usageFigures,
   trendTitle, usageSegments, visibleUsageSummary, type UsageMetric, type UsageModel
@@ -11,9 +11,9 @@ import { TotalsStrip } from './TotalsStrip'
 import { UsageProviderChart } from './UsageProviderChart'
 import { UsageShareBar } from './UsageShareBar'
 
-export function CostTokenView({ summary, query, hiddenProviders, metric, pending, onModel, onPeriod }: {
+export function CostTokenView({ summary, query, hiddenProviders, metric, costDisplay, pending, onModel, onPeriod }: {
   summary: UsageSummary; query: UsageSummaryInput; hiddenProviders: ReadonlySet<UsageProviderKind>; metric: UsageMetric
-  pending: boolean; onModel: (model: UsageModel) => void; onPeriod: (period: UsagePeriod) => void
+  costDisplay?: CostDisplay; pending: boolean; onModel: (model: UsageModel) => void; onPeriod: (period: UsagePeriod) => void
 }) {
   const { buckets, sources, sessions } = useMemo(() => visibleUsageSummary(summary, hiddenProviders), [summary, hiddenProviders])
   const sourceMap = new Map(sources.map((source) => [source.provider, source] as const))
@@ -40,7 +40,7 @@ export function CostTokenView({ summary, query, hiddenProviders, metric, pending
           <div>
             <p className="usage-figure">
               <span className="sr-only">{metric === 'cost' ? '总费用：' : '总 token：'}</span>
-              {metric === 'cost' ? formatUsageCost(values) : formatMetric(values.tokens, metric)}
+              {metric === 'cost' ? formatUsageCost(values, costDisplay) : formatMetric(values.tokens, metric)}
             </p>
             <div className="usage-caption usage-summary-caption">
               <span>{formatCount(sessions)} 个会话</span>
@@ -50,7 +50,7 @@ export function CostTokenView({ summary, query, hiddenProviders, metric, pending
             {ranked.map(({ kind, figures, sessions }) => {
               const { label, color } = providerInfo[kind]
               const share = currentTotal > 0 ? metricValue(figures, metric) / currentTotal : 0
-              const other = metric === 'cost' ? `${formatMetric(figures.tokens, 'tokens')} token` : formatUsageCost(figures)
+              const other = metric === 'cost' ? `${formatMetric(figures.tokens, 'tokens')} token` : formatUsageCost(figures, costDisplay)
               return (
                 <li key={kind}>
                   <div className="provider-rank-line">
@@ -60,7 +60,7 @@ export function CostTokenView({ summary, query, hiddenProviders, metric, pending
                       <span className="truncate" title={label}>{label}</span>
                       <span className="provider-sessions">{formatCount(sessions)} 个会话</span>
                     </div>
-                    <strong>{metric === 'cost' ? formatUsageCost(figures) : formatMetric(figures.tokens, metric)}</strong>
+                    <strong>{metric === 'cost' ? formatUsageCost(figures, costDisplay) : formatMetric(figures.tokens, metric)}</strong>
                   </div>
                   <p className="usage-caption">{metric === 'cost' && figures.costUnknown ? other :
                     `${metric === 'cost' ? '占费用的' : '占 token 的'} ${formatPercent(share)} · ${other}`}</p>
@@ -71,15 +71,16 @@ export function CostTokenView({ summary, query, hiddenProviders, metric, pending
         </div>
         <section className="flex min-w-0 flex-col gap-2">
           <h2 className="section-title">{trendTitle(query, metric)}</h2>
-          <UsageProviderChart buckets={buckets} query={query} metric={metric} />
+          <UsageProviderChart buckets={buckets} query={query} metric={metric} costDisplay={costDisplay} />
         </section>
       </section>
-      <TotalsStrip values={values} metric={metric} />
+      <TotalsStrip values={values} metric={metric} costDisplay={costDisplay} />
       <div className="overview-share">
-        <UsageShareBar label={metric === 'cost' ? '按类型统计的费用' : '按类型统计的 token'} segments={usageSegments(values, metric)} metric={metric} />
+        <UsageShareBar label={metric === 'cost' ? '按类型统计的费用' : '按类型统计的 token'}
+          segments={usageSegments(values, metric)} metric={metric} costDisplay={costDisplay} />
       </div>
       <BreakdownTable buckets={buckets} query={query} values={values} metric={metric} activeProviders={active}
-        onModel={onModel} onPeriod={onPeriod} />
+        costDisplay={costDisplay} onModel={onModel} onPeriod={onPeriod} />
     </div>
   )
 }

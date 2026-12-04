@@ -29,6 +29,11 @@ const automation = {
   getWindow: () => reminder.window,
   resize: vi.fn()
 }
+const appPreferences = {
+  getSnapshot: vi.fn(async () => ({}) as never),
+  save: vi.fn(async () => ({}) as never),
+  refreshRate: vi.fn(async () => ({}) as never)
+}
 
 function invoke(channel: string, sender: IpcMainInvokeEvent, input?: unknown) {
   const registration = handle.mock.calls.find(([registered]) => registered === channel)
@@ -42,7 +47,7 @@ describe('automation IPC', () => {
     registerIpc(() => main.window, '', async () => { throw new Error('unused') },
       {} as never, {} as never, {} as never, {} as never, async () => {},
       { getWindow: () => tray.window } as never, async () => { throw new Error('unused') },
-      async () => [], automation)
+      async () => [], automation, appPreferences)
   })
 
   it('only allows the main frame to save valid settings', async () => {

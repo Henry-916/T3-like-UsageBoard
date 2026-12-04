@@ -1,11 +1,13 @@
-import { History, Info, LoaderCircle, Tag, Ticket, Users, X, Zap } from 'lucide-react'
+import { History, Info, LoaderCircle, SlidersHorizontal, Tag, Ticket, Users, X, Zap } from 'lucide-react'
 import { useCallback, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { latestReleaseNote } from '../../shared/releaseNotes'
+import type { AppPreferencesPatch, AppPreferencesSnapshot } from '../../shared/types'
 import { APP_VERSION } from '../../shared/version'
 import type { UpdateControls } from '../hooks/useUpdates'
 import { updateActionLabel, updateStatusLabel, versionLabel } from '../updatePresentation'
 import { AccountsPanel, type AccountsPanelGuard } from './AccountsDialog'
 import { AutomationSettingsPage, useAutomationSettings } from './AutomationSettings'
+import { PreferencesSettings } from './PreferencesSettings'
 import { PriceOverridesPanel } from './PriceOverridesDialog'
 import { ReleaseNotesDialog } from './ReleaseNotesDialog'
 import '../styles/settings.css'
@@ -13,6 +15,7 @@ import '../styles/settings.css'
 const sectionTitles = {
   accounts: '账号',
   prices: '模型价格',
+  preferences: '偏好设置',
   'automation-wakeup': '自动唤醒',
   'automation-redeem': '自动重置',
   'automation-history': '执行记录',
@@ -24,6 +27,7 @@ export type SettingsSection = keyof typeof sectionTitles
 const sectionIcons = {
   accounts: Users,
   prices: Tag,
+  preferences: SlidersHorizontal,
   'automation-wakeup': Zap,
   'automation-redeem': Ticket,
   'automation-history': History,
@@ -31,7 +35,7 @@ const sectionIcons = {
 } as const
 
 const navigation: readonly { label: string; sections: readonly SettingsSection[] }[] = [
-  { label: '通用', sections: ['accounts', 'prices'] },
+  { label: '通用', sections: ['accounts', 'prices', 'preferences'] },
   { label: '自动化', sections: ['automation-wakeup', 'automation-redeem', 'automation-history'] },
   { label: '系统', sections: ['about'] }
 ]
@@ -81,7 +85,8 @@ function AboutSettings({ updates, onReleaseNotes }: { updates: UpdateControls; o
 type PriceStatus = { changed: boolean; saving: boolean }
 
 export function SettingsDialog({ section, onSectionChange, onClose, onAccountsChanged, updates,
-  models, unpricedModels, windowModelTokens, seenModelTokens, reprice }: {
+  models, unpricedModels, windowModelTokens, seenModelTokens, reprice,
+  appPreferences, onSaveAppPreferences, onRefreshExchangeRate }: {
   section: SettingsSection
   onSectionChange: (section: SettingsSection) => void
   onClose: () => void
@@ -92,6 +97,9 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
   windowModelTokens?: ReadonlyMap<string, number>
   seenModelTokens?: Readonly<Record<string, number>>
   reprice: () => Promise<void>
+  appPreferences?: AppPreferencesSnapshot
+  onSaveAppPreferences?: (patch: AppPreferencesPatch) => Promise<void>
+  onRefreshExchangeRate?: () => Promise<void>
 }) {
   const titleId = useId()
   const confirmationId = useId()
@@ -236,6 +244,9 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
                 seenModelTokens={seenModelTokens} onSaved={reprice} footerTarget={footerTarget} onStatusChange={onPriceStatusChange} />
             ) : section === 'about' ? (
               <AboutSettings updates={updates} onReleaseNotes={note ? () => setShowNotes(true) : undefined} />
+            ) : section === 'preferences' ? (
+              <PreferencesSettings preferences={appPreferences} onSave={onSaveAppPreferences}
+                onRefreshRate={onRefreshExchangeRate} />
             ) : (
               <AutomationSettingsPage section={section} automation={automation} />
             )}

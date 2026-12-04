@@ -1,5 +1,6 @@
 import type { ReleaseNote } from '../shared/releaseNotes'
-import { modelPriceKey, type UsageProviderKind, type UsageSummary, type UsageSummaryInput } from '../shared/types'
+import { modelPriceKey, type AppPreferencesPatch, type AppPreferencesSnapshot, type UsageProviderKind, type UsageSummary, type UsageSummaryInput } from '../shared/types'
+import type { CostDisplay } from '../shared/usageFormat'
 import type { UsageMetric, UsageModel } from './usagePresentation'
 import type { UsagePeriod } from './components/BreakdownTable'
 import { PriceOverridesDialog } from './components/PriceOverridesDialog'
@@ -17,12 +18,17 @@ export type AppModal =
 
 /** Keep the period → model → prices layers mounted in native top-layer order. */
 export function AppModals({ modal, onModal, summary, query, metric, hiddenProviders, seenModels,
-  unpricedModels, windowModelTokens, refreshPeriod, refreshProvider, reprice, onAccountsChanged, updates }: {
+  unpricedModels, windowModelTokens, refreshPeriod, refreshProvider, reprice, onAccountsChanged, updates,
+  costDisplay, appPreferences, onSaveAppPreferences, onRefreshExchangeRate }: {
   modal: AppModal | null
   onModal: (modal: AppModal | null) => void
   summary: UsageSummary | null
   query: UsageSummaryInput | null
   metric: UsageMetric
+  costDisplay?: CostDisplay
+  appPreferences?: AppPreferencesSnapshot
+  onSaveAppPreferences?: (patch: AppPreferencesPatch) => Promise<void>
+  onRefreshExchangeRate?: () => Promise<void>
   hiddenProviders: ReadonlySet<UsageProviderKind>
   seenModels: readonly string[]
   unpricedModels: ReadonlySet<string>
@@ -42,14 +48,14 @@ export function AppModals({ modal, onModal, summary, query, metric, hiddenProvid
     <>
       {periodLayer && summary && query && (
         <UsagePeriodDialog period={periodLayer} summary={summary} query={query} metric={metric}
-          active={modal?.kind === 'period'}
+          active={modal?.kind === 'period'} costDisplay={costDisplay}
           hiddenProviders={hiddenProviders} onRefresh={refreshPeriod}
           onClose={() => onModal(null)}
           onSelectModel={(model) => onModal({ kind: 'model', model, fromPeriod: periodLayer })} />
       )}
       {modelLayer && summary && query && (
         <UsageModelDialog model={modelLayer.model} buckets={summary.buckets} query={query} hiddenProviders={hiddenProviders} metric={metric}
-          active={modal?.kind === 'model'} period={fromPeriod} stacked={!!fromPeriod}
+          active={modal?.kind === 'model'} period={fromPeriod} stacked={!!fromPeriod} costDisplay={costDisplay}
           price={summary.modelPrices[modelPriceKey(modelLayer.model.provider, modelLayer.model.model)]}
           onRefresh={() => refreshProvider(modelLayer.model.provider)}
           onClose={() => onModal(fromPeriod ? { kind: 'period', period: fromPeriod } : null)}
@@ -68,7 +74,8 @@ export function AppModals({ modal, onModal, summary, query, metric, hiddenProvid
         <SettingsDialog section={modal.section} onSectionChange={(section) => onModal({ kind: 'settings', section })}
           onClose={() => onModal(null)} onAccountsChanged={onAccountsChanged} updates={updates}
           models={seenModels} unpricedModels={unpricedModels} windowModelTokens={windowModelTokens}
-          seenModelTokens={summary?.seenModelTokens} reprice={reprice} />
+          seenModelTokens={summary?.seenModelTokens} reprice={reprice}
+          appPreferences={appPreferences} onSaveAppPreferences={onSaveAppPreferences} onRefreshExchangeRate={onRefreshExchangeRate} />
       )}
     </>
   )

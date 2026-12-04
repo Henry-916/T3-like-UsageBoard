@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
-import { accountConfigSchema, priceOverridesSchema, uiPreferencesSchema } from '../shared/types'
+import { accountConfigSchema, customUsdToCnyRateSchema, priceOverridesSchema, uiPreferencesSchema } from '../shared/types'
 import { APP_VERSION } from '../shared/version'
 import { automationSettingsSchema } from '../shared/automationTypes'
 import { readJson, writeJsonAtomic } from './jsonFile'
@@ -16,6 +16,9 @@ const configSchema = z.object({
   priceOverrides: priceOverridesSchema.default({}),
   preferences: uiPreferencesSchema.extend({
     launchAtLogin: z.boolean().optional(),
+    // Optional so a fresh install never records these defaults before the user changes them.
+    startToTray: z.boolean().optional(),
+    customUsdToCnyRate: customUsdToCnyRateSchema.nullable().optional(),
     lastSeenVersion: z.string().trim().min(1).optional()
   }).default({}),
   automation: automationSettingsSchema.prefault({})

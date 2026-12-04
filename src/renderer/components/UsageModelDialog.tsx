@@ -2,7 +2,7 @@ import { CircleHelp, RefreshCw } from 'lucide-react'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { UsageBucket, UsageModelPrice, UsageProviderKind, UsageSummaryInput } from '../../shared/types'
 import { describePeakSchedules, peakPeriodLabel } from '../../shared/pricingMultipliers'
-import { formatPercent, formatTokens, formatUsd } from '../../shared/usageFormat'
+import { formatCost, formatPercent, formatTokens, type CostDisplay } from '../../shared/usageFormat'
 import { formatUsageCost, formatCacheHitRate, providerInfo, trendTitle, usageFigures, usageSegments, visibleUsage, type UsageMetric, type UsageModel } from '../usagePresentation'
 import { useDaySnapshot } from '../hooks/useDaySnapshot'
 import { ModelSwitcher, modelSwitcherItems } from './ModelSwitcher'
@@ -13,11 +13,13 @@ import { dayHourlyQuery, periodTitle, selectPeriodBuckets } from './UsagePeriodD
 import { UsageProviderChart } from './UsageProviderChart'
 import { UsageShareBar } from './UsageShareBar'
 
-export function UsageModelDialog({ model, buckets, query, metric, hiddenProviders, price, period, active = true,
+export function UsageModelDialog({ model, buckets, query, metric, hiddenProviders, price, period, costDisplay, active = true,
   onRefresh, onPrice, onSelectModel, stacked, onClose }: {
   model: UsageModel; buckets: readonly UsageBucket[]; query: UsageSummaryInput; metric: UsageMetric
   hiddenProviders: ReadonlySet<UsageProviderKind>; price?: UsageModelPrice
   period?: UsagePeriod
+  /** Renders cost values in this currency; the price note below stays in US$/M. */
+  costDisplay?: CostDisplay
   /** False while another dialog sits on top: the covered copy must not answer R. */
   active?: boolean
   onRefresh: () => Promise<void> | void
@@ -85,9 +87,9 @@ export function UsageModelDialog({ model, buckets, query, metric, hiddenProvider
   const { totals } = values
   const pricedTokens = values.tokens - values.unpricedTokens
   const stats = [
-    ['费用', formatUsageCost(values)],
+    ['费用', formatUsageCost(values, costDisplay)],
     ['token', formatTokens(values.tokens)],
-    ['每百万 token', values.costUnknown || pricedTokens <= 0 ? '—' : formatUsd(values.costUsd / pricedTokens * 1_000_000)],
+    ['每百万 token', values.costUnknown || pricedTokens <= 0 ? '—' : formatCost(values.costUsd / pricedTokens * 1_000_000, costDisplay)],
     ['缓存命中率', formatCacheHitRate(totals)]
   ]
   const chartMetric = values.costUnknown ? 'tokens' : metric
@@ -104,7 +106,7 @@ export function UsageModelDialog({ model, buckets, query, metric, hiddenProvider
   return (
     <UsageDialog onClose={onClose} stacked={stacked}
       title={switchable && onSelectModel ? (<>
-        <ModelSwitcher model={model} items={switcherItems} metric={metric}
+        <ModelSwitcher model={model} items={switcherItems} metric={metric} costDisplay={costDisplay}
           onSelect={onSelectModel} onOpenChange={setSwitcherOpen} />
         {priceNote}
       </>) : (<>
@@ -139,14 +141,16 @@ export function UsageModelDialog({ model, buckets, query, metric, hiddenProvider
                   </div>
                 </div>
               )
-              : daySummary ? <UsageProviderChart buckets={dayModelBuckets} query={dayQuery} metric={chartMetric} showCacheHitRate />
+              : daySummary ? <UsageProviderChart buckets={dayModelBuckets} query={dayQuery} metric={chartMetric}
+                showCacheHitRate costDisplay={costDisplay} />
                 : <div className="skeleton skeleton-chart" aria-hidden="true" />)
-              : <UsageProviderChart buckets={modelBuckets} query={query} metric={chartMetric} showCacheHitRate />}
+              : <UsageProviderChart buckets={modelBuckets} query={query} metric={chartMetric}
+                showCacheHitRate costDisplay={costDisplay} />}
             {dayQuery && !daySummary && day.pending && <p role="status" className="sr-only">正在读取逐小时用量</p>}
           </section>
         )}
         <div className="model-share-grid">
-          {!values.costUnknown && <UsageShareBar label="按费用类型统计" segments={usageSegments(values, 'cost')} metric="cost" />}
+          {!values.costUnknown && <UsageShareBar label="按费用类型统计" segments={usageSegments(values, 'cost')} metric="cost" costDisplay={costDisplay} />}
           <UsageShareBar label="按 token 类型统计" segments={usageSegments(values, 'tokens')} metric="tokens" />
         </div>
       </div>

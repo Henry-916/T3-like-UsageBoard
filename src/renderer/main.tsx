@@ -11,6 +11,7 @@ import { LimitsView } from './components/LimitsView'
 import { ReleaseNotesDialog } from './components/ReleaseNotesDialog'
 import { TopBar } from './components/TopBar'
 import { TrayPanel } from './components/TrayPanel'
+import { useAppPreferences } from './hooks/useAppPreferences'
 import { useLimitsData } from './hooks/useLimitsData'
 import { useUpdates } from './hooks/useUpdates'
 import { useUsageData } from './hooks/useUsageData'
@@ -32,6 +33,7 @@ function App() {
   const hiddenProviderSet = useMemo(() => new Set(hiddenProviders), [hiddenProviders])
   const [modal, setModal] = useState<Modal | null>(null)
   const [windowError, setWindowError] = useState('')
+  const [currencyError, setCurrencyError] = useState(false)
   const [maximized, setMaximized] = useState(false)
   const [autoReleaseNotes, setAutoReleaseNotes] = useState(false)
   const [windowVisible, setWindowVisible] = useState(() => document.visibilityState !== 'hidden')
@@ -42,6 +44,12 @@ function App() {
     useUsageData(range, keepHourlyWindow, preferencesReady)
   const limits = useLimitsData()
   const updates = useUpdates()
+  const { preferences: appPreferences, currency, usdToCny, save: saveAppPreferences, refresh: refreshExchangeRate } = useAppPreferences()
+  const costDisplay = useMemo(() => ({ currency, usdToCny }), [currency, usdToCny])
+  const toggleCurrency = () => {
+    setCurrencyError(false)
+    void saveAppPreferences({ currency: currency === 'CNY' ? 'USD' : 'CNY' }).catch(() => setCurrencyError(true))
+  }
   const activeRefreshing = view === 'limits' ? limits.refreshing : refreshing
   const refreshLimits = limits.refresh
   const refreshActive = useCallback(() => {
@@ -209,14 +217,16 @@ function App() {
     <div className="app-shell">
       <TopBar hiddenProviders={hiddenProviders} range={range} view={view} refreshing={activeRefreshing} maximized={maximized}
         updates={updates} settingsAboutOpen={modal?.kind === 'settings' && modal.section === 'about'}
+        currency={currency} usdToCny={usdToCny} onToggleCurrency={toggleCurrency}
         onHiddenProviders={selectHiddenProviders} onRange={selectRange} onView={selectView} onRefresh={refreshActive}
         onSettings={() => setModal({ kind: 'settings', section: 'accounts' })}
         onWindow={(action) => void runWindowAction(action)} />
       <main className="app-scroll">
         <div className="usage-container">
-          {(windowError || (view !== 'limits' && failed)) && (
+          {(windowError || (view !== 'limits' && (currencyError || failed))) && (
             <div className="inline-notice notice-error" role="alert">
               {windowError && <p>{windowError}</p>}
+              {view !== 'limits' && currencyError && <p>无法保存显示币种。</p>}
               {view !== 'limits' && failed && <div className="flex flex-wrap items-center gap-3">
                 <p>{summary ? '无法更新用量，仍显示上次读取的数据。' : '无法读取用量。'}</p>
                 <button type="button" className="action-button" onClick={refresh}>重试</button>
@@ -227,12 +237,14 @@ function App() {
             refreshing={limits.refreshing} failed={limits.failed} onRefresh={limits.refresh} onReport={limits.applyReport}
             onOpenAccounts={() => setModal({ kind: 'settings', section: 'accounts' })} /> :
             summary && query ? <CostTokenView summary={summary} query={query} metric={metric} hiddenProviders={hiddenProviderSet}
-              pending={pending} onModel={(model) => setModal({ kind: 'model', model })}
+              costDisplay={costDisplay} pending={pending} onModel={(model) => setModal({ kind: 'model', model })}
               onPeriod={(period) => setModal({ kind: 'period', period })} /> :
               pending ? <UsageSkeleton /> : null}
         </div>
       </main>
       <AppModals modal={modal} onModal={setModal} summary={summary} query={query} metric={metric}
+        costDisplay={costDisplay} appPreferences={appPreferences}
+        onSaveAppPreferences={saveAppPreferences} onRefreshExchangeRate={refreshExchangeRate}
         hiddenProviders={hiddenProviderSet} seenModels={seenModels} unpricedModels={unpricedModels}
         windowModelTokens={windowModelTokens} refreshPeriod={refreshPeriod}
         refreshProvider={refreshProvider} reprice={reprice} onAccountsChanged={refresh} updates={updates} />

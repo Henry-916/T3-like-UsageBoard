@@ -228,12 +228,49 @@ export interface PricePreset {
   cacheWriteCostPerMillionTokens?: number
   multipliers?: RateMultiplier[]
 }
+export const displayCurrencySchema = z.enum(['USD', 'CNY'])
+export type DisplayCurrency = z.infer<typeof displayCurrencySchema>
+
+/** Offline reference rate used only when neither a live nor a cached rate is available. */
+export const DEFAULT_USD_TO_CNY_RATE = 7.25
+
 export const uiPreferencesSchema = z.object({
   tab: z.enum(['cost', 'tokens', 'limits']).optional(),
   window: z.enum(['24h', '7d', '30d', '90d']).optional(),
-  hiddenProviders: z.array(providerSchema).max(4).optional()
+  hiddenProviders: z.array(providerSchema).max(4).optional(),
+  currency: displayCurrencySchema.optional()
 })
 export type UiPreferences = z.infer<typeof uiPreferencesSchema>
+
+export interface ExchangeRateSnapshot {
+  usdToCny: number
+  source: 'live' | 'cached' | 'fallback'
+  fetchedAt: string | null
+}
+
+export interface AppPreferencesSnapshot {
+  launchAtLogin: boolean
+  startToTray: boolean
+  currency: DisplayCurrency
+  customUsdToCnyRate: number | null
+  exchangeRate: ExchangeRateSnapshot
+}
+
+export interface AppPreferencesPatch {
+  launchAtLogin?: boolean
+  startToTray?: boolean
+  currency?: DisplayCurrency
+  customUsdToCnyRate?: number | null
+}
+
+export const customUsdToCnyRateSchema = z.number().gt(0).lte(1000)
+
+export const appPreferencesPatchSchema = z.object({
+  launchAtLogin: z.boolean().optional(),
+  startToTray: z.boolean().optional(),
+  currency: displayCurrencySchema.optional(),
+  customUsdToCnyRate: customUsdToCnyRateSchema.nullable().optional()
+}).strict()
 
 export const accountConfigSchema = z.object({
   id: text,

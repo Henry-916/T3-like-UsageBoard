@@ -277,8 +277,182 @@
   color: var(--color-error);
 }
 
+/* Preferences page: two quiet blocks (startup / cost display) split by one
+   hairline. */
+.preferences-page {
+  display: grid;
+  align-content: start;
+  min-width: 0;
+  padding-top: 2px;
+}
+
+.preferences-group {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  padding-block: 4px;
+}
+
+.preferences-group-title {
+  margin: 0;
+  padding: 0 0 2px;
+  color: #787881;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  line-height: 1.4;
+  user-select: none;
+}
+
+.preferences-group + .preferences-group {
+  margin-top: 8px;
+  padding-top: 14px;
+  border-top: 1px solid var(--color-divider);
+}
+
+.preferences-row {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding-block: 9px;
+}
+
+.preferences-label {
+  color: var(--color-ink);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  user-select: none;
+}
+
+.preferences-rate-row {
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  align-items: center;
+}
+
+.preferences-rate-meta {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.preferences-rate-value {
+  color: var(--color-subtle);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+  user-select: none;
+}
+
+.preferences-rate-source {
+  margin-inline-start: 6px;
+  color: #808088;
+  font-size: 11px;
+}
+
+.preferences-rate-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+}
+
+.preferences-rate-input {
+  width: 82px;
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid #262626;
+  border-radius: 6px;
+  background: #0b0b0b;
+  color: var(--color-ink);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: end;
+}
+
+.preferences-rate-input::placeholder {
+  color: #787881;
+}
+
+.preferences-rate-input:hover:not(:disabled) {
+  border-color: #343434;
+}
+
+.preferences-rate-input:disabled {
+  opacity: 0.5;
+}
+
+.preferences-rate-button {
+  display: grid;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  place-items: center;
+  border-radius: 6px;
+  color: var(--color-subtle);
+  user-select: none;
+}
+
+.preferences-rate-button:hover:not(:disabled) {
+  color: var(--color-ink);
+  background: var(--hover);
+}
+
+.preferences-rate-button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.preferences-rate-restore {
+  height: 28px;
+  flex: none;
+  padding-inline: 8px;
+  border-radius: 6px;
+  color: #a1a1aa;
+  font-size: 12px;
+  user-select: none;
+}
+
+.preferences-rate-restore:hover:not(:disabled) {
+  color: var(--color-ink);
+  background: var(--hover);
+}
+
+.preferences-rate-restore:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.preferences-loading {
+  padding-block: 8px;
+  color: var(--color-subtle);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.preferences-error {
+  color: var(--color-error);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.preferences-page > .preferences-error {
+  margin-bottom: 6px;
+}
+
+.preferences-rate-error {
+  margin-top: -4px;
+  padding-bottom: 6px;
+}
+
 @media (prefers-reduced-motion: no-preference) {
   .settings-nav-item {
+    transition: color .14s ease-out, background-color .14s ease-out;
+  }
+  .preferences-rate-button, .preferences-rate-restore {
     transition: color .14s ease-out, background-color .14s ease-out;
   }
 }

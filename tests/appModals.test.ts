@@ -5,7 +5,7 @@ import { PriceOverridesDialog } from '../src/renderer/components/PriceOverridesD
 import { SettingsDialog } from '../src/renderer/components/SettingsDialog'
 import { UsageModelDialog } from '../src/renderer/components/UsageModelDialog'
 import { UsagePeriodDialog } from '../src/renderer/components/UsagePeriodDialog'
-import { EMPTY_TOTALS, type UsageSummary } from '../src/shared/types'
+import { EMPTY_TOTALS, type AppPreferencesSnapshot, type UsageSummary } from '../src/shared/types'
 
 function elements(node: ReactNode): ReactElement<any>[] {
   if (Array.isArray(node)) return node.flatMap(elements)
@@ -33,17 +33,25 @@ const summary: UsageSummary = {
   sources: [{ provider: 'codex', status: 'ok', distinctSessions: 1, scannedFiles: 0, skippedFiles: 0 }]
 }
 const query = { sinceDay: '2026-11-28', untilDay: '2026-11-28', timeZone: 'Asia/Shanghai', resolution: 'hour' as const }
+const costDisplay = { currency: 'CNY', usdToCny: 7.4 } as const
+const appPreferences: AppPreferencesSnapshot = {
+  currency: 'CNY', launchAtLogin: false, startToTray: true, customUsdToCnyRate: 7.4,
+  exchangeRate: { source: 'fallback', usdToCny: 7.25, fetchedAt: null }
+}
 
 function render(modal: AppModal | null, onModal = vi.fn(), reprice = vi.fn().mockResolvedValue(undefined)) {
+  const onSaveAppPreferences = vi.fn(async () => {})
+  const onRefreshExchangeRate = vi.fn(async () => {})
   const nodes = elements(AppModals({
     modal, onModal, summary, query, metric: 'cost', hiddenProviders: new Set(),
+    costDisplay, appPreferences, onSaveAppPreferences, onRefreshExchangeRate,
     seenModels: [], unpricedModels: new Set(), windowModelTokens: new Map(),
     refreshPeriod: vi.fn().mockResolvedValue(undefined),
     refreshProvider: vi.fn().mockResolvedValue(undefined), reprice,
     onAccountsChanged: vi.fn(),
     updates: { state: null, disabled: false, feedback: null, dismissFeedback: vi.fn(), run: vi.fn(async () => {}) }
   }))
-  return { nodes, onModal, reprice }
+  return { nodes, onModal, reprice, onSaveAppPreferences, onRefreshExchangeRate }
 }
 
 describe('app modal stack', () => {
@@ -63,8 +71,8 @@ describe('app modal stack', () => {
     const dialog = byType(nodes, UsageModelDialog)!
     expect(nodes[1]!.type).toBe(UsagePeriodDialog)
     expect(nodes[2]!.type).toBe(UsageModelDialog)
-    expect(byType(nodes, UsagePeriodDialog)!.props).toMatchObject({ period, active: false })
-    expect(dialog.props).toMatchObject({ period, active: true, stacked: true })
+    expect(byType(nodes, UsagePeriodDialog)!.props).toMatchObject({ period, active: false, costDisplay })
+    expect(dialog.props).toMatchObject({ period, active: true, stacked: true, costDisplay })
     dialog.props.onClose()
     expect(onModal).toHaveBeenLastCalledWith({ kind: 'period', period })
     dialog.props.onPrice()
@@ -126,5 +134,12 @@ describe('app modal stack', () => {
     expect(onModal).toHaveBeenLastCalledWith({ kind: 'settings', section: 'automation-history' })
     dialog.props.onClose()
     expect(onModal).toHaveBeenLastCalledWith(null)
+  })
+
+  it('wires the shared preferences snapshot and actions into settings', () => {
+    const { nodes, onSaveAppPreferences, onRefreshExchangeRate } = render({ kind: 'settings', section: 'preferences' })
+    expect(byType(nodes, SettingsDialog)!.props).toMatchObject({
+      section: 'preferences', appPreferences, onSaveAppPreferences, onRefreshExchangeRate
+    })
   })
 })

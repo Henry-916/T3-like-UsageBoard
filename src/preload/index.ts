@@ -3,7 +3,7 @@ import { usageChannels } from '../shared/ipc'
 import type { UsageApi } from '../shared/ipc'
 import type { AccountLoginState, LimitsReport } from '../shared/limitsTypes'
 import type { UpdateState } from '../shared/updateTypes'
-import type { UiPreferences } from '../shared/types'
+import type { UiPreferences, AppPreferencesPatch, AppPreferencesSnapshot } from '../shared/types'
 import type { AutomationSnapshot } from '../shared/automationTypes'
 
 const usageApi: UsageApi = {
@@ -53,6 +53,14 @@ const usageApi: UsageApi = {
   },
   getUiPreferences: () => ipcRenderer.invoke(usageChannels.preferences),
   saveUiPreferences: changes => ipcRenderer.invoke(usageChannels.savePreferences, changes),
+  getAppPreferences: () => ipcRenderer.invoke(usageChannels.getAppPreferences),
+  saveAppPreferences: changes => ipcRenderer.invoke(usageChannels.saveAppPreferences, changes),
+  refreshExchangeRate: () => ipcRenderer.invoke(usageChannels.refreshExchangeRate),
+  onAppPreferencesUpdated(listener) {
+    const handler = (_event: unknown, snapshot: AppPreferencesSnapshot) => listener(snapshot)
+    ipcRenderer.on(usageChannels.appPreferencesUpdated, handler)
+    return () => ipcRenderer.removeListener(usageChannels.appPreferencesUpdated, handler)
+  },
   getWhatsNew: () => ipcRenderer.invoke(usageChannels.whatsNew),
   markWhatsNewSeen: () => ipcRenderer.invoke(usageChannels.markWhatsNewSeen),
   trayResize: height => ipcRenderer.invoke(usageChannels.trayResize, height),

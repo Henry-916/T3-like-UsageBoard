@@ -1,6 +1,7 @@
 import { Check, ChevronDown, LoaderCircle, Minus, RefreshCw, Settings2, X } from 'lucide-react'
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
-import type { UsageProviderKind } from '../../shared/types'
+import { DEFAULT_USD_TO_CNY_RATE, type DisplayCurrency, type UsageProviderKind } from '../../shared/types'
+import { formatRate } from '../currencyPresentation'
 import type { UpdateControls } from '../hooks/useUpdates'
 import { showUpdateCapsule, updateActionLabel } from '../updatePresentation'
 import { providerInfo, providers, ranges, type UsageRange, type UsageView } from '../usagePresentation'
@@ -47,10 +48,15 @@ function placePopover(panel: HTMLDivElement | null, trigger: HTMLButtonElement |
   panel.style.top = `${Math.max(edge, Math.min(top, window.innerHeight - height - edge))}px`
 }
 
-export function TopBar({ hiddenProviders, range, view, refreshing, maximized, updates, settingsAboutOpen, onHiddenProviders, onRange, onView, onRefresh, onSettings, onWindow }: {
+export function TopBar({ hiddenProviders, range, view, refreshing, maximized, updates, settingsAboutOpen,
+  currency = 'USD', usdToCny = DEFAULT_USD_TO_CNY_RATE, onToggleCurrency,
+  onHiddenProviders, onRange, onView, onRefresh, onSettings, onWindow }: {
   hiddenProviders: readonly UsageProviderKind[]; range: UsageRange; view: UsageView; refreshing: boolean; maximized: boolean
   updates: UpdateControls
   settingsAboutOpen: boolean
+  currency?: DisplayCurrency
+  usdToCny?: number
+  onToggleCurrency?: () => void
   onHiddenProviders: (providers: UsageProviderKind[]) => void
   onRange: (range: UsageRange) => void
   onView: (view: UsageView) => void
@@ -172,6 +178,15 @@ export function TopBar({ hiddenProviders, range, view, refreshing, maximized, up
 
       <div className="titlebar-actions">
         {view !== 'limits' && <Segmented label="时间范围" options={ranges} value={range} onChange={onRange} />}
+        {view !== 'limits' && (
+          <button type="button" className="currency-toggle" aria-label="切换费用币种"
+            aria-pressed={currency === 'CNY'} onClick={() => onToggleCurrency?.()}
+            title={currency === 'CNY'
+              ? `按汇率估算（1 USD ≈ ${formatRate(usdToCny)} CNY），点击切回 USD`
+              : `切换为人民币估算（1 USD ≈ ${formatRate(usdToCny)} CNY）`}>
+            {currency}
+          </button>
+        )}
         <Segmented label="用量视图" options={views} value={view} onChange={onView} />
         <div className="titlebar-tools">
           <span role="status" className="sr-only">{!settingsAboutOpen && (showUpdate

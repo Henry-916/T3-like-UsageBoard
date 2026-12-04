@@ -2,7 +2,7 @@ import { Check } from 'lucide-react'
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import type { UsageBucket } from '../../shared/types'
-import { formatTokens } from '../../shared/usageFormat'
+import { formatTokens, type CostDisplay } from '../../shared/usageFormat'
 import {
   formatUsageCost, groupBuckets, metricValue, providerInfo, usageFigures,
   type UsageFigures, type UsageMetric, type UsageModel
@@ -61,10 +61,11 @@ function placeMenu(panel: HTMLDivElement, anchor: HTMLElement) {
   panel.style.top = `${Math.round(Math.max(edge, flip ? rect.top - gap - box.height : rect.bottom + gap))}px`
 }
 
-export function ModelSwitcher({ model, items, metric, onSelect, onOpenChange }: {
+export function ModelSwitcher({ model, items, metric, costDisplay, onSelect, onOpenChange }: {
   model: UsageModel
   items: readonly ModelSwitcherItem[]
   metric: UsageMetric
+  costDisplay?: CostDisplay
   onSelect: (model: UsageModel) => void
   onOpenChange?: (open: boolean) => void
 }) {
@@ -214,7 +215,7 @@ export function ModelSwitcher({ model, items, metric, onSelect, onOpenChange }: 
           <div className="model-switcher-list">
             {items.map((item, index) => {
               const current = item.provider === model.provider && item.model === model.model
-              const text = metric === 'cost' ? formatUsageCost(item.values) : formatTokens(item.values.tokens)
+              const text = metric === 'cost' ? formatUsageCost(item.values, costDisplay) : formatTokens(item.values.tokens)
               return (
                 <button key={`${item.provider}:${item.model}`} type="button" role="option" aria-selected={current}
                   aria-label={`${providerInfo[item.provider].label} ${item.model}，${text}`}

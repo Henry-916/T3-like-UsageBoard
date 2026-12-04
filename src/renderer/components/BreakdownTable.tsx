@@ -1,7 +1,7 @@
 import { ArrowDown, ArrowUp, ChevronsUpDown } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import type { UsageBucket, UsageProviderKind, UsageSummaryInput } from '../../shared/types'
-import { formatPercent, formatTokens } from '../../shared/usageFormat'
+import { formatPercent, formatTokens, type CostDisplay } from '../../shared/usageFormat'
 import {
   cacheHitRate, formatCacheHitRate, formatMetric, formatUsageCost, groupBuckets, metricValue, providerInfo,
   usageDayFormat, usageFigures, type UsageFigures, type UsageMetric, type UsageModel
@@ -17,12 +17,13 @@ export type UsagePeriod =
   | { kind: 'hour'; hourStart: string }
   | { kind: 'day'; day: string }
 
-export function BreakdownTable({ buckets, query, values, metric, activeProviders, onModel, onPeriod }: {
+export function BreakdownTable({ buckets, query, values, metric, activeProviders, costDisplay, onModel, onPeriod }: {
   buckets: readonly UsageBucket[]
   query: UsageSummaryInput
   values: UsageFigures
   metric: UsageMetric
   activeProviders: readonly UsageProviderKind[]
+  costDisplay?: CostDisplay
   onModel: (model: UsageModel) => void
   onPeriod: (period: UsagePeriod) => void
 }) {
@@ -35,14 +36,17 @@ export function BreakdownTable({ buckets, query, values, metric, activeProviders
         <Segmented label="明细分组" value={breakdown} options={breakdownOptions} onChange={setBreakdown} />
       </div>
       {breakdown === 'model'
-        ? <ModelBreakdownTable key={metric} buckets={buckets} values={values} metric={metric} onModel={onModel} />
-        : <TimeTable buckets={buckets} activeProviders={activeProviders} metric={metric} query={query} onPeriod={onPeriod} />}
+        ? <ModelBreakdownTable key={metric} buckets={buckets} values={values} metric={metric} costDisplay={costDisplay}
+          onModel={onModel} />
+        : <TimeTable buckets={buckets} activeProviders={activeProviders} metric={metric} query={query}
+          costDisplay={costDisplay} onPeriod={onPeriod} />}
     </section>
   )
 }
 
-export function ModelBreakdownTable({ buckets, values, metric, onModel }: {
-  buckets: readonly UsageBucket[]; values: UsageFigures; metric: UsageMetric; onModel: (model: UsageModel) => void
+export function ModelBreakdownTable({ buckets, values, metric, costDisplay, onModel }: {
+  buckets: readonly UsageBucket[]; values: UsageFigures; metric: UsageMetric; costDisplay?: CostDisplay
+  onModel: (model: UsageModel) => void
 }) {
   const [sort, setSort] = useState<Sort>({ key: metric, direction: 'descending' })
   const models = useMemo(() => Array.from(
@@ -120,7 +124,7 @@ export function ModelBreakdownTable({ buckets, values, metric, onModel }: {
                   )}
                 </th>
                 <td>{share === null ? '—' : formatPercent(share)}</td>
-                <td className={sort.key === 'cost' && !model.costUnknown ? 'text-ink' : undefined}>{formatUsageCost(model)}</td>
+                <td className={sort.key === 'cost' && !model.costUnknown ? 'text-ink' : undefined}>{formatUsageCost(model, costDisplay)}</td>
                 <td className={sort.key === 'tokens' ? 'text-ink' : undefined}>{formatTokens(model.tokens)}</td>
                 <td className={sort.key === 'cacheHitRate' && model.hitRate !== null ? 'text-ink' : undefined}>{formatCacheHitRate(model.totals)}</td>
               </tr>
@@ -143,9 +147,9 @@ export function timeBreakdown(buckets: readonly UsageBucket[], hourly: boolean) 
     }))
 }
 
-export function TimeTable({ buckets, activeProviders, metric, query, onPeriod }: {
+export function TimeTable({ buckets, activeProviders, metric, query, costDisplay, onPeriod }: {
   buckets: readonly UsageBucket[]; activeProviders: readonly UsageProviderKind[]; metric: UsageMetric
-  query: UsageSummaryInput; onPeriod: (period: UsagePeriod) => void
+  query: UsageSummaryInput; costDisplay?: CostDisplay; onPeriod: (period: UsagePeriod) => void
 }) {
   const hourly = query.resolution === 'hour'
   const timeLabel = hourly ? '小时' : '天'
@@ -176,9 +180,9 @@ export function TimeTable({ buckets, activeProviders, metric, query, onPeriod }:
                 </th>
                 {activeProviders.map((provider) => {
                   const value = byProvider.get(provider)
-                  return <td key={provider}>{!value ? '—' : metric === 'cost' ? formatUsageCost(value) : formatMetric(value.tokens, metric)}</td>
+                  return <td key={provider}>{!value ? '—' : metric === 'cost' ? formatUsageCost(value, costDisplay) : formatMetric(value.tokens, metric)}</td>
                 })}
-                <td className={metric === 'cost' ? 'text-ink' : undefined}>{formatUsageCost(values)}</td>
+                <td className={metric === 'cost' ? 'text-ink' : undefined}>{formatUsageCost(values, costDisplay)}</td>
                 <td className={metric === 'tokens' ? 'text-ink' : undefined}>{formatTokens(values.tokens)}</td>
               </tr>
             ))}

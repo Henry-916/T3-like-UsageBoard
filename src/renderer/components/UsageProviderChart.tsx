@@ -1,6 +1,6 @@
 import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
 import { totalTokens, type UsageBucket, type UsageProviderKind, type UsageSummaryInput } from '../../shared/types'
-import { formatPercent, formatTokens, formatUsd } from '../../shared/usageFormat'
+import { convertUsdCost, formatAxisCost, formatCost, formatPercent, formatTokens, type CostDisplay } from '../../shared/usageFormat'
 import { providerInfo, trendTitle, usageDayFormat } from '../usagePresentation'
 import { ProviderMark } from './ProviderMark'
 import '../styles/usageAnalytics.css'
@@ -143,19 +143,22 @@ function curvePath(segments: readonly CurveSegment[]): string {
   return `M${xy(first.from)}${segments.map(({ c1, c2, to }) => ` C${xy(c1)} ${xy(c2)} ${xy(to)}`).join('')}`
 }
 
-function scaleFor(peak: number, metric: Metric): { max: number; ticks: number[]; empty: boolean } {
+function scaleFor(peak: number, metric: Metric, display?: CostDisplay): { max: number; ticks: number[]; empty: boolean } {
   if (peak <= 0) return { max: 4, ticks: [0, 1, 2, 3, 4], empty: true }
   const rawStep = peak / 4
   const magnitude = 10 ** Math.floor(Math.log10(rawStep))
   const normalized = rawStep / magnitude
   const preferred = (normalized > 5 ? 10 : normalized > 2 ? 5 : normalized > 1 ? 2 : 1) * magnitude
-  const step = Math.max(metric === 'tokens' ? 1 : 0.01, preferred)
+  // CNY estimates step by whole yuan, so a sub-yuan peak never yields ¥0.73 ticks.
+  const minimum = metric === 'tokens' ? 1 : display?.currency === 'CNY' ? 1 : 0.01
+  const step = Math.max(minimum, preferred)
   const count = Math.ceil(peak / step)
   return { max: count * step, ticks: Array.from({ length: count + 1 }, (_, i) => i * step), empty: false }
 }
 
-const formatValue = (value: number, metric: Metric) => metric === 'cost' ? formatUsd(value) : formatTokens(value)
-const formatAxis = (value: number, metric: Metric) => value === 0 ? '0' : formatValue(value, metric)
+const formatAxis = (value: number, metric: Metric, display?: CostDisplay) => metric === 'cost'
+  ? formatAxisCost(value, display)
+  : value === 0 ? '0' : formatTokens(value)
 
 function periodFormatters(query: UsageSummaryInput, includeSeconds: boolean) {
   const hourly = query.resolution === 'hour'
@@ -185,18 +188,23 @@ interface Props {
   metric: Metric
   /** Adds the background cache-hit-rate area curve and the right-hand 0%–100% axis. */
   showCacheHitRate?: boolean
+  /** Renders cost values in this currency; token values ignore it. */
+  costDisplay?: CostDisplay
 }
 
-export function UsageProviderChart({ buckets, query, metric, showCacheHitRate = false }: Props) {
+export function UsageProviderChart({ buckets, query, metric, showCacheHitRate = false, costDisplay }: Props) {
   const chart = useMemo(() => {
     const { columns, providers } = buildUsageChartColumns(buckets, query, metric)
+    // CNY mode scales on the converted amounts, so the axis keeps clean integer
+    // ticks (¥0 / ¥20 / ¥40) instead of the awkward ones a later conversion gives.
+    const toDisplay = (value: number) => metric === 'cost' ? convertUsdCost(value, costDisplay) : value
     const peak = columns.reduce((max, { values }) =>
-      providers.reduce((inner, { id }) => Math.max(inner, values[id]), max), 0)
-    const scale = scaleFor(peak, metric)
+      providers.reduce((inner, { id }) => Math.max(inner, toDisplay(values[id])), max), 0)
+    const scale = scaleFor(peak, metric, costDisplay)
     const x = (index: number) => columns.length < 2 ? WIDTH / 2 : (index / (columns.length - 1)) * WIDTH
     const y = (value: number) => BASELINE - (value / scale.max) * (BASELINE - TOP)
     const paths = providers.map((provider) => {
-      const points = columns.map(({ values }, i) => ({ x: x(i), y: y(values[provider.id]) }))
+      const points = columns.map(({ values }, i) => ({ x: x(i), y: y(toDisplay(values[provider.id])) }))
       return {
         ...provider, points,
         line: curvePath(smoothCurve(points)),
@@ -248,7 +256,7 @@ export function UsageProviderChart({ buckets, query, metric, showCacheHitRate = 
       columns, providers, scale, x, y, paths, hasCacheHitData, rateRuns, rateStub, rateTicks,
       ...periodFormatters(query, includeSeconds)
     }
-  }, [buckets, metric, query, showCacheHitRate])
+  }, [buckets, costDisplay, metric, query, showCacheHitRate])
   const { columns, providers, scale, x, y, paths, hasCacheHitData, rateRuns, rateStub, rateTicks,
     axis, detail } = chart
   const uid = useId()
@@ -264,7 +272,7 @@ export function UsageProviderChart({ buckets, query, metric, showCacheHitRate = 
   const active = selected < 0 && focused ? lastIndex : selected
   const column = providers.length > 0 ? columns[active] : undefined
   const label = trendTitle(query, metric)
-  const amount = (value: number) => formatValue(value, metric)
+  const amount = (value: number) => metric === 'cost' ? formatCost(value, costDisplay) : formatTokens(value)
   const dateLabel = column ? detail.format(new Date(column.period)) : ''
   const axisIndices = [...new Set([0, ...(lastIndex > 2 ? [Math.floor(lastIndex / 2)] : []), lastIndex])].filter(i => columns[i])
   const activeX = x(active)
@@ -337,7 +345,7 @@ export function UsageProviderChart({ buckets, query, metric, showCacheHitRate = 
     <div className={showCacheHitRate ? 'ud-usage-chart ud-usage-chart-dual' : 'ud-usage-chart'}>
       <div className="ud-usage-chart-y" aria-hidden>
         {scale.ticks.filter(tick => !scale.empty || tick === 0).map(tick => (
-          <span key={tick} style={{ top: `${y(tick) / HEIGHT * 100}%` }}>{formatAxis(tick, metric)}</span>
+          <span key={tick} style={{ top: `${y(tick) / HEIGHT * 100}%` }}>{formatAxis(tick, metric, costDisplay)}</span>
         ))}
       </div>
       {showCacheHitRate && (

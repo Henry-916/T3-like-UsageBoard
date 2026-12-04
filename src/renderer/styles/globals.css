@@ -169,6 +169,28 @@ button:disabled { cursor: default; }
   background: var(--segmented-thumb);
   box-shadow: none;
 }
+.currency-toggle {
+  display: inline-flex;
+  height: 28px;
+  min-inline-size: 46px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  padding-inline: 8px;
+  border-radius: 8px;
+  background: var(--segmented-track);
+  color: var(--color-subtle);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+  user-select: none;
+}
+.currency-toggle:hover { color: var(--color-ink); background: #121212; }
+.currency-toggle[aria-pressed="true"] {
+  color: var(--color-ink);
+  background: var(--segmented-thumb);
+}
 .icon-button {
   display: grid;
   width: 30px;
@@ -746,6 +768,7 @@ button:disabled { cursor: default; }
   border-radius: 99px;
   background: var(--control);
   cursor: pointer;
+  user-select: none;
 }
 .account-toggle input::before { content: ""; width: 12px; height: 12px; background: #aaaab3; border-radius: 50%; }
 .account-toggle input:checked { justify-content: flex-end; background: #d4d4d8; }
@@ -901,7 +924,7 @@ button:disabled { cursor: default; }
   .titlebar .segmented button { padding-inline: 4px; }
 }
 @media (prefers-reduced-motion: no-preference) {
-  .icon-button, .action-button, .model-switcher-trigger { transition: color .14s ease-out, background-color .14s ease-out; }
+  .icon-button, .action-button, .model-switcher-trigger, .currency-toggle { transition: color .14s ease-out, background-color .14s ease-out; }
   .usage-dialog[open] { animation: dialog-in .16s cubic-bezier(.22, 1, .36, 1); }
   @keyframes dialog-in { from { opacity: 0; transform: translateY(5px) scale(.99); } }
 }

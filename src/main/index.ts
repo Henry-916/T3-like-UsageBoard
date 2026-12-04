@@ -1,12 +1,13 @@
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { mkdirSync } from 'node:fs'
-import { app, BrowserWindow, dialog, Notification, safeStorage, shell } from 'electron'
-import type { Tray } from 'electron'
+import { app, dialog, Notification, safeStorage, shell } from 'electron'
+import type { BrowserWindow, Tray } from 'electron'
 import trayIconPath from '../../resources/tray-icon.ico?asset'
 import { usageChannels } from '../shared/ipc'
 import { registerIpc } from './ipc'
 import { createTray } from './tray'
+import { createPanelWindow } from './panelWindow'
 import { createUsageClient } from './usage/client'
 import { createAccountService } from './accounts/service'
 import { createAccountLoginManager } from './accounts/loginManager'
@@ -25,13 +26,16 @@ import { readAntigravityCredential, writeAntigravityCredential, compareAndWriteA
 import { stopAntigravityForSwitch, stopCodexForSwitch } from './accounts/windowsSwitchProcesses'
 import { assertSwitchPath, prepareAntigravitySwitch, prepareCodexSwitch, readSwitchTarget, runAccountSwitch, SwitchRollbackError } from './accounts/switchAccount'
 import { readConfig, updateConfig } from './configStore'
+import { createExchangeRateService } from './usage/exchangeRate'
+import { createAppPreferencesService } from './appPreferences'
+import { resolveStartToTray } from './startup'
 import { createAutomationService } from './automation/service'
 import { createWakeupExecutor } from './automation/wakeup'
 import { createCreditReminderWindow } from './creditReminderWindow'
 import type { AutomationSettings, AutomationSnapshot } from '../shared/automationTypes'
 
 let panel: BrowserWindow | undefined
-let tray: (Tray & { refreshMenu(): void }) | undefined
+let tray: Tray | undefined
 let quitting = false
 
 function showPanel(): void {
@@ -41,49 +45,22 @@ function showPanel(): void {
   panel.focus()
 }
 
-function createPanel(): void {
-  const window = new BrowserWindow({
-    title: 'T3-like UsageBoard',
-    width: 1100,
-    height: 780,
-    minWidth: 840,
-    minHeight: 520,
-    show: false,
-    frame: false,
-    backgroundColor: '#000000',
-    icon: trayIconPath,
-    webPreferences: {
-      preload: join(__dirname, '../preload/index.js'),
-      sandbox: true,
-      contextIsolation: true,
-      nodeIntegration: false
+function createPanel(startToTray: boolean): void {
+  panel = createPanelWindow({
+    iconPath: trayIconPath,
+    preload: join(__dirname, '../preload/index.js'),
+    startToTray,
+    showPanel,
+    onClosed: () => { panel = undefined },
+    hideOnClose: () => !quitting,
+    load: window => {
+      const devUrl = !app.isPackaged && process.env.ELECTRON_RENDERER_URL
+      const load = devUrl ? window.loadURL(devUrl) : window.loadFile(join(__dirname, '../renderer/index.html'))
+      void load.catch(() => {
+        console.error('T3-like UsageBoard: failed to load the window.')
+        app.exit(1)
+      })
     }
-  })
-  panel = window
-  window.on('close', (event) => {
-    if (!quitting) {
-      event.preventDefault()
-      window.hide()
-    }
-  })
-  window.on('closed', () => { panel = undefined })
-  const sendMaximized = () => {
-    if (window.isDestroyed() || window.webContents.isDestroyed()) return
-    window.webContents.send(usageChannels.maximizedChanged, window.isMaximized() || window.isFullScreen())
-  }
-  window.on('maximize', sendMaximized)
-  window.on('unmaximize', sendMaximized)
-  window.on('enter-full-screen', sendMaximized)
-  window.on('leave-full-screen', sendMaximized)
-  if (!process.argv.includes('--auto-launch')) window.once('ready-to-show', showPanel)
-  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
-  window.webContents.on('will-frame-navigate', (event) => event.preventDefault())
-
-  const devUrl = !app.isPackaged && process.env.ELECTRON_RENDERER_URL
-  const load = devUrl ? window.loadURL(devUrl) : window.loadFile(join(__dirname, '../renderer/index.html'))
-  void load.catch(() => {
-    console.error('T3-like UsageBoard: failed to load the window.')
-    app.exit(1)
   })
 }
 
@@ -110,12 +87,35 @@ if (!app.requestSingleInstanceLock()) {
   app.on('before-quit', () => { quitting = true })
   app.on('will-quit', () => tray?.destroy())
   void app.whenReady().then(async () => {
+    const startup = await readConfig(userData)
+    const startToTray = resolveStartToTray(startup)
     const bundledSnapshot = join(
       app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'resources'),
       'models-dev-snapshot.json'
     )
     const usage = createUsageClient(userData, bundledSnapshot)
     void usage.warmup().catch(() => undefined)
+    const exchangeRate = createExchangeRateService({
+      userData,
+      // Every notification is queued inside the preferences service, so saves and rate updates stay ordered.
+      onUpdated: () => { void appPreferences.publishLatest().catch(() => undefined) }
+    })
+    const appPreferences = createAppPreferencesService({
+      userData,
+      exchangeRate,
+      onChange: snapshot => {
+        if (panel && !panel.isDestroyed() && !panel.webContents.isDestroyed()) {
+          panel.webContents.send(usageChannels.appPreferencesUpdated, snapshot)
+        }
+      }
+    })
+    // Warm the cached rate without blocking startup; a stale cache refreshes in the background.
+    void exchangeRate.getSnapshot().catch(() => undefined)
+    // Long-running sessions revalidate once the 24h cache expires; an hourly tick is enough.
+    const exchangeRefreshTimer = setInterval(() => {
+      void exchangeRate.getSnapshot().catch(() => undefined)
+    }, 60 * 60 * 1000)
+    exchangeRefreshTimer.unref?.()
     const trayPanel = createTrayPanel({ iconPath: trayIconPath, showMain: showPanel,
       rendererUrl: !app.isPackaged ? process.env.ELECTRON_RENDERER_URL : undefined })
     const creditReminder = createCreditReminderWindow({ iconPath: trayIconPath,
@@ -285,6 +285,7 @@ if (!app.requestSingleInstanceLock()) {
       }
     })
     app.on('will-quit', usage.stop)
+    app.on('will-quit', () => clearInterval(exchangeRefreshTimer))
     let cleanup: Promise<void> | undefined
     let cleaned = false
     function prepareQuitForUpdate(): Promise<void> {
@@ -305,7 +306,6 @@ if (!app.requestSingleInstanceLock()) {
     const updater = createUpdater({
       prepareQuitForUpdate,
       onStateChanged: state => {
-        tray?.refreshMenu()
         if (panel && !panel.webContents.isDestroyed()) panel.webContents.send(usageChannels.updateStateChanged, state)
       }
     })
@@ -324,25 +324,15 @@ if (!app.requestSingleInstanceLock()) {
         dismiss: scheduler.dismissCreditReminder,
         resize: creditReminder.resize,
         getWindow: creditReminder.getWindow
+      }, {
+        getSnapshot: appPreferences.getSnapshot,
+        save: appPreferences.save,
+        refreshRate: appPreferences.refreshRate
       })
-    createPanel()
-    tray = createTray(trayIconPath, userData, {
+    createPanel(startToTray)
+    tray = createTray(trayIconPath, {
       show: trayPanel.openMain,
-      togglePanel: trayPanel.toggle,
-      refresh: () => {
-        panel?.webContents.send(usageChannels.refreshRequested)
-        void limits.refresh()
-      },
-      updateState: updater.getState,
-      update: () => {
-        const { status } = updater.getState()
-        if (status === 'available') void updater.downloadUpdate().catch(() => undefined)
-        else if (status === 'downloaded') void updater.installUpdate().catch(() => undefined)
-        else {
-          showPanel()
-          void updater.checkForUpdates().catch(() => undefined)
-        }
-      }
+      togglePanel: trayPanel.toggle
     })
     scheduler.start()
     limits.start()

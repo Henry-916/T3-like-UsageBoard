@@ -2,7 +2,7 @@ import {
   totalTokens, type UsageBucket, type UsageProviderKind, type UsageSummary, type UsageSummaryInput,
   type UsageTokenTotals
 } from '../shared/types'
-import { formatPercent, formatTokens, formatUsd } from '../shared/usageFormat'
+import { formatCost, formatPercent, formatTokens, type CostDisplay } from '../shared/usageFormat'
 import { sumUsageBuckets } from '../shared/usageMerge'
 
 export type UsageMetric = 'cost' | 'tokens'
@@ -108,8 +108,10 @@ export interface UsageModel {
 
 export const formatCount = (value: number) => value.toLocaleString('zh-CN')
 export const metricValue = (values: UsageFigures, metric: UsageMetric) => metric === 'cost' ? values.costUsd : values.tokens
-export const formatMetric = (value: number, metric: UsageMetric) => metric === 'cost' ? formatUsd(value) : formatTokens(value)
-export const formatUsageCost = (values: UsageFigures) => values.costUnknown ? '未定价' : formatUsd(values.costUsd)
+export const formatMetric = (value: number, metric: UsageMetric, display?: CostDisplay) =>
+  metric === 'cost' ? formatCost(value, display) : formatTokens(value)
+export const formatUsageCost = (values: UsageFigures, display?: CostDisplay) =>
+  values.costUnknown ? '未定价' : formatCost(values.costUsd, display)
 
 export type ShareSegment = { label: string; value: number; color: string }
 

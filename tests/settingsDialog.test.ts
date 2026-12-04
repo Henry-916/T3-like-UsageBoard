@@ -1,12 +1,14 @@
-import { History, Info, LoaderCircle, Tag, Ticket, Users, Zap } from 'lucide-react'
+import { History, Info, LoaderCircle, SlidersHorizontal, Tag, Ticket, Users, Zap } from 'lucide-react'
 import { isValidElement, type ReactElement, type ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SettingsDialog, type SettingsSection } from '../src/renderer/components/SettingsDialog'
 import { AccountsPanel } from '../src/renderer/components/AccountsDialog'
+import { PreferencesSettings } from '../src/renderer/components/PreferencesSettings'
 import { PriceOverridesPanel } from '../src/renderer/components/PriceOverridesDialog'
 import { AutomationSettingsPage } from '../src/renderer/components/AutomationSettings'
 import { ReleaseNotesDialog } from '../src/renderer/components/ReleaseNotesDialog'
 import type { UpdateControls } from '../src/renderer/hooks/useUpdates'
+import type { AppPreferencesSnapshot } from '../src/shared/types'
 
 vi.mock('../src/renderer/components/AutomationSettings', () => ({
   useAutomationSettings: () => ({ pendingCredits: [] }),
@@ -42,16 +44,20 @@ function elements(node: ReactNode): ReactElement<any>[] {
   return [element, ...elements(element.props.children)]
 }
 
-function mount(initial: SettingsSection, updateState: Partial<Pick<UpdateControls, 'state' | 'feedback'>> = {}) {
+function mount(initial: SettingsSection, updateState: Partial<Pick<UpdateControls, 'state' | 'feedback'>> = {},
+  preferences?: AppPreferencesSnapshot) {
   let section = initial
   const onSectionChange = vi.fn((next: SettingsSection) => { section = next })
   const onClose = vi.fn()
   const dismissFeedback = vi.fn()
+  const onSaveAppPreferences = vi.fn(async () => {})
+  const onRefreshExchangeRate = vi.fn(async () => {})
   function render() {
     cursor = 0
     const nodes = elements(SettingsDialog({
       section, onSectionChange, onClose, onAccountsChanged: vi.fn(), models: [], reprice: vi.fn(async () => {}),
-      updates: { state: null, disabled: false, feedback: null, dismissFeedback, run: vi.fn(async () => {}), ...updateState }
+      updates: { state: null, disabled: false, feedback: null, dismissFeedback, run: vi.fn(async () => {}), ...updateState },
+      appPreferences: preferences, onSaveAppPreferences, onRefreshExchangeRate
     }))
     return {
       byType: (type: unknown) => nodes.find((element) => element.type === type)!,
@@ -61,7 +67,7 @@ function mount(initial: SettingsSection, updateState: Partial<Pick<UpdateControl
       groups: nodes.filter((node) => node.props.className === 'settings-nav-label')
     }
   }
-  return { render, onSectionChange, onClose, dismissFeedback }
+  return { render, onSectionChange, onClose, dismissFeedback, onSaveAppPreferences, onRefreshExchangeRate }
 }
 
 type SettingsView = ReturnType<ReturnType<typeof mount>['render']>
@@ -91,14 +97,16 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals())
 
 describe('SettingsDialog navigation and leave protection', () => {
-  it('groups six pages and updates the detail and aria-current after navigation', () => {
+  it('groups seven pages and updates the detail and aria-current after navigation', () => {
     const { render } = mount('accounts')
     const first = render()
     expect(first.nav.map((button) => button.props.children[1])).toEqual([
-      '账号', '模型价格', '自动唤醒', '自动重置', '执行记录', '关于与更新'
+      '账号', '模型价格', '偏好设置', '自动唤醒', '自动重置', '执行记录', '关于与更新'
     ])
     expect(first.groups.map((element) => element.props.children)).toEqual(['通用', '自动化', '系统'])
-    expect(first.nav.map((button) => button.props.children[0].type)).toEqual([Users, Tag, Zap, Ticket, History, Info])
+    expect(first.nav.map((button) => button.props.children[0].type)).toEqual([
+      Users, Tag, SlidersHorizontal, Zap, Ticket, History, Info
+    ])
     for (const button of first.nav) {
       expect(button.props.children[0].props).toMatchObject({ size: 14, strokeWidth: 1.6, 'aria-hidden': 'true' })
     }
@@ -109,6 +117,25 @@ describe('SettingsDialog navigation and leave protection', () => {
     expect(next.button('执行记录').props['aria-current']).toBe('page')
     expect(next.byType('h3').props.children).toBe('执行记录')
     expect(next.byType(AutomationSettingsPage).props.section).toBe('automation-history')
+  })
+
+  it('opens the preferences page with the app snapshot and its writers', () => {
+    const preferences: AppPreferencesSnapshot = {
+      launchAtLogin: false,
+      startToTray: true,
+      currency: 'USD',
+      customUsdToCnyRate: null,
+      exchangeRate: { usdToCny: 7.25, source: 'live', fetchedAt: null }
+    }
+    const { render, onSaveAppPreferences, onRefreshExchangeRate } = mount('preferences', {}, preferences)
+    const view = render()
+    expect(view.byType('h3').props.children).toBe('偏好设置')
+    expect(view.button('偏好设置').props['aria-current']).toBe('page')
+    expect(view.byType(PreferencesSettings).props).toMatchObject({
+      preferences,
+      onSave: onSaveAppPreferences,
+      onRefreshRate: onRefreshExchangeRate
+    })
   })
 
   it('shows the short wakeup subtitle directly after its heading and only on that page', () => {
@@ -127,10 +154,10 @@ describe('SettingsDialog navigation and leave protection', () => {
 
   it('moves focus without selecting a section using ArrowUp / ArrowDown / Home / End', () => {
     const { render, onSectionChange } = mount('accounts')
-    const items = Array.from({ length: 6 }, () => ({ focus: vi.fn() }))
+    const items = Array.from({ length: 7 }, () => ({ focus: vi.fn() }))
     const handler = render().byType('nav').props.onKeyDown
     const currentTarget = { querySelectorAll: () => items }
-    for (const [key, current, next] of [['ArrowUp', 0, 5], ['ArrowDown', 5, 0], ['Home', 4, 0], ['End', 1, 5]] as const) {
+    for (const [key, current, next] of [['ArrowUp', 0, 6], ['ArrowDown', 6, 0], ['Home', 4, 0], ['End', 1, 6]] as const) {
       const preventDefault = vi.fn()
       handler({ key, currentTarget, target: items[current], preventDefault })
       expect(preventDefault).toHaveBeenCalledOnce()

@@ -3,8 +3,8 @@ import type { BrowserWindow, IpcMainInvokeEvent } from 'electron'
 import { usageChannels } from '../shared/ipc'
 import { automationSettingsSchema, cancelAutoRedeemSchema } from '../shared/automationTypes'
 import type { AutomationSettings, AutomationSnapshot } from '../shared/automationTypes'
-import { pricingSettingsSchema, providerSchema, uiPreferencesSchema, usageSummaryInputSchema } from '../shared/types'
-import type { PricePreset, UsageProviderKind, UsageSummary, UsageSummaryInput } from '../shared/types'
+import { pricingSettingsSchema, providerSchema, uiPreferencesSchema, usageSummaryInputSchema, appPreferencesPatchSchema } from '../shared/types'
+import type { AppPreferencesPatch, AppPreferencesSnapshot, PricePreset, UsageProviderKind, UsageSummary, UsageSummaryInput } from '../shared/types'
 import { accountChangesSchema, addManualAccountSchema, startAccountLoginSchema } from '../shared/limitsTypes'
 import type { AccountsReport } from '../shared/limitsTypes'
 import { markWhatsNewSeen, readConfig, readWhatsNewStatus, updateConfig } from './configStore'
@@ -23,6 +23,12 @@ interface AutomationIpc {
   resize(height: number): void
 }
 
+interface AppPreferencesIpc {
+  getSnapshot(): Promise<AppPreferencesSnapshot>
+  save(patch: AppPreferencesPatch): Promise<AppPreferencesSnapshot>
+  refreshRate(): Promise<AppPreferencesSnapshot>
+}
+
 export function registerIpc(
   getWindow: () => BrowserWindow | undefined,
   userData: string,
@@ -35,7 +41,8 @@ export function registerIpc(
   tray: ReturnType<typeof createTrayPanel>,
   switchAccount: (id: string) => Promise<AccountsReport>,
   getPricePresets: () => Promise<PricePreset[]>,
-  automation: AutomationIpc
+  automation: AutomationIpc,
+  appPreferences: AppPreferencesIpc
 ): void {
   function matches(event: IpcMainInvokeEvent, window: BrowserWindow | undefined): window is BrowserWindow {
     return !!window && !window.isDestroyed() && event.sender === window.webContents
@@ -216,8 +223,30 @@ export function registerIpc(
     ownWindow(event)
     const parsed = uiPreferencesSchema.safeParse(input)
     if (!parsed.success) throw new Error('Invalid UI preferences')
-    await updateConfig(userData, config => ({ ...config, preferences: { ...config.preferences, ...parsed.data } }))
+    const { currency, ...rest } = parsed.data
+    if (Object.keys(rest).length) {
+      await updateConfig(userData, config => ({ ...config, preferences: { ...config.preferences, ...rest } }))
+    }
+    // Currency shares one serialized writer with the preferences page; the service notifies subscribers.
+    if (currency !== undefined) {
+      await appPreferences.save({ currency })
+    }
     tray.send(usageChannels.preferencesUpdated, uiPreferencesSchema.parse((await readConfig(userData)).preferences))
+  })
+
+  ipcMain.handle(usageChannels.getAppPreferences, event => {
+    ownWindow(event)
+    return appPreferences.getSnapshot()
+  })
+  ipcMain.handle(usageChannels.saveAppPreferences, async (event, input: unknown) => {
+    ownWindow(event)
+    const parsed = appPreferencesPatchSchema.safeParse(input)
+    if (!parsed.success) throw new Error('偏好设置无效。')
+    return appPreferences.save(parsed.data)
+  })
+  ipcMain.handle(usageChannels.refreshExchangeRate, async event => {
+    ownWindow(event)
+    return appPreferences.refreshRate()
   })
   ipcMain.handle(usageChannels.whatsNew, event => {
     ownWindow(event)

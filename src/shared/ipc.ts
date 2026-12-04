@@ -1,4 +1,4 @@
-import type { PricePreset, PricingSettings, UiPreferences, UsageProviderKind, UsageSummary, UsageSummaryInput } from './types'
+import type { AppPreferencesPatch, AppPreferencesSnapshot, PricePreset, PricingSettings, UiPreferences, UsageProviderKind, UsageSummary, UsageSummaryInput } from './types'
 import type { AccountChanges, AccountLoginState, AccountsReport, AddManualAccount, ConsumeResetCreditResult, LimitsReport, StartAccountLoginInput } from './limitsTypes'
 import type { UpdateState } from './updateTypes'
 import type { AutomationSettings, AutomationSnapshot } from './automationTypes'
@@ -39,6 +39,10 @@ export const usageChannels = {
   preferences: 'usage:get-ui-preferences',
   savePreferences: 'usage:save-ui-preferences',
   preferencesUpdated: 'usage:ui-preferences-updated',
+  getAppPreferences: 'usage:get-app-preferences',
+  saveAppPreferences: 'usage:save-app-preferences',
+  refreshExchangeRate: 'usage:refresh-exchange-rate',
+  appPreferencesUpdated: 'usage:app-preferences-updated',
   whatsNew: 'usage:whats-new',
   markWhatsNewSeen: 'usage:mark-whats-new-seen',
   trayResize: 'usage:tray-resize',
@@ -90,6 +94,10 @@ export interface UsageApi {
   getUiPreferences(): Promise<UiPreferences>
   saveUiPreferences(changes: UiPreferences): Promise<void>
   onUiPreferencesUpdate(listener: (preferences: UiPreferences) => void): () => void
+  getAppPreferences(): Promise<AppPreferencesSnapshot>
+  saveAppPreferences(changes: AppPreferencesPatch): Promise<AppPreferencesSnapshot>
+  refreshExchangeRate(): Promise<AppPreferencesSnapshot>
+  onAppPreferencesUpdated(listener: (snapshot: AppPreferencesSnapshot) => void): () => void
   getWhatsNew(): Promise<{ version: string; shouldShow: boolean }>
   markWhatsNewSeen(): Promise<void>
   trayResize(height: number): Promise<void>

@@ -104,6 +104,7 @@ type TestProps = {
   query?: UsageSummaryInput
   metric?: string
   showCacheHitRate?: boolean
+  costDisplay?: { currency: string; usdToCny: number }
   ref?: { current: unknown }
   onClose?: () => void
   onClick?: (event?: { detail: number }) => void
@@ -807,6 +808,68 @@ describe('cache hit rate curve opt-in', () => {
       metric: 'tokens', pending: false, onModel: vi.fn(), onPeriod: vi.fn()
     }))
     expect(byType(nodes, UsageProviderChart)!.props.showCacheHitRate).toBeFalsy()
+  })
+})
+
+describe('cost display threading', () => {
+  const costDisplay = { currency: 'CNY' as const, usdToCny: 7.25 }
+  const period: UsagePeriod = { kind: 'hour', hourStart: '2026-11-28T06:53:00.000Z' }
+  const data = summary([bucket({ hourStart: period.hourStart })])
+  const hourlyQuery: UsageSummaryInput = {
+    sinceDay: '2026-11-27', untilDay: '2026-11-28', timeZone: 'Asia/Shanghai', resolution: 'hour',
+    sinceTime: '2026-11-27T06:53:00.000Z', untilTime: '2026-11-28T06:53:00.000Z'
+  }
+
+  it('lists the period provider costs in the active currency', () => {
+    stubWindow()
+    const providerData = summary([
+      bucket({ hourStart: period.hourStart, provider: 'codex' }),
+      bucket({ hourStart: period.hourStart, provider: 'claude', costUsd: 2 })
+    ])
+    const rows = (display?: Parameters<typeof UsagePeriodDialog>[0]['costDisplay']) => {
+      const nodes = renderView(() => UsagePeriodDialog({
+        period, summary: providerData, query: hourlyQuery, metric: 'cost',
+        hiddenProviders: new Set<UsageProviderKind>(), costDisplay: display,
+        onRefresh: vi.fn(), onSelectModel: vi.fn(), onClose: vi.fn()
+      }))
+      const table = nodes.find(({ type, props }) =>
+        type === 'table' && props['aria-label'] === '按提供方统计')!
+      return elements(table.props.children as ReactNode)
+        .filter(({ type, props }) => type === 'tr' && props.className === 'model-row')
+        .map((row) => textOf(row))
+    }
+    expect(rows()).toEqual(['Claude CodeUS$2.002K', 'CodexUS$1.002K'])
+    expect(rows(costDisplay)).toEqual(['Claude Code¥14.502K', 'Codex¥7.252K'])
+  })
+
+  it('converts the period stats and hands the display to its bars and table', () => {
+    stubWindow()
+    const nodes = renderView(() => UsagePeriodDialog({
+      period, summary: data, query: hourlyQuery, metric: 'cost',
+      hiddenProviders: new Set<UsageProviderKind>(), costDisplay,
+      onRefresh: vi.fn(), onSelectModel: vi.fn(), onClose: vi.fn()
+    }))
+    expect(nodes.filter(({ type }) => type === 'dd').map(({ props }) => props.children))
+      .toEqual(['¥7.25', '2K', '¥3,625.00', '33.3%'])
+    expect(nodes.find(({ props }) => props.label === '按费用类型统计')!.props.costDisplay).toBe(costDisplay)
+    expect(byType(nodes, ModelBreakdownTable)!.props.costDisplay).toBe(costDisplay)
+  })
+
+  it('hands the display to the model stats, chart, share bar and switcher', () => {
+    stubWindow()
+    const nodes = renderView(() => UsageModelDialog({
+      model: { provider: 'codex', model: 'gpt-5' },
+      buckets: [bucket(), bucket({ model: 'other', costUsd: 0.5 })], query: dayQuery, metric: 'cost',
+      hiddenProviders: new Set<UsageProviderKind>(), costDisplay,
+      onRefresh: vi.fn(), onPrice: vi.fn(), onSelectModel: vi.fn(), onClose: vi.fn()
+    }))
+    expect(nodes.filter(({ type }) => type === 'dd').map(({ props }) => props.children)[0]).toBe('¥7.25')
+    const chart = byType(nodes, UsageProviderChart)!
+    expect(chart.props.costDisplay).toBe(costDisplay)
+    expect(nodes.find(({ props }) => props.label === '按费用类型统计')!.props.costDisplay).toBe(costDisplay)
+    const dialog = byType(nodes, UsageDialog)!
+    const switcher = elements(dialog.props.title as ReactNode).find(({ type }) => type === ModelSwitcher)!
+    expect(switcher.props.costDisplay).toBe(costDisplay)
   })
 })
 

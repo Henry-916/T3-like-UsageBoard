@@ -11,7 +11,10 @@ vi.mock('react', async (importOriginal) => ({
   useEffect: () => {}
 }))
 
-function children(node: ReactNode): ReactElement<{ children?: ReactNode; 'aria-label'?: string; onClick?: () => void }>[] {
+function children(node: ReactNode): ReactElement<{
+  children?: ReactNode; 'aria-label'?: string; 'aria-pressed'?: boolean; className?: string; title?: string
+  onClick?: () => void
+}>[] {
   if (Array.isArray(node)) return node.flatMap(children)
   if (!isValidElement(node)) return []
   const element = node as ReturnType<typeof children>[number]
@@ -44,5 +47,33 @@ describe('settings entry in the title bar', () => {
     const updates = { ...props.updates, state: { mode: 'nsis', status: 'available', currentVersion: '0.7.0', latestVersion: '0.8.0' } } as const
     expect(renderToStaticMarkup(createElement(TopBar, { ...props, settingsAboutOpen: true, updates })))
       .toContain('titlebar-update')
+  })
+})
+
+describe('currency toggle in the title bar', () => {
+  it.each(['cost', 'tokens'] as const)('shows the current currency in the %s view', (view) => {
+    const html = renderToStaticMarkup(createElement(TopBar, { ...props, view, currency: 'USD', usdToCny: 7.25, onToggleCurrency: vi.fn() }))
+    expect(html).toContain('class="currency-toggle"')
+    expect(html).toContain('aria-label="切换费用币种"')
+    expect(html).toMatch(/aria-pressed="false"/)
+    expect(html).toContain('切换为人民币估算（1 USD ≈ 7.25 CNY）')
+    expect(html).toContain('>USD</button>')
+  })
+
+  it('stays hidden in the limits view', () => {
+    const html = renderToStaticMarkup(createElement(TopBar, { ...props, view: 'limits', currency: 'USD' }))
+    expect(html).not.toContain('currency-toggle')
+  })
+
+  it('shows the estimated CNY state and toggles on click', () => {
+    const onToggleCurrency = vi.fn()
+    const nodes = children(TopBar({ ...props, currency: 'CNY', usdToCny: 7.256, onToggleCurrency }))
+    const button = nodes.find((node) => node.props.className === 'currency-toggle')!
+    expect(button.props['aria-pressed']).toBe(true)
+    expect(button.props.children).toBe('CNY')
+    // One shared rate format with the preferences page, so the hint cannot drift.
+    expect(button.props.title).toBe('按汇率估算（1 USD ≈ 7.26 CNY），点击切回 USD')
+    button.props.onClick!()
+    expect(onToggleCurrency).toHaveBeenCalledOnce()
   })
 })

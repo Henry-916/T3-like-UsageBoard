@@ -1,11 +1,36 @@
 import { describe, expect, it } from 'vitest'
-import { formatPercent, formatTokens, formatUsd } from '../src/shared/usageFormat'
+import { convertUsdCost, formatAxisCost, formatCost, formatPercent, formatTokens, formatUsd } from '../src/shared/usageFormat'
 
 describe('usage formatting', () => {
   it('formats USD with separators and two decimal places', () => {
     expect(formatUsd(0)).toBe('US$0.00')
     expect(formatUsd(1234.567)).toBe('US$1,234.57')
     expect(formatUsd(450.2)).toBe('US$450.20')
+    expect(formatCost(49.34)).toBe('US$49.34')
+  })
+
+  it('estimates CNY amounts from the USD value at the supplied rate', () => {
+    expect(convertUsdCost(49.34, { currency: 'USD', usdToCny: 7.23 })).toBe(49.34)
+    expect(convertUsdCost(49.34, { currency: 'CNY', usdToCny: 7.23 })).toBeCloseTo(356.7282, 10)
+    expect(convertUsdCost(49.34)).toBe(49.34)
+    expect(formatCost(49.34, { currency: 'CNY', usdToCny: 7.23 })).toBe('¥356.73')
+    expect(formatCost(49.34, { currency: 'USD', usdToCny: 7.23 })).toBe('US$49.34')
+    expect(formatCost(0, { currency: 'CNY', usdToCny: 7.25 })).toBe('¥0.00')
+  })
+
+  it('keeps CNY axis labels on whole yuan while tooltips keep two decimals', () => {
+    expect(formatAxisCost(0, { currency: 'CNY', usdToCny: 7.25 })).toBe('¥0')
+    expect(formatAxisCost(10, { currency: 'CNY', usdToCny: 7.25 })).toBe('¥10')
+    expect(formatAxisCost(1200, { currency: 'CNY', usdToCny: 7.25 })).toBe('¥1,200')
+    expect(formatCost(10, { currency: 'CNY', usdToCny: 7.25 })).toBe('¥72.50')
+    // USD axes keep their previous shape: a bare zero and two decimals.
+    expect(formatAxisCost(0, { currency: 'USD', usdToCny: 7.25 })).toBe('0')
+    expect(formatAxisCost(50)).toBe('US$50.00')
+  })
+
+  it('keeps Intl sign and grouping behavior for negative amounts', () => {
+    expect(formatUsd(-1.5)).toBe('-US$1.50')
+    expect(formatCost(-1.5, { currency: 'CNY', usdToCny: 7.25 })).toBe('-¥10.88')
   })
 
   it('formats whole and compact token counts, promoting units after rounding', () => {
