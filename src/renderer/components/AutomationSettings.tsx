@@ -189,7 +189,10 @@ function PendingStrip({ credits, cancelling, onCancel }: {
           const pending = cancelling === key
           return (
             <li key={key}>
-              <span className="automation-pending-account" title={credit.displayName}>{credit.displayName}</span>
+              <span className="automation-pending-account" title={credit.displayName}>
+                <ProviderMark provider="codex" className="size-3.5 shrink-0" />
+                <span className="automation-account-name">{credit.displayName}</span>
+              </span>
               <span className="automation-pending-time">预计 {automationClock(credit.autoRedeemAt)} 自动使用</span>
               <button type="button" className="action-button automation-pending-cancel" disabled={pending}
                 aria-busy={pending} aria-label={`取消本次 ${credit.displayName} 的重置券自动使用`}
@@ -339,7 +342,10 @@ export function AutomationHistoryView({ history, pendingCredits, cancelling, onC
             {history.slice(0, 20).map((entry) => (
               <li key={entry.id}>
                 <time className="automation-history-time" dateTime={entry.timestamp}>{automationStamp(entry.timestamp)}</time>
-                <span className="automation-history-account" title={entry.displayName}>{entry.displayName}</span>
+                <span className="automation-history-account" title={entry.displayName}>
+                  <ProviderMark provider={entry.provider} className="size-3.5 shrink-0" />
+                  <span className="automation-account-name">{entry.displayName}</span>
+                </span>
                 <span className="automation-history-action" title={entry.detail ?? entry.targetLabel}>
                   {automationActionLabel(entry.kind)}
                 </span>

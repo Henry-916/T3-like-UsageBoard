@@ -237,10 +237,18 @@
   font-size: 11.5px;
 }
 
-.automation-pending-account {
+.automation-pending-account,
+.automation-history-account {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--color-ink);
+}
+
+.automation-account-name {
   min-width: 0;
   overflow: hidden;
-  color: var(--color-ink);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -264,9 +272,9 @@
 
 .automation-history li {
   display: grid;
-  grid-template-columns: 78px minmax(0, 1.1fr) minmax(0, 1fr) auto;
+  grid-template-columns: 84px minmax(0, 1.2fr) minmax(0, 1fr) 52px;
   align-items: center;
-  gap: 10px;
+  gap: 14px;
   min-width: 0;
   padding: 7px 0;
   border-bottom: 1px solid var(--color-row-divider);
@@ -284,14 +292,6 @@
   white-space: nowrap;
 }
 
-.automation-history-account {
-  min-width: 0;
-  overflow: hidden;
-  color: var(--color-ink);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .automation-history-action {
   min-width: 0;
   overflow: hidden;
@@ -301,23 +301,16 @@
 }
 
 .automation-status {
-  justify-self: end;
-  padding: 0 7px;
-  border: 1px solid #2c2c2c;
-  border-radius: 999px;
   color: var(--color-subtle);
-  font-size: 10.5px;
-  line-height: 18px;
+  text-align: end;
   white-space: nowrap;
 }
 
 .automation-status[data-outcome="ok"] {
-  border-color: #3a3a3f;
-  color: var(--color-ink);
+  color: #4ea885;
 }
 
 .automation-status[data-outcome="failed"] {
-  border-color: rgb(255 100 103 / 0.32);
   color: var(--color-error);
 }
 

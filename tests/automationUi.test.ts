@@ -14,6 +14,7 @@ import {
   cancelExampleCredit, exampleAutomationFeed
 } from '../src/renderer/components/AutomationHistoryPreview'
 import { CreditReminderView } from '../src/renderer/components/CreditReminderPanel'
+import { ProviderMark } from '../src/renderer/components/ProviderMark'
 import {
   createCreditReminderWindow, creditReminderMaxHeight, creditReminderWidth
 } from '../src/main/creditReminderWindow'
@@ -413,12 +414,44 @@ describe('automation settings pages', () => {
     expect(empty).toContain('暂无执行记录')
   })
 
-  it('puts the pending redeem strip at the top of the history page', () => {
+  it('renders four cells per history row with the matching provider mark and plain outcome text', () => {
+    const cases = [
+      ['codex', 'ok', '成功'],
+      ['antigravity', 'failed', '失败'],
+      ['claude', 'skipped', '已跳过'],
+      ['codex', 'cancelled', '已取消']
+    ] as const
+    const entries = cases.map(([provider, outcome], index): AutomationHistoryEntry => ({
+      ...history[0], id: `case-${index}`, provider, outcome,
+      displayName: `fixture-${provider}-long-identifier@example.com`
+    }))
+    const { nodes } = renderHistory({ history: entries })
+    const rows = nodes.filter((node) => node.type === 'li')
+    expect(rows).toHaveLength(cases.length)
+    rows.forEach((row, index) => {
+      const [provider, outcome, label] = cases[index]
+      const cells = row.props.children
+      expect(cells.map((cell: ReactElement) => cell.type)).toEqual(['time', 'span', 'span', 'span'])
+      const [mark, name] = cells[1].props.children
+      expect(mark.type).toBe(ProviderMark)
+      expect(mark.props).toMatchObject({ provider, className: 'size-3.5 shrink-0' })
+      expect(name.props).toMatchObject({ className: 'automation-account-name', children: entries[index].displayName })
+      expect(cells[1].props.title).toBe(entries[index].displayName)
+      expect(cells[3].props).toMatchObject({ className: 'automation-status', 'data-outcome': outcome, children: label })
+    })
+  })
+
+  it('puts the pending redeem strip with a Codex mark at the top of the history page', () => {
     const onCancelAutoRedeem = vi.fn()
     const { nodes, html } = renderHistory({ history, pendingCredits: [pending], onCancelAutoRedeem })
 
     expect(html.indexOf('待自动使用')).toBeGreaterThan(-1)
     expect(html.indexOf('待自动使用')).toBeLessThan(html.indexOf('自动使用重置券'))
+    const account = nodes.find((node) => node.props.className === 'automation-pending-account')!
+    const [mark, name] = account.props.children
+    expect(mark.type).toBe(ProviderMark)
+    expect(mark.props).toMatchObject({ provider: 'codex', className: 'size-3.5 shrink-0' })
+    expect(name.props.children).toBe(pending.displayName)
     buttonByText(nodes, '取消本次')!.props.onClick()
     expect(onCancelAutoRedeem).toHaveBeenCalledWith(pending)
   })
