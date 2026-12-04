@@ -47,15 +47,16 @@ describe('release notes', () => {
     expect([...dates].sort().reverse()).toEqual(dates)
   })
 
-  it('renders the current note first and every historical note below it', () => {
+  it('renders the current note first with a current tag and every historical note below it', () => {
     const html = render()
-    expect(html).toContain('<p>v0.7.0</p>')
-    expect(html).toContain('<h3>统一设置</h3>')
-    expect(html).toContain('<h3>自动化设置</h3>')
-    expect(html.indexOf('release-notes-markdown')).toBeLessThan(html.indexOf('release-notes-history'))
+    expect(html).toContain('<h3 class="release-notes-version">v0.7.0</h3>')
+    expect(html).toContain('<span class="release-notes-current">当前</span>')
+    expect(html).toContain('<h4>统一设置</h4>')
+    expect(html).toContain('<h4>自动化设置</h4>')
+    expect(html.indexOf('release-notes-current-entry')).toBeLessThan(html.indexOf('release-notes-history'))
 
     const versions = [...html.matchAll(/<h3 class="release-notes-version">v([^<]+)<\/h3>/g)].map((match) => match[1])
-    expect(versions).toEqual(historyVersions)
+    expect(versions).toEqual([pkg.version, ...historyVersions])
 
     for (const note of releaseNotes.slice(1)) {
       expect(html).toContain(`<h3 class="release-notes-version">v${note.version}</h3>`)
@@ -63,9 +64,8 @@ describe('release notes', () => {
       expect(html).toContain(firstLine(note.markdown).slice(0, 8))
     }
 
-    const headings = releaseNotes.slice(1).reduce((count, note) => count + [...note.markdown.matchAll(/^### /gm)].length, 0)
+    const headings = releaseNotes.reduce((count, note) => count + [...note.markdown.matchAll(/^### /gm)].length, 0)
     expect([...html.matchAll(/<h4>/g)]).toHaveLength(headings)
-    expect(html).not.toContain('<h4>统一设置</h4>')
   })
 
   it('keeps the fixed footer after the scroll body and honours stacking', () => {

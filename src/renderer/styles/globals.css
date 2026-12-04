@@ -705,6 +705,7 @@ button:disabled { cursor: default; }
   border-top: 1px solid var(--color-divider);
 }
 .release-notes-entry { padding-block: 18px; }
+.release-notes-current-entry { padding-top: 0; padding-bottom: 0; }
 .release-notes-entry + .release-notes-entry { border-top: 1px solid var(--color-divider); }
 .release-notes-entry:last-child { padding-bottom: 6px; }
 .release-notes-entry-header {
@@ -724,6 +725,10 @@ button:disabled { cursor: default; }
   color: var(--color-subtle);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+}
+.release-notes-current {
+  color: #a1a1aa;
+  font-size: 12px;
 }
 
 .accounts-body { display: grid; gap: 12px; }

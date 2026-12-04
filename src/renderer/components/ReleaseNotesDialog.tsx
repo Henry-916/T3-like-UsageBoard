@@ -63,9 +63,15 @@ function blocks(markdown: string, headingLevel: 3 | 4 = 3): ReactNode[] {
 export function ReleaseNotesDialog({ note, onClose, stacked }: { note: ReleaseNote; onClose: () => void; stacked?: boolean }) {
   const history = releaseNotes.filter((entry) => entry.version !== note.version)
   return (
-    <UsageDialog title="更新公告" subtitle={`v${note.version}`} onClose={onClose} stacked={stacked}>
+    <UsageDialog title="更新公告" onClose={onClose} stacked={stacked}>
       <div className="dialog-body release-notes-body">
-        <div className="release-notes-markdown">{blocks(note.markdown)}</div>
+        <section className="release-notes-entry release-notes-current-entry">
+          <header className="release-notes-entry-header">
+            <h3 className="release-notes-version">v{note.version}</h3>
+            <span className="release-notes-current">当前</span>
+          </header>
+          <div className="release-notes-markdown">{blocks(note.markdown, 4)}</div>
+        </section>
         {history.length > 0 && (
           <div className="release-notes-history">
             {history.map((entry) => (

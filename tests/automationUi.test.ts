@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs'
+import { Ticket, Zap } from 'lucide-react'
 import { createElement, isValidElement, type ReactElement, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -438,7 +439,10 @@ describe('automation settings pages', () => {
       expect(mark.props).toMatchObject({ provider, className: 'size-3.5 shrink-0' })
       expect(name.props).toMatchObject({ className: 'automation-account-name', children: entries[index].displayName })
       expect(cells[1].props.title).toBe(entries[index].displayName)
-      expect(cells[2].props.children).toBe(action)
+      const [actionIcon, actionLabel] = cells[2].props.children
+      expect(actionIcon.type).toBe(entries[index].kind === 'wakeup' ? Zap : Ticket)
+      expect(actionIcon.props).toMatchObject({ size: 13, strokeWidth: 1.6, 'aria-hidden': 'true' })
+      expect(actionLabel.props).toMatchObject({ className: 'automation-action-label', children: action })
       expect(cells[3].props).toMatchObject({ className: 'automation-status', 'data-outcome': status, children: label })
     })
   })

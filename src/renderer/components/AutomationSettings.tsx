@@ -1,4 +1,4 @@
-import { Check, LoaderCircle } from 'lucide-react'
+import { Check, LoaderCircle, Ticket, Zap } from 'lucide-react'
 import { useState } from 'react'
 import {
   type AutomationHistoryEntry, type AutomationSettings, type CodexLeadMinutes,
@@ -341,6 +341,7 @@ export function AutomationHistoryView({ history, pendingCredits, cancelling, onC
           <ul className="automation-history">
             {history.slice(0, 20).map((entry) => {
               const status = automationHistoryStatus(entry)
+              const ActionIcon = entry.kind === 'wakeup' ? Zap : Ticket
               return (
                 <li key={entry.id}>
                   <time className="automation-history-time" dateTime={entry.timestamp}>{automationStamp(entry.timestamp)}</time>
@@ -349,7 +350,8 @@ export function AutomationHistoryView({ history, pendingCredits, cancelling, onC
                     <span className="automation-account-name">{entry.displayName}</span>
                   </span>
                   <span className="automation-history-action" title={entry.detail ?? entry.targetLabel}>
-                    {automationActionLabel(entry.kind)}
+                    <ActionIcon size={13} strokeWidth={1.6} aria-hidden="true" />
+                    <span className="automation-action-label">{automationActionLabel(entry.kind)}</span>
                   </span>
                   <span className="automation-status" data-outcome={status}>{automationOutcomeLabel(status)}</span>
                 </li>
