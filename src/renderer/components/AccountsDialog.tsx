@@ -1,6 +1,7 @@
-import { ArrowUpRight, Check, ChevronDown, LoaderCircle, Plus, Trash2 } from 'lucide-react'
+import { ArrowUpRight, Check, ChevronDown, Plus, Trash2 } from 'lucide-react'
 import {
-  useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent
+  useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore,
+  type FormEvent, type KeyboardEvent, type Ref
 } from 'react'
 import { accountProviderOrder as providers, type AccountLoginState, type AccountView } from '../../shared/limitsTypes'
 import type { UsageProviderKind } from '../../shared/types'
@@ -8,8 +9,6 @@ import { createAccountLoginSession, loginFailureMessage, loginInProgress, missin
 import { agyCliInstallUrl } from '../limitsPresentation'
 import { useAccountsData } from '../hooks/useAccountsData'
 import { useAuthorizationCopy } from '../hooks/useAuthorizationCopy'
-import type { UpdateControls } from '../hooks/useUpdates'
-import { updateActionLabel, updateStatusLabel, versionLabel } from '../updatePresentation'
 import { providerInfo } from '../usagePresentation'
 import { ProviderMark } from './ProviderMark'
 import { UsageDialog } from './UsageDialog'
@@ -37,8 +36,30 @@ export function accountSwitchErrorMessage(error: unknown): string {
   return switchErrors.has(message) ? message : '无法切换账号。请确认本机登录状态后再试。'
 }
 
-export function AccountsDialog({ onClose, onChanged, updates }: {
-  onClose: () => void; onChanged: () => void; updates: UpdateControls
+/** Leaves the accounts page only when pending writes and browser login are settled. */
+export type AccountsPanelGuard = { prepareLeave: () => Promise<boolean> }
+
+/**
+ * Cancels an in-flight browser login, then reads the session again: a success may have been
+ * committed while the cancellation was travelling, and a failed cancellation must keep leaving blocked.
+ */
+export async function settleAccountLeave(
+  login: Pick<LoginSession, 'cancel' | 'getSnapshot'>
+): Promise<AccountLoginState | null> {
+  try {
+    if (!(await login.cancel())) return null
+  } catch {
+    return null
+  }
+  const { state } = login.getSnapshot()
+  return loginInProgress(state) ? null : state
+}
+
+/** Accounts are hosted inside the settings window; scrolling and padding belong to the host. */
+export function AccountsPanel({ onChanged, guardRef, onLockedChange }: {
+  onChanged: () => void
+  guardRef?: Ref<AccountsPanelGuard>
+  onLockedChange?: (locked: boolean) => void
 }) {
   const { report, loading, busy, error, read, mutate } = useAccountsData(onChanged)
   const [adding, setAdding] = useState(false)
@@ -51,18 +72,20 @@ export function AccountsDialog({ onClose, onChanged, updates }: {
   const loginSnapshot = useSyncExternalStore(login.subscribe, login.getSnapshot)
   const loginActive = loginInProgress(loginSnapshot.state)
   const handledSuccess = useRef<string | null>(null)
-  const closing = useRef(false)
+  const departing = useRef(false)
   const addTrigger = useRef<HTMLButtonElement>(null)
   const list = useRef<HTMLUListElement>(null)
-  const locked = loading || busy || loginActive || loginSnapshot.cancelling
+  // Only writes and an in-flight cancellation freeze the page; a live login is cancelled on leave.
+  const leaveBlocked = busy || loginSnapshot.cancelling
+  const locked = loading || leaveBlocked || loginActive
   const showAdd = adding || loginActive
-  const updateStatus = updates.state?.status
-  const updating = updateStatus === 'checking' || updateStatus === 'downloading'
-  const updateResult = updates.feedback?.text ?? (
-    updating || updateStatus === 'available' || updateStatus === 'downloaded' ? updateStatusLabel(updates.state) : ''
-  )
 
   useEffect(() => login.connect(), [login])
+
+  useLayoutEffect(() => {
+    onLockedChange?.(leaveBlocked)
+    return () => { onLockedChange?.(false) }
+  }, [leaveBlocked, onLockedChange])
 
   useEffect(() => {
     if (loginActive) setAdding(true)
@@ -71,7 +94,7 @@ export function AccountsDialog({ onClose, onChanged, updates }: {
   const acknowledgeSuccess = useCallback(({ phase, flowId }: AccountLoginState) => {
     if (phase !== 'succeeded' || !flowId || handledSuccess.current === flowId) return
     handledSuccess.current = flowId
-    if (!closing.current) {
+    if (!departing.current) {
       setAdding(false)
       setFocusTarget({})
       void read()
@@ -90,22 +113,35 @@ export function AccountsDialog({ onClose, onChanged, updates }: {
     setFocusTarget(null)
   }, [focusTarget, locked])
 
+  const prepareLeave = useCallback(async () => {
+    if (departing.current || busy) return false
+    departing.current = true
+    const state = await settleAccountLeave(login)
+    if (!state) {
+      departing.current = false
+      return false
+    }
+    acknowledgeSuccess(state)
+    return true
+  }, [acknowledgeSuccess, busy, login])
+
+  useLayoutEffect(() => {
+    if (!guardRef) return
+    const guard = { prepareLeave }
+    if (typeof guardRef === 'function') {
+      guardRef(guard)
+      return () => { guardRef(null) }
+    }
+    guardRef.current = guard
+    return () => { if (guardRef.current === guard) guardRef.current = null }
+  }, [guardRef, prepareLeave])
+
   async function closeAdd() {
-    if (!(await login.cancel()) || closing.current) return
+    if (!(await login.cancel()) || departing.current) return
     acknowledgeSuccess(login.getSnapshot().state)
     login.clearFeedback()
     setAdding(false)
     setFocusTarget({})
-  }
-
-  async function closeDialog() {
-    if (closing.current) return
-    closing.current = true
-    if (await login.cancel()) {
-      // Saving may have committed before cancellation reached the main process.
-      acknowledgeSuccess(login.getSnapshot().state)
-      onClose()
-    } else closing.current = false
   }
 
   function openSwitch(account: AccountView) {
@@ -131,8 +167,7 @@ export function AccountsDialog({ onClose, onChanged, updates }: {
 
   return (
     <>
-    <UsageDialog title="账号管理" onClose={() => void closeDialog()} busy={busy}>
-      <div className="dialog-body accounts-body" aria-busy={loading || busy}>
+      <div className="accounts-body" aria-busy={loading || busy}>
         <div className="accounts-toolbar">
           <button ref={addTrigger} className="action-button" type="button" aria-expanded={showAdd}
             disabled={!report || locked} onClick={() => {
@@ -190,32 +225,19 @@ export function AccountsDialog({ onClose, onChanged, updates }: {
           </div>
         )}
       </div>
-      <footer className="dialog-footer accounts-dialog-footer">
-        <span role="status" className="sr-only">{updateStatus === 'downloading' ? '正在下载更新' : updateResult}</span>
-        <p className={updates.feedback?.error ? 'accounts-error' : undefined}>
-          {[
-            versionLabel(updates.state?.currentVersion),
-            updateResult
-          ].filter(Boolean).join(' · ')}
-        </p>
-        <button type="button" className="action-button" disabled={updates.disabled} onClick={() => void updates.run()}>
-          {updating && <LoaderCircle size={13} className="motion-safe:animate-spin" aria-hidden="true" />}
-          {updateActionLabel(updates.state, 'footer')}
-        </button>
-      </footer>
-    </UsageDialog>
-    {switchTarget && <SwitchAccountConfirmation account={switchTarget} busy={busy} error={switchError}
-      onCancel={() => setSwitchTarget(null)} onConfirm={() => void confirmSwitch()} />}
+      {switchTarget && <SwitchAccountConfirmation account={switchTarget} busy={busy} error={switchError}
+        guardBusyDismissal onCancel={() => setSwitchTarget(null)} onConfirm={() => void confirmSwitch()} />}
     </>
   )
 }
 
-export function SwitchAccountConfirmation({ account, busy, error, onCancel, onConfirm }: {
+export function SwitchAccountConfirmation({ account, busy, error, onCancel, onConfirm, guardBusyDismissal = false }: {
   account: AccountView
   busy: boolean
   error: string
   onCancel: () => void
   onConfirm: () => void
+  guardBusyDismissal?: boolean
 }) {
   const cancel = useRef<HTMLButtonElement>(null)
   const descriptionId = useId()
@@ -226,7 +248,7 @@ export function SwitchAccountConfirmation({ account, busy, error, onCancel, onCo
   }, [busy])
 
   return (
-    <UsageDialog title="切换账号？" onClose={onCancel} busy={busy}>
+    <UsageDialog title="切换账号？" onClose={onCancel} busy={busy} guardBusyDismissal={guardBusyDismissal}>
       <div className="account-switch-description" id={descriptionId}>
         <p className="account-switch-target" title={account.displayName}>{account.displayName}</p>
         <p>切换将写入本机默认凭证，并自动重启正在运行的 {app} App。正在运行的命令行会话需要手动重开或刷新。</p>
@@ -301,10 +323,19 @@ export function AccountRow({ account, busy, removing, setRemoving, onSwitch, swi
   )
 }
 
+// The panel lives both in a dialog body and in the settings scroll region; neither has a fixed class.
+function scrollContainer(node: HTMLElement): HTMLElement | null {
+  for (let element = node.parentElement; element; element = element.parentElement) {
+    const overflow = getComputedStyle(element).overflowY
+    if (overflow === 'auto' || overflow === 'scroll') return element
+  }
+  return null
+}
+
 function placeProviderMenu(menu: HTMLDivElement, trigger: HTMLButtonElement) {
   if (!menu.matches(':popover-open')) return
   const anchor = trigger.getBoundingClientRect()
-  const scroller = trigger.closest('.dialog-body')?.getBoundingClientRect()
+  const scroller = scrollContainer(trigger)?.getBoundingClientRect()
   if (scroller && (anchor.bottom <= scroller.top || anchor.top >= scroller.bottom)) {
     menu.hidePopover()
     return
@@ -346,13 +377,13 @@ function ProviderSelect({ value, disabled, onChange }: {
     if (!open || !trigger.current || !menu.current) return
     const button = trigger.current
     const panel = menu.current
-    const scroller = button.closest('.dialog-body')
     const reposition = () => placeProviderMenu(panel, button)
     window.addEventListener('resize', reposition)
-    scroller?.addEventListener('scroll', reposition, { passive: true })
+    // Capture catches the settings scroll region without naming it.
+    window.addEventListener('scroll', reposition, { capture: true, passive: true })
     return () => {
       window.removeEventListener('resize', reposition)
-      scroller?.removeEventListener('scroll', reposition)
+      window.removeEventListener('scroll', reposition, { capture: true })
     }
   }, [open])
 

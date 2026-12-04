@@ -1,5 +1,6 @@
 import { ChevronDown, Clock, Plus, X } from 'lucide-react'
 import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { createPortal } from 'react-dom'
 import { describePeakSchedules, peakScheduleHeading, timeScheduleMultipliers } from '../../shared/pricingMultipliers'
 import type { PriceOverrides, PricePreset, PricingSettings, RateMultiplier } from '../../shared/types'
 import '../styles/priceModelPicker.css'
@@ -20,6 +21,17 @@ export type PriceRow = {
   multipliers?: RateMultiplier[]
   multipliersEnabled?: boolean
 }
+
+export type PriceOverridesModelProps = {
+  initialModel?: string
+  models: readonly string[]
+  unpricedModels?: ReadonlySet<string>
+  windowModelTokens?: ReadonlyMap<string, number>
+  seenModelTokens?: Readonly<Record<string, number>>
+}
+
+/** The settings window's prices page tracks unsaved edits through this. */
+export type PriceOverridesPanelStatus = { changed: boolean; saving: boolean }
 
 function localTimeZone(): string {
   return Intl.DateTimeFormat().resolvedOptions().timeZone
@@ -373,6 +385,14 @@ function initialRows(settings: PricingSettings, initialModel?: string): PriceRow
   return rows
 }
 
+function cloneRows(rows: readonly PriceRow[]): PriceRow[] {
+  return rows.map((row) => ({
+    ...row,
+    rates: { ...row.rates },
+    ...(row.multipliers ? { multipliers: row.multipliers.map((entry) => ({ ...entry })) } : {})
+  }))
+}
+
 export function parseRows(
   rows: readonly PriceRow[],
   models: readonly string[] = []
@@ -553,6 +573,13 @@ function placeTip(
   return { left, top, below }
 }
 
+// Pickers are fixed-positioned, so they follow whichever box actually scrolls:
+// the dialog body in the standalone window, the settings page in the embedded one.
+function bodyScrollParent(node: HTMLElement | null | undefined): HTMLElement | null {
+  if (!node) return null
+  return node.closest<HTMLElement>('.settings-content') ?? node
+}
+
 type PresetTip = {
   key: string
   kind: 'name' | 'peak'
@@ -573,10 +600,29 @@ type PeakTip = {
   top?: number
 }
 
-export function PriceOverridesDialog({ initialModel, models, unpricedModels, windowModelTokens, seenModelTokens, onClose, stacked, onSaved }: {
-  initialModel?: string; models: readonly string[]; unpricedModels?: ReadonlySet<string>
-  windowModelTokens?: ReadonlyMap<string, number>; seenModelTokens?: Readonly<Record<string, number>>
-  onClose: () => void; stacked?: boolean; onSaved: () => void
+export function PriceOverridesPanel({ initialModel, models, unpricedModels, windowModelTokens, seenModelTokens,
+  onSaved, footerTarget, onStatusChange }: PriceOverridesModelProps & {
+  onSaved: () => void | Promise<void>
+  footerTarget: HTMLElement | null
+  onStatusChange?: (status: PriceOverridesPanelStatus) => void
+}) {
+  return PriceOverridesView({ initialModel, models, unpricedModels, windowModelTokens, seenModelTokens,
+    onSaved, footerTarget, onStatusChange, shell: 'embedded' })
+}
+
+export function PriceOverridesDialog({ initialModel, models, unpricedModels, windowModelTokens, seenModelTokens,
+  onClose, stacked, onSaved }: PriceOverridesModelProps & {
+  onClose: () => void; stacked?: boolean; onSaved: () => void | Promise<void>
+}) {
+  return PriceOverridesView({ initialModel, models, unpricedModels, windowModelTokens, seenModelTokens,
+    onClose, stacked, onSaved, shell: 'dialog' })
+}
+
+function PriceOverridesView({ initialModel, models, unpricedModels, windowModelTokens, seenModelTokens,
+  onClose, stacked, onSaved, footerTarget, onStatusChange, shell }: PriceOverridesModelProps & {
+  onClose?: () => void; stacked?: boolean; onSaved: () => void | Promise<void>
+  footerTarget?: HTMLElement | null; onStatusChange?: (status: PriceOverridesPanelStatus) => void
+  shell: 'dialog' | 'embedded'
 }) {
   const [rows, setRows] = useState<PriceRow[] | null>(null)
   const [presets, setPresets] = useState<PricePreset[]>([])
@@ -585,6 +631,7 @@ export function PriceOverridesDialog({ initialModel, models, unpricedModels, win
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
   const [changed, setChanged] = useState(false)
+  const [savedHint, setSavedHint] = useState(false)
   const [pickerRowId, setPickerRowId] = useState<number | null>(null)
   const [presetQuery, setPresetQuery] = useState('')
   const [activePreset, setActivePreset] = useState(0)
@@ -594,6 +641,8 @@ export function PriceOverridesDialog({ initialModel, models, unpricedModels, win
   const [modelActive, setModelActive] = useState(0)
   const [modelTip, setModelTip] = useState<PresetTip | null>(null)
   const nextId = useRef(0)
+  const baseline = useRef<{ rows: PriceRow[]; nextId: number } | null>(null)
+  const savingRef = useRef(false)
   const focusRow = useRef<number | null>(null)
   const pickerAnchor = useRef<HTMLButtonElement | null>(null)
   const presetMenu = useRef<HTMLDivElement>(null)
@@ -623,11 +672,14 @@ export function PriceOverridesDialog({ initialModel, models, unpricedModels, win
       if (!active) return
       const next = initialRows(settings, initialModel)
       nextId.current = next.length
+      baseline.current = { rows: cloneRows(next), nextId: next.length }
       if (initialModel) {
         focusRow.current = next.find((row) =>
           row.model.toLowerCase() === initialModel.trim().toLowerCase())?.id ?? null
       }
       setRows(next)
+      setChanged(false)
+      setSavedHint(false)
     }).catch(() => { if (active) setLoadFailed(true) })
     setPresets([])
     api.getPricePresets?.().then((loadedPresets) => {
@@ -635,6 +687,11 @@ export function PriceOverridesDialog({ initialModel, models, unpricedModels, win
     }).catch(() => { /* Manual pricing remains available without presets. */ })
     return () => { active = false }
   }, [initialModel, loadAttempt])
+
+  // The settings window drives its own navigation guard from this status.
+  useLayoutEffect(() => {
+    onStatusChange?.({ changed, saving })
+  }, [changed, onStatusChange, saving])
 
   const filteredPresets = useMemo(
     () => filterPricePresets(presets, presetQuery),
@@ -803,7 +860,7 @@ export function PriceOverridesDialog({ initialModel, models, unpricedModels, win
       placePresetMenu(panel, pickerAnchor.current)
     }
     const scroller = tableWrap.current
-    const bodyScroller = dialogBody.current
+    const bodyScroller = bodyScrollParent(dialogBody.current)
     window.addEventListener('resize', reposition)
     window.addEventListener('blur', clearTip)
     scroller?.addEventListener('scroll', reposition, { passive: true })
@@ -833,7 +890,7 @@ export function PriceOverridesDialog({ initialModel, models, unpricedModels, win
       placeModelMenu(panel, modelAnchor.current)
     }
     const scroller = tableWrap.current
-    const bodyScroller = dialogBody.current
+    const bodyScroller = bodyScrollParent(dialogBody.current)
     window.addEventListener('resize', reposition)
     window.addEventListener('blur', clearTip)
     scroller?.addEventListener('scroll', reposition, { passive: true })
@@ -918,7 +975,7 @@ export function PriceOverridesDialog({ initialModel, models, unpricedModels, win
     if (!peakTipOpen) return
     const clear = () => setPeakTip(null)
     const scroller = tableWrap.current
-    const bodyScroller = dialogBody.current
+    const bodyScroller = bodyScrollParent(dialogBody.current)
     window.addEventListener('resize', clear)
     window.addEventListener('blur', clear)
     scroller?.addEventListener('scroll', clear, { passive: true })
@@ -934,17 +991,20 @@ export function PriceOverridesDialog({ initialModel, models, unpricedModels, win
   function edit(id: number, update: (row: PriceRow) => PriceRow) {
     setRows((list) => list?.map((row) => row.id === id ? update(row) : row) ?? null)
     setChanged(true)
+    setSavedHint(false)
     setError('')
   }
   function addRow() {
     const id = nextId.current++
     focusRow.current = id
+    setSavedHint(false)
     setRows((list) => [...(list ?? []), { id, model: '', rates: {}, isNew: true }])
   }
   function removeRow(row: PriceRow) {
     if (pickerRowId === row.id) closePicker(false)
     if (modelPicker?.rowId === row.id) hideModelPicker()
     if (peakTip?.rowId === row.id) setPeakTip(null)
+    setSavedHint(false)
     setRows((list) => list?.filter(({ id }) => row.id !== id) ?? null)
     if (!row.isNew) setChanged(true)
     setError('')
@@ -1016,43 +1076,82 @@ export function PriceOverridesDialog({ initialModel, models, unpricedModels, win
     }
   }
 
-  async function save(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    if (rows === null || saving || !changed) return
+  function resetChanges() {
+    const saved = baseline.current
+    if (rows === null || saving || savingRef.current || !changed || !saved) return
+    closePicker(false)
+    hideModelPicker()
+    setPeakTip(null)
+    nextId.current = saved.nextId
+    setRows(cloneRows(saved.rows))
+    setChanged(false)
+    setSavedHint(false)
+    setError('')
+  }
+
+  async function submit() {
+    if (rows === null || savingRef.current || !changed) return
     const result = parseRows(rows, models)
     if (result.error !== undefined) { setError(result.error); return }
+    savingRef.current = true
     setSaving(true)
+    setSavedHint(false)
     setError('')
     try {
       await window.usageApi.savePricingSettings(result.settings)
     } catch {
+      savingRef.current = false
       setSaving(false)
       setError('保存失败，请重试。')
       return
     }
-    onSaved()
+    // The saved settings become the new baseline so a later 重置改动 returns here.
+    const savedRows = initialRows(result.settings)
+    nextId.current = savedRows.length
+    baseline.current = { rows: cloneRows(savedRows), nextId: savedRows.length }
+    if (shell === 'embedded') {
+      // Keep `saving` true through the reprice so the settings window cannot
+      // leave while usage costs are still being recalculated.
+      try {
+        await onSaved()
+      } catch {
+        setError('价格已保存，费用刷新失败。')
+      }
+      savingRef.current = false
+      setRows(savedRows)
+      setChanged(false)
+      setSaving(false)
+      setSavedHint(true)
+      return
+    }
+    // The standalone dialog still closes after saving; keep it busy meanwhile.
+    void onSaved()
   }
 
-  return (
-    <UsageDialog title="自定义模型价格" wide stacked={stacked} busy={saving} onClose={onClose}>
-      <form className="dialog-form" onSubmit={(event) => void save(event)} aria-busy={saving}
-        onKeyDownCapture={(event) => {
-          if (event.key !== 'Escape') return
-          if (presetMenu.current?.matches(':popover-open')) {
-            event.preventDefault()
-            event.stopPropagation()
-            closePicker()
-            return
-          }
-          // The model menu lives in the top layer, so Escape must only collapse
-          // it: the dialog's own cancel step is handled after it is gone.
-          if (modelMenu.current?.matches(':popover-open')) {
-            event.preventDefault()
-            event.stopPropagation()
-            closeModelPicker()
-          }
-        }}>
-        <div className="dialog-body price-dialog-body" ref={dialogBody}>
+  function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    void submit()
+  }
+
+  const form = (
+    <form className={shell === 'dialog' ? 'dialog-form' : 'price-panel-form'} onSubmit={save} aria-busy={saving}
+      onKeyDownCapture={(event) => {
+        if (event.key !== 'Escape') return
+        if (presetMenu.current?.matches(':popover-open')) {
+          event.preventDefault()
+          event.stopPropagation()
+          closePicker()
+          return
+        }
+        // The model menu lives in the top layer, so Escape must only collapse
+        // it: the dialog's own cancel step is handled after it is gone.
+        if (modelMenu.current?.matches(':popover-open')) {
+          event.preventDefault()
+          event.stopPropagation()
+          closeModelPicker()
+        }
+      }}>
+      <div className="dialog-body price-dialog-body" ref={dialogBody}>
           {rows === null ? (
             <div className="price-placeholder">
               {loadFailed ? <><span role="alert">无法读取模型价格设置。</span><button className="action-button" type="button"
@@ -1336,14 +1435,43 @@ export function PriceOverridesDialog({ initialModel, models, unpricedModels, win
             </>
           )}
         </div>
-        <footer className="dialog-footer">
-          <button type="button" className="action-button" disabled={saving}
-            onClick={onClose}>取消</button>
-          <button type="submit" className="action-button primary-action" disabled={saving || rows === null || !changed}>
+        {shell === 'dialog' && (
+          <footer className="dialog-footer">
+            <button type="button" className="action-button" disabled={saving}
+              onClick={onClose}>取消</button>
+            <button type="submit" className="action-button primary-action" disabled={saving || rows === null || !changed}>
+              {saving ? '正在保存…' : '保存'}
+            </button>
+          </footer>
+        )}
+    </form>
+  )
+
+  if (shell === 'dialog') {
+    return (
+      <UsageDialog title="自定义模型价格" wide stacked={stacked} busy={saving} onClose={onClose!}>
+        {form}
+      </UsageDialog>
+    )
+  }
+
+  // The settings page keeps its fixed bottom bar outside the scroll box, so the
+  // save/reset controls are portalled into it instead of sitting in the content.
+  return (
+    <>
+      {form}
+      {footerTarget ? createPortal(
+        <div className="price-panel-footer">
+          {savedHint && <span className="price-panel-hint" role="status">已保存</span>}
+          <button type="button" className="action-button" disabled={saving || !changed}
+            onClick={resetChanges}>重置改动</button>
+          <button type="button" className="action-button primary-action"
+            disabled={saving || rows === null || !changed} onClick={() => void submit()}>
             {saving ? '正在保存…' : '保存'}
           </button>
-        </footer>
-      </form>
-    </UsageDialog>
+        </div>,
+        footerTarget
+      ) : null}
+    </>
   )
 }

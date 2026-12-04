@@ -1,38 +1,44 @@
-.automation-body {
+/* Settings pages: wakeup / redeem / history */
+
+.automation-page {
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 16px;
+  min-width: 0;
 }
 
-.automation-section {
+.automation-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  color: var(--color-subtle);
+  font-size: 12px;
+}
+
+.automation-provider-list {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+
+.automation-provider {
+  display: grid;
+  gap: 9px;
+  min-width: 0;
+}
+
+.automation-provider + .automation-provider {
+  padding-top: 14px;
+  border-top: 1px solid var(--color-row-divider);
+}
+
+.automation-provider-detail,
+.automation-redeem-detail {
   display: grid;
   gap: 10px;
   min-width: 0;
-}
-
-.automation-section + .automation-section {
-  padding-top: 16px;
-  border-top: 1px solid var(--color-divider);
-}
-
-.automation-section-head {
-  display: grid;
-  gap: 3px;
-  min-width: 0;
-}
-
-.automation-section-head h3,
-.automation-setting-row h3 {
-  font-size: 13.5px;
-  font-weight: 600;
-  line-height: 1.4;
-}
-
-.automation-section-head > p {
-  max-width: 58ch;
-  color: var(--color-subtle);
-  font-size: 12px;
-  line-height: 1.5;
+  padding-left: 23px;
 }
 
 .automation-setting-row {
@@ -48,30 +54,15 @@
   min-width: 0;
   align-items: center;
   gap: 7px;
+  color: var(--color-ink);
   font-size: 13px;
   font-weight: 500;
   line-height: 1.4;
   cursor: pointer;
 }
 
-.automation-title-label {
-  cursor: pointer;
-}
-
-.automation-provider-list {
-  display: grid;
-  gap: 9px;
-}
-
-.automation-provider {
-  display: grid;
-  gap: 7px;
-  min-width: 0;
-}
-
-.automation-provider + .automation-provider {
-  padding-top: 9px;
-  border-top: 1px solid var(--color-row-divider);
+.automation-setting-label svg {
+  flex: none;
 }
 
 .automation-chips {
@@ -82,7 +73,7 @@
 }
 
 .automation-chips legend {
-  margin-bottom: 5px;
+  margin-bottom: 6px;
   padding: 0;
   color: var(--color-subtle);
   font-size: 11px;
@@ -165,12 +156,6 @@
   white-space: nowrap;
 }
 
-.automation-codex-body {
-  display: grid;
-  gap: 10px;
-  margin-top: 9px;
-}
-
 .automation-lead {
   min-width: 0;
   margin: 0;
@@ -179,7 +164,7 @@
 }
 
 .automation-lead legend {
-  margin-bottom: 5px;
+  margin-bottom: 6px;
   padding: 0;
   color: var(--color-subtle);
   font-size: 11px;
@@ -219,9 +204,10 @@
 }
 
 .automation-hint {
-  margin-top: 5px;
+  margin: 0;
   color: var(--color-subtle);
   font-size: 11px;
+  line-height: 1.5;
 }
 
 .automation-pending {
@@ -234,6 +220,7 @@
 }
 
 .automation-pending-title {
+  margin: 0;
   color: var(--warning-ink);
   font-size: 11px;
   font-weight: 600;
@@ -342,12 +329,14 @@
 }
 
 .automation-history-empty {
+  margin: 0;
   padding: 4px 0;
   color: var(--color-subtle);
   font-size: 12px;
 }
 
 .automation-error {
+  margin: 0;
   color: var(--color-error);
   font-size: 12px;
   overflow-wrap: anywhere;

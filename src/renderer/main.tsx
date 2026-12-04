@@ -4,7 +4,6 @@ import type { UsageApi } from '../shared/ipc'
 import { latestReleaseNote } from '../shared/releaseNotes'
 import { totalTokens, type UsageProviderKind } from '../shared/types'
 import { APP_VERSION } from '../shared/version'
-import { AccountsDialog } from './components/AccountsDialog'
 import { AppModals, type AppModal } from './AppModals'
 import { CostTokenView } from './components/CostTokenView'
 import { CreditReminderPanel } from './components/CreditReminderPanel'
@@ -209,10 +208,9 @@ function App() {
   return (
     <div className="app-shell">
       <TopBar hiddenProviders={hiddenProviders} range={range} view={view} refreshing={activeRefreshing} maximized={maximized}
-        updates={updates} accountsOpen={modal?.kind === 'accounts'}
+        updates={updates} settingsAboutOpen={modal?.kind === 'settings' && modal.section === 'about'}
         onHiddenProviders={selectHiddenProviders} onRange={selectRange} onView={selectView} onRefresh={refreshActive}
-        onPrices={() => setModal({ kind: 'prices' })} onAccounts={() => setModal({ kind: 'accounts' })}
-        onAutomation={() => setModal({ kind: 'automation' })}
+        onSettings={() => setModal({ kind: 'settings', section: 'accounts' })}
         onWindow={(action) => void runWindowAction(action)} />
       <main className="app-scroll">
         <div className="usage-container">
@@ -227,7 +225,7 @@ function App() {
           )}
           {view === 'limits' ? <LimitsView report={limits.report} hiddenProviders={hiddenProviderSet} loading={limits.loading}
             refreshing={limits.refreshing} failed={limits.failed} onRefresh={limits.refresh} onReport={limits.applyReport}
-            onOpenAccounts={() => setModal({ kind: 'accounts' })} /> :
+            onOpenAccounts={() => setModal({ kind: 'settings', section: 'accounts' })} /> :
             summary && query ? <CostTokenView summary={summary} query={query} metric={metric} hiddenProviders={hiddenProviderSet}
               pending={pending} onModel={(model) => setModal({ kind: 'model', model })}
               onPeriod={(period) => setModal({ kind: 'period', period })} /> :
@@ -237,9 +235,7 @@ function App() {
       <AppModals modal={modal} onModal={setModal} summary={summary} query={query} metric={metric}
         hiddenProviders={hiddenProviderSet} seenModels={seenModels} unpricedModels={unpricedModels}
         windowModelTokens={windowModelTokens} refreshPeriod={refreshPeriod}
-        refreshProvider={refreshProvider} reprice={reprice} />
-      {modal?.kind === 'accounts' && <AccountsDialog updates={updates} onChanged={refresh}
-        onClose={() => { updates.dismissFeedback(); setModal(null) }} />}
+        refreshProvider={refreshProvider} reprice={reprice} onAccountsChanged={refresh} updates={updates} />
       {modal?.kind === 'whatsNew' && <ReleaseNotesDialog note={modal.note} onClose={closeReleaseNotes} />}
     </div>
   )

@@ -1,9 +1,10 @@
 import { X } from 'lucide-react'
 import { useId, useLayoutEffect, useRef, type ReactNode } from 'react'
 
-export function UsageDialog({ title, subtitle, children, onClose, busy = false, wide = false, stacked = false, headerActions }: {
+export function UsageDialog({ title, subtitle, children, onClose, busy = false, wide = false, stacked = false,
+  headerActions, guardBusyDismissal = false }: {
   title: ReactNode; subtitle?: ReactNode; children: ReactNode; onClose: () => void
-  busy?: boolean; wide?: boolean; stacked?: boolean; headerActions?: ReactNode
+  busy?: boolean; wide?: boolean; stacked?: boolean; headerActions?: ReactNode; guardBusyDismissal?: boolean
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const titleId = useId()
@@ -14,6 +15,7 @@ export function UsageDialog({ title, subtitle, children, onClose, busy = false, 
   }, [])
   return (
     <dialog ref={dialog} className={`usage-dialog${wide ? ' wide-dialog' : ''}${stacked ? ' dialog-stacked' : ''}`}
+      closedby={guardBusyDismissal && busy ? 'none' : undefined}
       aria-labelledby={titleId} onCancel={(event) => {
         event.preventDefault()
         if (!busy) onClose()

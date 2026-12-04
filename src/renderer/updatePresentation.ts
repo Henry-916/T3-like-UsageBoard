@@ -25,7 +25,7 @@ export function updateActionLabel(state: UpdateState | null, entry: 'menu' | 'fo
       if (entry === 'footer') return '下载中…'
       return entry === 'menu' ? `正在下载 (${updatePercent(state)}%)` : `下载中 ${updatePercent(state)}%`
     case 'downloaded':
-      if (entry === 'footer') return portable ? '在文件夹中显示' : '重启并更新'
+      if (entry === 'footer') return portable ? '在文件夹中显示' : '重启并安装'
       return `${portable ? '查看新版' : '重启更新'}${entry === 'menu' ? versionSuffix : ''}`
     default: return '检查更新'
   }

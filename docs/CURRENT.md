@@ -23,12 +23,13 @@
 - **色彩与字体**：OLED 纯黑主画布 `#000000`（`BrowserWindow.backgroundColor` 与 CSS `--color-canvas`）、卡片 `#111111`、`16px` 根字号、主体容器 `max-width: 1024px`。随包内置 Adobe 思源宋体简体中文可变字体 [`SourceHanSerifSC-VF.otf.woff2`](../src/renderer/assets/fonts/SourceHanSerifSC-VF.otf.woff2)（OFL-1.1 完整许可见 [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md)），[globals.css](../src/renderer/styles/globals.css) 以无 `local()`、`font-display: block` 的独立族名 `"T3UsageBoard Serif SC"` 置于 `--font-sans` 首项并配合 [electron.vite.config.ts](../electron.vite.config.ts) CSP `font-src 'self'`，消除未安装字体电脑回退 `SimSun` 的观感差异（不设字体切换开关）。
   - 由 [subset-font.py](../scripts/subset-font.py) 可复现生成字体子集，保留完整 `wght` 轴、GB2312 全部简中汉字、ASCII / 拉丁字符及原字体支持的界面字符和符号。
 - **分类条与图标**：[usagePresentation.ts](../src/renderer/usagePresentation.ts) 与 [UsageShareBar.tsx](../src/renderer/components/UsageShareBar.tsx) 的「按类型统计的费用 / token」条带在 `cost` 与 `tokens` 两种视图下均固定按 `缓存读取 → 缓存创建 → 输入 → 输出` 4 段排列（保留语义原色：25% 深灰 → 45% 中灰 → 70% 浅灰 → `#f4f4f5` 近白 + `2px` 黑缝，已移除 `未拆分` 斜纹分段；[PriceOverridesDialog.tsx](../src/renderer/components/PriceOverridesDialog.tsx) 同步改为 `缓存读取` / `缓存创建`）；应用图标母版为 [logo.svg](../resources/logo.svg) 并导出 `16/20/24/32/48/256` 多尺寸 `tray-icon.ico`。
-- **顶栏与窗口控制**：左侧面包屑 `用量` 置灰 + 高亮提供方多选触发器（原生 `popover="auto"` 多选菜单 + `uiPreferences.hiddenProviders` 持久化）；右侧时间窗（`过去 24 小时` / `7 天` / `30 天` / `90 天`）、视图切换（`费用 (C)` / `token (T)` / `账号 (A)`，底层保留 `'limits'` 枚举兼容旧偏好）均为无外框分段开关（`#0b0b0b` 槽 + `#1e1e1e` 选中态），右侧控制区含刷新、设置（含「账号管理 / 自定义模型价格 / 检查更新」）及「最小化 / 最大化（向下还原）/ 关闭到托盘」三键与主进程事件双向同步。费用总览副标题仅展示 `{sessions} 个会话`；模型详情弹窗右上角提供两阶段极速刷新（先快刷当前提供方 + `opencode.db` 增量 `rowid` 游标，再后台静默同步其余提供方，支持 `R` 键），并在存在生效单价时于标题模型名右侧提供 `CircleHelp` 浮层，以共享列轨、统一左对齐的纯数字表格（常规模型为「类型 | 价格（US$/M）」两列，峰谷模型自动切换为「类型 | 峰期（US$/M） | 谷期（US$/M）」三列）展示输入、输出、缓存读取、缓存创建，附上下文阶梯价、`峰期` / `谷期` 本地时段说明与 `自定义价格` 标记（不暴露底层数据源技术术语，支持 `Esc` 分级收起）。
+- **顶栏与窗口控制**：左侧面包屑 `用量` 置灰 + 高亮提供方多选触发器（原生 `popover="auto"` 多选菜单 + `uiPreferences.hiddenProviders` 持久化）；右侧时间窗（`过去 24 小时` / `7 天` / `30 天` / `90 天`）、视图切换（`费用 (C)` / `token (T)` / `账号 (A)`，底层保留 `'limits'` 枚举兼容旧偏好）均为无外框分段开关（`#0b0b0b` 槽 + `#1e1e1e` 选中态），右侧控制区含刷新、统一设置及「最小化 / 最大化（向下还原）/ 关闭到托盘」三键与主进程事件双向同步。费用总览副标题仅展示 `{sessions} 个会话`；模型详情弹窗右上角提供两阶段极速刷新（先快刷当前提供方 + `opencode.db` 增量 `rowid` 游标，再后台静默同步其余提供方，支持 `R` 键），并在存在生效单价时于标题模型名右侧提供 `CircleHelp` 浮层，以共享列轨、统一左对齐的纯数字表格（常规模型为「类型 | 价格（US$/M）」两列，峰谷模型自动切换为「类型 | 峰期（US$/M） | 谷期（US$/M）」三列）展示输入、输出、缓存读取、缓存创建，附上下文阶梯价、`峰期` / `谷期` 本地时段说明与 `自定义价格` 标记（不暴露底层数据源技术术语，支持 `Esc` 分级收起）。
   - 主界面的「刷新 (R)」同时更新用量与额度，顶栏仅显示当前页的刷新状态，另一侧后台更新。折线图悬浮在同一时段内移动时只更新提示框位置。
 - **缓存命中率**：token 视图「总计」第 5 项显示缓存命中率，费用视图仍显示「缓存节省」。总计栏与模型、时段详情统一按缓存读取占全部输入（含缓存创建）的比例计算，无输入显示 `—`。仅模型详情在原趋势图底层叠加青绿色缓存命中率面积折线与右侧 `0%`–`100%` 灰色副轴，保留原版纯标题，不加图例，适用于费用和 token 趋势（含天详情下钻及未定价模型回落）。曲线在有数据处从基线平滑拱起并落回，真实 `0%` 仍绘于基线，连续无输入空档不画贴底横线，悬浮提示显示 `—` 且不重复显示单提供方的 `总计` 行。主界面与时段详情不显示命中率曲线，小时详情下钻的模型详情不显示趋势。
   - 主界面与时段详情的模型明细表数值列依次为「占比 | 费用 | token | 缓存命中率」，数值高亮随当前排序列联动。按缓存命中率排序时，无输入的模型始终置底；小时/天时间明细表保持不变。
 - **时段详情**：小时/天明细时间行整行可点击。核心统计和分类占比位于内容顶部，天详情接着展示本地自然日的逐小时趋势（考虑夏令时），底部为同口径模型明细。从时段下钻的模型详情只统计当前时段，且仅天详情下钻时展示当天逐小时趋势。点击模型详情标题中的模型名可展开下拉（无箭头），原地切换同一时段或当前筛选范围内的模型。时段、模型、价格设置以原生 `<dialog>` Top Layer 叠放，保留底层滚动位置和图表；`×` / `Esc` 只关闭当前层，露出下一层或回到主界面，价格设置的「取消」同理。`R` 仅刷新当前顶层的时段或模型详情；下拉打开时，`Esc` 先收起下拉，`R` 不刷新。
-- **应用内更新公告（[releaseNotes.ts](../src/shared/releaseNotes.ts)、[ReleaseNotesDialog.tsx](../src/renderer/components/ReleaseNotesDialog.tsx)）**：内置当版简体中文 Markdown 更新公告，经轻量安全解析（`###` 小节、`- ` 列表、`**加粗**`、`` `行内代码` ``，不使用 `dangerouslySetInnerHTML`）渲染；按 `config.json` 历史配置痕迹与 `preferences.lastSeenVersion` 严格区分全新安装（静默记录当前版本不弹窗）与旧版升级（主面板可见且无其他模态框时自动弹出，托盘小面板与后台静默自启期间不触发）；不保留历史版本列表，顶栏设置菜单不再提供回看入口。
+- **统一设置窗口（[SettingsDialog.tsx](../src/renderer/components/SettingsDialog.tsx)）**：顶栏设置与额度页账号引导直达「账号」。固定双栏原生 `<dialog>` 左侧为「账号」「模型价格」、自动化（「自动唤醒」「重置券自动使用」「执行记录」）和系统（「关于与更新」），右侧详情独立滚动。`AccountsPanel` 在写操作期间锁定离开，浏览器登录中须先取消才能离开；`PriceOverridesPanel` 内嵌保存后留在原页，未保存时切页或关闭需确认。模型详情仍使用堆叠的 `PriceOverridesDialog`。三个自动化页面共享设置窗口级快照与账号数据。
+- **应用内更新公告（[releaseNotes.ts](../src/shared/releaseNotes.ts)、[ReleaseNotesDialog.tsx](../src/renderer/components/ReleaseNotesDialog.tsx)）**：内置当版简体中文 Markdown，经轻量解析（`###` 小节、`- ` 列表、`**加粗**`、`` `行内代码` ``，不使用 `dangerouslySetInnerHTML`）渲染；按 `config.json` 历史配置痕迹与 `preferences.lastSeenVersion` 区分全新安装（静默记录当前版本）与旧版升级（主面板可见且无其他模态框时自动弹出）。「关于与更新」可堆叠回看当版公告，不改变首次提示状态，也不保留历史版本列表。
 - **提供方图标**：[ProviderMark.tsx](../src/renderer/components/ProviderMark.tsx) 中 `Antigravity` 1:1 采用 T3 原版实心多色渐变图标（128×128 PNG data URI）。
 
 ### 2.2 账号发现、历史扫描、应用内登录、身份归并与快捷切号
@@ -72,7 +73,7 @@
   - 悬停托盘 Codex 重置券徽章显示张数与过期倒计时（如 `2张重置券 · 2天16小时后过期`）；到期显示 `N张重置券 · 已到期`，缺少有效到期时间时只显示 `N张重置券`。
 
 ### 2.4 应用更新与分发（[updater.ts](../src/main/updater.ts)）
-- **发布源与触发策略**：通过公开 GitHub Releases（当前配置 `Henry-916/T3-like-UsageBoard`）检查新版本；打包后启动延迟 `10s` 首检并每 `4h` 静默复检（404 / 离线及无新版静默忽略，仅在有新版/下载中/就绪时在顶栏显示胶囊）；设置菜单、账号管理页脚与系统托盘菜单均提供手动检查（`manual: true`）、下载与安装入口——手动检查期间在固定顶栏（[TopBar.tsx](../src/renderer/components/TopBar.tsx)）展示 `LoaderCircle` 旋转胶囊（`正在检查…`）并在页脚按钮显示 `检查中…`，无新版/失败提示渲染于固定顶栏 `.titlebar-update-feedback` 胶囊（不随页面滚动、`4s` 自动收起且支持 `×` 手动关闭）。
+- **发布源与触发策略**：通过公开 GitHub Releases（当前配置 `Henry-916/T3-like-UsageBoard`）检查新版本；打包后启动延迟 `10s` 首检并每 `4h` 静默复检（404 / 离线及无新版静默忽略）。「关于与更新」和系统托盘菜单提供手动检查（`manual: true`），顶栏更新胶囊继续提供下载与安装入口。无新版/失败提示在顶栏 `.titlebar-update-feedback` 中显示（`4s` 自动收起且支持 `×` 关闭）；停留在「关于与更新」时仅在页内显示该反馈。
 - **跨版本复检与下载前核对**：已发现或已下载更新时，仍静默复检，不闪回检查态；网络失败保留现有版本及下载目标。发现比已下载版本更高的正式版后切回可下载状态，安装版暂停退出时自动安装，直到新版下载完成。下载前优先等正在进行的检查；最近一次成功检查超过 `60s` 或未成功检查过则静默核对，失败沿用缓存目标，已撤回则不再下载。
 - **安装版（NSIS）与便携版（Portable）双通道**：
   - **安装版**：接入 `electron-updater`（`autoDownload = false`），安装前经 [index.ts](../src/main/index.ts) `prepareQuitForUpdate()` 协调关闭到托盘状态、清理登录与续期任务并销毁托盘后再调用 `quitAndInstall(false, true)`；
@@ -81,7 +82,7 @@
 ---
 
 ### 2.5 后台自动化与提醒小窗
-- 顶栏「自动化设置」中所有开关默认关闭，开启后全天生效，可按账号排除；设置即时写入 `config.json`。冷却、重置券状态和最近 20 条执行记录单独保存在 `automation-state.json`。
+- 「设置 → 自动化」下所有开关默认关闭，开启后全天生效，可选择参与账号；设置即时写入 `config.json`。冷却、重置券状态和最近 20 条执行记录单独保存在 `automation-state.json`。
 - Antigravity、Codex、Claude Code 仅在本次运行中观测到短期额度由已耗用恢复为满额、且未开启新计时后，才在临时隔离目录发送简短消息。重置时间后 15 秒主动补检；同家族周额度耗尽则跳过，成功冷却 4 小时，失败后有界重试。OpenCode 不参与。
 - Codex 重置券到提醒时刻先实时复检。仍有已耗用额度才显示右下角不抢焦点的提醒，通常到期前 5 分钟自动使用；临期首次提醒留取消缓冲，时间不足则跳过。右上角 `×` 仅隐藏提醒，「取消本次」才永久取消该张券的排期。实际核销前再次复查券 ID、有效期及额度，并复用既有核销通道；后台核销回退至 CLI 时也使用临时凭据副本。
 
@@ -111,5 +112,6 @@
 | 012 | `v0.6.0` | [012-v0.6.0-period-details-and-ui-refinements.md](specs/012-v0.6.0-period-details-and-ui-refinements.md) | 小时/天叠层下钻与逐级返回、模型切换与价格联想、缓存单价纠偏、账号排序、跨版本更新复检、Antigravity 周额度联动；扫描分片与预热、图表悬浮优化、额度渐进刷新、顶栏刷新联动及字体瘦身 |
 | 013 | `v0.6.1` | [013-v0.6.1-cache-hit-rate.md](specs/013-v0.6.1-cache-hit-rate.md) | token 总计栏缓存命中率、模型明细表可排序命中率列、模型详情底层命中率面积折线与右侧百分比轴、托盘重置券过期倒计时 |
 | 014 | `v0.7.0` | [014-v0.7.0-automation.md](specs/014-v0.7.0-automation.md) | 自动化设置、额度重置后自动发消息、Codex 重置券到期提醒与自动使用 |
+| 015 | `v0.7.0` | [015-v0.7.0-settings-ia.md](specs/015-v0.7.0-settings-ia.md) | 统一设置窗口、自动化分为三页、价格草稿离开保护 |
 
 > 后续每轮新需求在 `docs/specs/` 下按 `NNN-vX.Y.Z-<slug>.md` 递增新建；合入并完成版本发布后，如改变了全局默认行为，同步更新本页对应条目。

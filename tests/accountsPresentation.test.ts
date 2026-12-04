@@ -1,8 +1,10 @@
 import { createElement, type ComponentProps } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
-import { AccountRow, SwitchAccountConfirmation, accountSwitchErrorMessage } from '../src/renderer/components/AccountsDialog'
-import type { AccountView } from '../src/shared/limitsTypes'
+import {
+  AccountRow, SwitchAccountConfirmation, accountSwitchErrorMessage, settleAccountLeave
+} from '../src/renderer/components/AccountsDialog'
+import type { AccountLoginState, AccountView } from '../src/shared/limitsTypes'
 
 const displayName = 'an-intentionally-long-account-email-that-must-not-be-cut-in-the-dom@example.com'
 const account: AccountView = {
@@ -38,6 +40,51 @@ describe('account row', () => {
   })
 })
 
+describe('accounts panel leave', () => {
+  const idle: AccountLoginState = { phase: 'idle', flowId: null, provider: null, authorizationUrl: null, message: null }
+  const waiting: AccountLoginState = { ...idle, phase: 'waiting_browser', flowId: 'flow', provider: 'antigravity' }
+  const cancelled: AccountLoginState = { ...waiting, phase: 'cancelled' }
+
+  function harness() {
+    let state = waiting
+    const login = {
+      move: (next: AccountLoginState) => { state = next },
+      cancel: vi.fn(async () => true),
+      getSnapshot: () => ({ state, cancelling: false, submitting: false, error: '' })
+    }
+    return login
+  }
+
+  it('reads the session again after cancellation settles and reports the committed result', async () => {
+    const login = harness()
+    login.cancel.mockImplementationOnce(async () => { login.move(cancelled); return true })
+    await expect(settleAccountLeave(login)).resolves.toBe(cancelled)
+    expect(login.cancel).toHaveBeenCalledOnce()
+  })
+
+  it('blocks leaving when the cancellation fails or the flow is still live', async () => {
+    const failed = harness()
+    failed.cancel.mockResolvedValueOnce(false)
+    await expect(settleAccountLeave(failed)).resolves.toBeNull()
+
+    const racing = harness()
+    await expect(settleAccountLeave(racing)).resolves.toBeNull()
+    expect(racing.cancel).toHaveBeenCalledOnce()
+  })
+
+  it('blocks leaving when cancellation throws instead of leaving a background listener behind', async () => {
+    const login = harness()
+    login.cancel.mockRejectedValueOnce(new Error('ipc closed'))
+    await expect(settleAccountLeave(login)).resolves.toBeNull()
+  })
+
+  it('leaves an idle session without a network round trip beyond the no-op cancel', async () => {
+    const login = harness()
+    login.move(idle)
+    await expect(settleAccountLeave(login)).resolves.toBe(idle)
+  })
+})
+
 describe('account switch confirmation', () => {
   it('opens a separate confirmation with Cancel before the opt-in action and a provider-specific warning', () => {
     const onConfirm = vi.fn()
@@ -61,6 +108,20 @@ describe('account switch confirmation', () => {
       ...props, busy: false, error: '无法切换账号。'
     }))
     expect(failed).toContain('role="alert">无法切换账号。')
+  })
+
+  it('guards native dismissal only while busy in the settings panel', () => {
+    const props = { account, onCancel: vi.fn(), onConfirm: vi.fn() }
+    const guarded = renderToStaticMarkup(createElement(SwitchAccountConfirmation, {
+      ...props, busy: true, error: '', guardBusyDismissal: true
+    }))
+    expect(guarded).toContain('closedby="none"')
+    const idle = renderToStaticMarkup(createElement(SwitchAccountConfirmation, {
+      ...props, busy: false, error: '', guardBusyDismissal: true
+    }))
+    expect(idle).not.toContain('closedby')
+    const limits = renderToStaticMarkup(createElement(SwitchAccountConfirmation, { ...props, busy: true, error: '' }))
+    expect(limits).not.toContain('closedby')
   })
 
   it('only forwards allowlisted switch errors and prevents a retry when rollback fails', () => {

@@ -13,6 +13,12 @@
    other price fields; there is no in-field dropdown arrow. */
 .price-model-combobox .price-model-input { width: 100%; }
 
+/* Embedded prices page inside the settings window: the page content scrolls,
+   so the panel only lays out the table and leaves the action bar to the host. */
+.price-panel-form { display: flex; flex-direction: column; gap: 12px; }
+.price-panel-footer { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.price-panel-hint { margin-inline-end: auto; color: var(--color-subtle); font-size: 12px; }
+
 .model-picker-menu {
   position: fixed;
   inset: 8px auto auto 8px;

@@ -33,7 +33,7 @@ describe('renderer update presentation', () => {
     const downloaded: UpdateState = { ...state, status: 'downloaded', latestVersion: '0.4.1' }
     expect(updateAction(downloaded)).toBe('install')
     expect(updateActionLabel(downloaded, 'menu')).toBe('重启更新 v0.4.1')
-    expect(updateActionLabel(downloaded, 'footer')).toBe('重启并更新')
+    expect(updateActionLabel(downloaded, 'footer')).toBe('重启并安装')
     expect(updateActionLabel({ ...downloaded, mode: 'portable' }, 'capsule')).toBe('查看新版')
     expect(updateActionLabel({ ...downloaded, mode: 'portable' }, 'footer')).toBe('在文件夹中显示')
   })

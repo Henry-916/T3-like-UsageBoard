@@ -33,13 +33,13 @@ export function Segmented<T extends string>({ label, value, options, onChange }:
 
 const providerOrder = ['codex', 'claude', 'opencode', 'antigravity'] as const satisfies readonly UsageProviderKind[]
 
-function placePopover(panel: HTMLDivElement | null, trigger: HTMLButtonElement | null, alignEnd = false) {
+function placePopover(panel: HTMLDivElement | null, trigger: HTMLButtonElement | null) {
   if (CSS.supports('position-area: block-end span-inline-end') || !panel?.matches(':popover-open') || !trigger) return
   const anchor = trigger.getBoundingClientRect()
   const { width, height } = panel.getBoundingClientRect()
   const edge = 8
   const gap = 6
-  const left = alignEnd ? anchor.right - width : anchor.left
+  const left = anchor.left
   const below = anchor.bottom + gap
   const above = anchor.top - gap - height
   const top = below + height > window.innerHeight - edge && above >= edge ? above : below
@@ -47,20 +47,17 @@ function placePopover(panel: HTMLDivElement | null, trigger: HTMLButtonElement |
   panel.style.top = `${Math.max(edge, Math.min(top, window.innerHeight - height - edge))}px`
 }
 
-export function TopBar({ hiddenProviders, range, view, refreshing, maximized, updates, accountsOpen, onHiddenProviders, onRange, onView, onRefresh, onPrices, onAccounts, onAutomation, onWindow }: {
+export function TopBar({ hiddenProviders, range, view, refreshing, maximized, updates, settingsAboutOpen, onHiddenProviders, onRange, onView, onRefresh, onSettings, onWindow }: {
   hiddenProviders: readonly UsageProviderKind[]; range: UsageRange; view: UsageView; refreshing: boolean; maximized: boolean
   updates: UpdateControls
-  accountsOpen: boolean
+  settingsAboutOpen: boolean
   onHiddenProviders: (providers: UsageProviderKind[]) => void
   onRange: (range: UsageRange) => void
   onView: (view: UsageView) => void
   onRefresh: () => void
-  onPrices: () => void
-  onAccounts: () => void
-  onAutomation: () => void
+  onSettings: () => void
   onWindow: (action: 'minimize' | 'toggleMaximize' | 'hide') => void
 }) {
-  const settingsPanel = useRef<HTMLDivElement>(null)
   const settingsTrigger = useRef<HTMLButtonElement>(null)
   const providerPanel = useRef<HTMLDivElement>(null)
   const providerTrigger = useRef<HTMLButtonElement>(null)
@@ -77,23 +74,16 @@ export function TopBar({ hiddenProviders, range, view, refreshing, maximized, up
   const updateStatus = updates.state?.status
   const showUpdate = showUpdateCapsule(updates.state)
   const updating = updateStatus === 'checking' || updateStatus === 'downloading'
-  const feedback = !showUpdate && !accountsOpen ? updates.feedback : null
+  const feedback = !showUpdate && !settingsAboutOpen ? updates.feedback : null
 
   useEffect(() => {
     if (CSS.supports('position-area: block-end span-inline-end')) return
     function reposition() {
       placePopover(providerPanel.current, providerTrigger.current)
-      placePopover(settingsPanel.current, settingsTrigger.current, true)
     }
     window.addEventListener('resize', reposition)
     return () => window.removeEventListener('resize', reposition)
   }, [])
-
-  function choose(action: () => void) {
-    settingsPanel.current?.hidePopover()
-    settingsTrigger.current?.focus()
-    action()
-  }
 
   function focusMenuItem(index: number) {
     providerPanel.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemcheckbox"]')[index]?.focus()
@@ -184,7 +174,7 @@ export function TopBar({ hiddenProviders, range, view, refreshing, maximized, up
         {view !== 'limits' && <Segmented label="时间范围" options={ranges} value={range} onChange={onRange} />}
         <Segmented label="用量视图" options={views} value={view} onChange={onView} />
         <div className="titlebar-tools">
-          <span role="status" className="sr-only">{!accountsOpen && (showUpdate
+          <span role="status" className="sr-only">{!settingsAboutOpen && (showUpdate
             ? updateStatus === 'downloading' ? '正在下载更新' : updateStatus === 'downloaded'
               ? '更新已下载' : updateActionLabel(updates.state, 'capsule')
             : feedback?.text)}</span>
@@ -207,18 +197,10 @@ export function TopBar({ hiddenProviders, range, view, refreshing, maximized, up
             aria-busy={refreshing} disabled={refreshing} onClick={onRefresh}>
             <RefreshCw size={15} className={refreshing ? 'motion-safe:animate-spin' : undefined} aria-hidden="true" />
           </button>
-          <button ref={settingsTrigger} type="button" className="icon-button" aria-label="设置" title="设置" popoverTarget="settings-panel">
+          <button ref={settingsTrigger} type="button" className="icon-button" aria-label="设置" title="设置"
+            aria-haspopup="dialog" onClick={onSettings}>
             <Settings2 size={15} aria-hidden="true" />
           </button>
-          <div id="settings-panel" ref={settingsPanel} popover="auto" className="settings-panel" aria-label="设置"
-            onToggle={(event) => placePopover(event.currentTarget, settingsTrigger.current, true)}>
-            <button type="button" aria-haspopup="dialog" onClick={() => choose(onAccounts)}>账号管理</button>
-            <button type="button" aria-haspopup="dialog" onClick={() => choose(onPrices)}>自定义模型价格</button>
-            <button type="button" aria-haspopup="dialog" onClick={() => choose(onAutomation)}>自动化设置</button>
-            <button type="button" disabled={updates.disabled} onClick={() => choose(() => void updates.run())}>
-              {updateActionLabel(updates.state, 'menu')}
-            </button>
-          </div>
           <div className="window-controls">
             <button type="button" className="icon-button" aria-label="最小化" title="最小化" onClick={() => onWindow('minimize')}>
               <Minus size={15} strokeWidth={1.5} aria-hidden="true" />

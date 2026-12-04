@@ -49,9 +49,9 @@ function inline(text: string): ReactNode[] {
   return nodes
 }
 
-export function ReleaseNotesDialog({ note, onClose }: { note: ReleaseNote; onClose: () => void }) {
+export function ReleaseNotesDialog({ note, onClose, stacked }: { note: ReleaseNote; onClose: () => void; stacked?: boolean }) {
   return (
-    <UsageDialog title="更新公告" subtitle={`v${note.version}`} onClose={onClose}>
+    <UsageDialog title="更新公告" subtitle={`v${note.version}`} onClose={onClose} stacked={stacked}>
       <div className="dialog-body release-notes-body">
         <div className="release-notes-markdown">
           {parseBlocks(note.markdown).map((block, index) => {

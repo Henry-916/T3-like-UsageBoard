@@ -5,10 +5,11 @@ import {
   automationSettingsSchema, type AutomationHistoryEntry, type AutomationSettings, type PendingAutoRedeem
 } from '../src/shared/automationTypes'
 import type { AccountView } from '../src/shared/limitsTypes'
-import { AutomationDialogView } from '../src/renderer/components/AutomationDialog'
+import {
+  AutomationHistoryView, AutomationRedeemView, AutomationSettingsPage, AutomationWakeupView,
+  type AutomationSettingsController
+} from '../src/renderer/components/AutomationSettings'
 import { CreditReminderView } from '../src/renderer/components/CreditReminderPanel'
-import { TopBar } from '../src/renderer/components/TopBar'
-import type { UpdateControls } from '../src/renderer/hooks/useUpdates'
 import {
   createCreditReminderWindow, creditReminderMaxHeight, creditReminderWidth
 } from '../src/main/creditReminderWindow'
@@ -123,22 +124,79 @@ function settingsFrom(patch: Record<string, unknown> = {}): AutomationSettings {
   return automationSettingsSchema.parse(patch)
 }
 
-function renderDialog(overrides: Partial<Parameters<typeof AutomationDialogView>[0]> = {}) {
-  const props: Parameters<typeof AutomationDialogView>[0] = {
-    settings: settingsFrom({ resetWakeup: { providers: { codex: true } }, codexAutoRedeem: { enabled: true } }),
+type WakeupProps = Parameters<typeof AutomationWakeupView>[0]
+type RedeemProps = Parameters<typeof AutomationRedeemView>[0]
+type HistoryProps = Parameters<typeof AutomationHistoryView>[0]
+
+function renderWakeup(overrides: Partial<WakeupProps> = {}) {
+  const props: WakeupProps = {
+    settings: settingsFrom(),
+    accounts,
+    saving: false,
+    onSettings: vi.fn(),
+    ...overrides
+  }
+  return {
+    props,
+    nodes: elements(AutomationWakeupView(props)),
+    html: renderToStaticMarkup(createElement(AutomationWakeupView, props))
+  }
+}
+
+function renderRedeem(overrides: Partial<RedeemProps> = {}) {
+  const props: RedeemProps = {
+    settings: settingsFrom({ codexAutoRedeem: { enabled: true } }),
     accounts,
     pendingCredits: [],
-    history: [],
     saving: false,
     cancelling: '',
-    error: '',
     onSettings: vi.fn(),
     onCancelAutoRedeem: vi.fn(),
     ...overrides
   }
-  const nodes = elements(AutomationDialogView(props))
-  const html = renderToStaticMarkup(createElement(AutomationDialogView, props))
-  return { props, nodes, html }
+  return {
+    props,
+    nodes: elements(AutomationRedeemView(props)),
+    html: renderToStaticMarkup(createElement(AutomationRedeemView, props))
+  }
+}
+
+function renderHistory(overrides: Partial<HistoryProps> = {}) {
+  const props: HistoryProps = {
+    history: [],
+    pendingCredits: [],
+    cancelling: '',
+    onCancelAutoRedeem: vi.fn(),
+    ...overrides
+  }
+  return {
+    props,
+    nodes: elements(AutomationHistoryView(props)),
+    html: renderToStaticMarkup(createElement(AutomationHistoryView, props))
+  }
+}
+
+function controller(overrides: Partial<AutomationSettingsController> = {}): AutomationSettingsController {
+  return {
+    settings: settingsFrom(),
+    pendingCredits: [],
+    history: [],
+    accounts,
+    failed: false,
+    accountsFailed: false,
+    saving: false,
+    cancelling: '',
+    error: '',
+    retry: vi.fn(),
+    retryAccounts: vi.fn(),
+    applySettings: vi.fn(),
+    cancelAutoRedeem: vi.fn(),
+    ...overrides
+  }
+}
+
+function renderPage(section: Parameters<typeof AutomationSettingsPage>[0]['section'], automation: AutomationSettingsController) {
+  return renderToStaticMarkup(createElement(AutomationSettingsPage, { section, automation }))
 }
 
 describe('credit reminder card', () => {
@@ -201,21 +259,22 @@ describe('credit reminder card', () => {
   })
 })
 
-describe('automation settings dialog', () => {
-  it('renders the three wakeup provider switches and the codex switch, all off by default', () => {
-    const { nodes, html } = renderDialog({ settings: settingsFrom() })
+describe('automation settings pages', () => {
+  it('renders three wakeup provider switches without the old folded explanation', () => {
+    const { nodes, html } = renderWakeup({ settings: settingsFrom() })
     const switches = inputs(nodes).filter((node) => node.props.role === 'switch')
 
-    expect(switches).toHaveLength(4)
-    expect(switches.map((node) => node.props.checked)).toEqual([false, false, false, false])
+    expect(switches).toHaveLength(3)
+    expect(switches.map((node) => node.props.checked)).toEqual([false, false, false])
     expect(html).toContain('Antigravity')
     expect(html).toContain('Claude Code')
-    expect(html).toContain('额度重置后发送一条轻量消息刷新计时')
+    expect(html).not.toContain('额度重置后发送一条轻量消息刷新计时')
+    expect(html).not.toContain('已满额且未消耗的窗口不会触发')
     expect(html).not.toContain('提前提醒')
   })
 
-  it('associates each switch with a clickable native label', () => {
-    const { nodes } = renderDialog()
+  it('associates each wakeup switch with a clickable native label', () => {
+    const { nodes } = renderWakeup()
     for (const provider of ['antigravity', 'codex', 'claude']) {
       const input = inputs(nodes).find((node) => node.props.id === `automation-wakeup-switch-${provider}`)!
       const label = nodes.find((node) => node.type === 'label' && node.props.htmlFor === `automation-wakeup-switch-${provider}`)!
@@ -223,98 +282,131 @@ describe('automation settings dialog', () => {
       expect(input.props['aria-labelledby']).toBe(`automation-wakeup-${provider}`)
       expect(label.props.id).toBe(`automation-wakeup-${provider}`)
     }
-
-    const codex = inputs(nodes).find((node) => node.props.id === 'automation-codex-switch')!
-    const codexLabel = nodes.find((node) => node.type === 'label' && node.props.htmlFor === 'automation-codex-switch')!
-    expect(codex.props.role).toBe('switch')
-    expect(codexLabel.props.children).toBe('Codex 重置券即将过期时自动使用')
   })
 
-  it('lists enabled accounts as exclusion chips, excluding disabled accounts', () => {
-    const { nodes, html } = renderDialog()
-    const chips = inputs(nodes)
-      .filter((node) => node.props.type === 'checkbox' && !node.props.role)
-      .map((node) => node.props.checked)
+  it('nests enabled-account chips under an active provider and skips disabled accounts', () => {
+    const onSettings = vi.fn()
+    const { nodes, html } = renderWakeup({
+      settings: settingsFrom({ resetWakeup: { providers: { codex: true } } }),
+      onSettings
+    })
+    const chips = inputs(nodes).filter((node) => node.props.type === 'checkbox' && !node.props.role)
 
-    // Codex is the only wakeup provider enabled, so one chip per account section.
-    expect(chips).toEqual([true, true])
+    expect(chips).toHaveLength(1)
+    expect(chips[0].props.checked).toBe(true)
+    expect(html).toContain('参与账号')
     expect(html).toContain('codex@example.com')
     expect(html).not.toContain('disabled@example.com')
+    expect(html).not.toContain('agy@example.com')
+
+    chips[0].props.onChange({ currentTarget: { checked: false } })
+    expect((onSettings.mock.calls[0][0] as AutomationSettings).resetWakeup.excludedAccountIds).toContain('codex-1')
   })
 
-  it('shows the five lead times with 3 hours selected and cancels through the pending strip', () => {
+  it('shows the empty account hint for an active provider with no enabled accounts', () => {
+    const { html } = renderWakeup({
+      settings: settingsFrom({ resetWakeup: { providers: { antigravity: true } } }),
+      accounts: []
+    })
+    expect(html).toContain('暂无已启用账号')
+  })
+
+  it('persists a provider switch change immediately', () => {
+    const onSettings = vi.fn()
+    const { nodes } = renderWakeup({ onSettings })
+    const antigravity = inputs(nodes).find((node) => node.props['aria-labelledby'] === 'automation-wakeup-antigravity')!
+
+    antigravity.props.onChange({ currentTarget: { checked: true } })
+    expect(onSettings).toHaveBeenCalledTimes(1)
+    expect((onSettings.mock.calls[0][0] as AutomationSettings).resetWakeup.providers.antigravity).toBe(true)
+  })
+
+  it('keeps the pending redeem strip visible even when auto-redeem is off', () => {
     const onCancelAutoRedeem = vi.fn()
-    const { nodes, html } = renderDialog({ pendingCredits: [pending], onCancelAutoRedeem })
+    const { nodes, html } = renderRedeem({
+      settings: settingsFrom({ codexAutoRedeem: { enabled: false } }),
+      pendingCredits: [pending],
+      onCancelAutoRedeem
+    })
+    const switches = inputs(nodes).filter((node) => node.props.role === 'switch')
+
+    expect(switches).toHaveLength(1)
+    expect(switches[0].props.checked).toBe(false)
+    expect(html).toContain('Codex 重置券自动使用')
+    expect(html).toContain('待自动使用')
+    expect(html).not.toContain('提前提醒')
+
+    buttonByText(nodes, '取消本次')!.props.onClick()
+    expect(onCancelAutoRedeem).toHaveBeenCalledWith(pending)
+  })
+
+  it('shows five lead times, Codex account chips and the master switch when enabled', () => {
+    const onSettings = vi.fn()
+    const { nodes, html } = renderRedeem({ onSettings })
 
     expect(html).toContain('提前提醒')
     for (const label of ['30 分钟', '1 小时', '3 小时', '5 小时', '1 天']) expect(html).toContain(label)
+    expect(html).toContain('到期前 5 分钟自动使用，期间可随时取消')
+    expect(html).toContain('参与账号')
+    expect(html).toContain('codex@example.com')
+    expect(html).not.toContain('disabled@example.com')
 
     const radios = inputs(nodes).filter((node) => node.props.type === 'radio')
     expect(radios).toHaveLength(5)
     expect(radios.filter((node) => node.props.checked).map((node) => node.props.value)).toEqual([180])
 
-    expect(html).toContain('待自动使用')
-    expect(html).toMatch(/预计 \d{2}:\d{2} 自动使用/)
-    expect(html).not.toContain('立即使用')
+    const lead = inputs(nodes).find((node) => node.props.type === 'radio' && node.props.value === 60)!
+    lead.props.onChange()
+    expect((onSettings.mock.calls[0][0] as AutomationSettings).codexAutoRedeem.leadMinutes).toBe(60)
 
-    buttonByText(nodes, '取消本次')!.props.onClick()
-    expect(onCancelAutoRedeem).toHaveBeenCalledWith(pending)
+    const chips = inputs(nodes).filter((node) => node.props.type === 'checkbox' && !node.props.role)
+    expect(chips).toHaveLength(1)
+    chips[0].props.onChange({ currentTarget: { checked: false } })
+    expect((onSettings.mock.calls[1][0] as AutomationSettings).codexAutoRedeem.excludedAccountIds).toContain('codex-1')
+
+    const master = inputs(nodes).find((node) => node.props.role === 'switch')!
+    master.props.onChange({ currentTarget: { checked: false } })
+    expect((onSettings.mock.calls[2][0] as AutomationSettings).codexAutoRedeem.enabled).toBe(false)
   })
 
   it('renders up to 20 history rows with action and outcome labels, or an empty state', () => {
     const many: AutomationHistoryEntry[] = Array.from({ length: 22 }, (_, index) => ({
       ...history[0], id: `history-${index}`, timestamp: `2026-12-03T10:${String(index).padStart(2, '0')}:00.000Z`
     }))
-    const { nodes, html } = renderDialog({ history: many })
-    expect(html).toContain('最近执行记录')
+    const { nodes, html } = renderHistory({ history: many })
+
     expect(html).toContain('自动使用重置券')
     expect(html).toContain('成功')
     expect(html).toMatch(/\d{2}-\d{2} \d{2}:\d{2}/)
     expect(nodes.filter((node) => node.props.className === 'automation-status')).toHaveLength(20)
+    expect(html).not.toContain('最近执行记录')
 
-    const empty = renderDialog({ history: [] }).html
+    const empty = renderHistory({ history: [] }).html
     expect(empty).toContain('暂无执行记录')
   })
 
-  it('persists every switch, threshold and exclusion change immediately', () => {
-    const onSettings = vi.fn()
-    const { nodes } = renderDialog({ onSettings })
+  it('puts the pending redeem strip at the top of the history page', () => {
+    const onCancelAutoRedeem = vi.fn()
+    const { nodes, html } = renderHistory({ history, pendingCredits: [pending], onCancelAutoRedeem })
 
-    const antigravity = inputs(nodes).find((node) => node.props['aria-labelledby'] === 'automation-wakeup-antigravity')!
-    antigravity.props.onChange({ currentTarget: { checked: true } })
-    expect(onSettings).toHaveBeenCalledTimes(1)
-    expect((onSettings.mock.calls[0][0] as AutomationSettings).resetWakeup.providers.antigravity).toBe(true)
-
-    const lead = inputs(nodes).find((node) => node.props.type === 'radio' && node.props.value === 60)!
-    lead.props.onChange()
-    expect((onSettings.mock.calls[1][0] as AutomationSettings).codexAutoRedeem.leadMinutes).toBe(60)
-
-    const chips = inputs(nodes).filter((node) => node.props.type === 'checkbox' && !node.props.role)
-    chips[0].props.onChange({ currentTarget: { checked: false } })
-    expect((onSettings.mock.calls[2][0] as AutomationSettings).resetWakeup.excludedAccountIds).toContain('codex-1')
-    chips[1].props.onChange({ currentTarget: { checked: false } })
-    expect((onSettings.mock.calls[3][0] as AutomationSettings).codexAutoRedeem.excludedAccountIds).toContain('codex-1')
+    expect(html.indexOf('待自动使用')).toBeGreaterThan(-1)
+    expect(html.indexOf('待自动使用')).toBeLessThan(html.indexOf('自动使用重置券'))
+    buttonByText(nodes, '取消本次')!.props.onClick()
+    expect(onCancelAutoRedeem).toHaveBeenCalledWith(pending)
   })
-})
 
-describe('automation entry point', () => {
-  it('places 自动化设置 between 自定义模型价格 and 检查更新', () => {
-    const updates = {
-      state: null, disabled: false, run: vi.fn(), feedback: null, dismissFeedback: vi.fn()
-    } as unknown as UpdateControls
-    const html = renderToStaticMarkup(createElement(TopBar, {
-      hiddenProviders: [], range: '30d' as const, view: 'cost' as const, refreshing: false, maximized: false,
-      updates, accountsOpen: false, onHiddenProviders: vi.fn(), onRange: vi.fn(), onView: vi.fn(),
-      onRefresh: vi.fn(), onPrices: vi.fn(), onAccounts: vi.fn(), onAutomation: vi.fn(), onWindow: vi.fn()
-    }))
+  it('exposes pending credits while loading and routes every automation section', () => {
+    const loading = controller({ settings: null, pendingCredits: [pending] })
+    expect(loading.pendingCredits).toEqual([pending])
+    expect(renderPage('automation-redeem', loading)).toContain('正在读取自动化设置')
 
-    const prices = html.indexOf('自定义模型价格')
-    const automation = html.indexOf('自动化设置')
-    const update = html.indexOf('检查更新')
-    expect(prices).toBeGreaterThan(-1)
-    expect(automation).toBeGreaterThan(prices)
-    expect(update).toBeGreaterThan(automation)
-    expect(html).toMatch(/<button type="button" aria-haspopup="dialog">自动化设置<\/button>/)
+    expect(renderPage('automation-wakeup', controller())).toContain('Antigravity')
+    expect(renderPage('automation-redeem', controller())).toContain('Codex 重置券自动使用')
+    expect(renderPage('automation-history', controller())).toContain('暂无执行记录')
+
+    const failed = renderPage('automation-wakeup', controller({ settings: null, failed: true }))
+    expect(failed).toContain('无法读取自动化设置')
+    expect(failed).toContain('重试')
   })
 })
 

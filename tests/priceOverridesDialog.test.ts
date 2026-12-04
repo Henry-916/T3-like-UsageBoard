@@ -1,6 +1,6 @@
 import { isValidElement, type ReactElement, type ReactNode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { filterPricePresets, filterModelCandidates, parseRows, applyPresetToRow, PriceOverridesDialog } from '../src/renderer/components/PriceOverridesDialog'
+import { filterPricePresets, filterModelCandidates, parseRows, applyPresetToRow, PriceOverridesDialog, PriceOverridesPanel } from '../src/renderer/components/PriceOverridesDialog'
 import { UsageDialog } from '../src/renderer/components/UsageDialog'
 import type { PricePreset, PricingSettings } from '../src/shared/types'
 
@@ -32,6 +32,11 @@ vi.mock('react', async (importOriginal) => ({
   },
   useEffect: (effect: () => void, deps: readonly unknown[]) => queueEffect(effects, effect, deps),
   useLayoutEffect: (effect: () => void, deps: readonly unknown[]) => queueEffect(layoutEffects, effect, deps)
+}))
+// The settings page portals its fixed action bar into the host footer.
+vi.mock('react-dom', async (importOriginal) => ({
+  ...await importOriginal<typeof import('react-dom')>(),
+  createPortal: (children: ReactNode) => children
 }))
 
 let cursor = 0
@@ -135,10 +140,16 @@ const presets: PricePreset[] = Array.from({ length: 10 }, (_, index) => ({
   inputCostPerMillionTokens: 3, outputCostPerMillionTokens: 4
 }))
 
-function mockApi(presetResult: Promise<PricePreset[]>, settingsValue: PricingSettings = settings) {
+function mockApi(presetResult: Promise<PricePreset[]>, settingsValue: PricingSettings = settings,
+  savePricingSettings = vi.fn<(value: PricingSettings) => Promise<void>>(() => Promise.resolve())) {
   vi.stubGlobal('window', {
-    usageApi: { getPricingSettings: () => Promise.resolve(settingsValue), getPricePresets: () => presetResult }
+    usageApi: {
+      getPricingSettings: () => Promise.resolve(settingsValue),
+      getPricePresets: () => presetResult,
+      savePricingSettings
+    }
   })
+  return savePricingSettings
 }
 
 function openPicker(nodes: ReactElement<TestProps>[], anchor = {} as HTMLButtonElement) {
@@ -1305,5 +1316,247 @@ describe('PriceOverridesDialog model picker', () => {
     nodes.find(({ type, props }) => type === 'button' && props.children === '取消')!
       .props.onClick!({ currentTarget: {} as HTMLButtonElement })
     expect(onClose).toHaveBeenCalledOnce()
+  })
+})
+
+type PanelProps = Parameters<typeof PriceOverridesPanel>[0]
+
+// The embedded panel shares the standalone form; only its action bar is
+// portalled into the settings window's fixed footer.
+function renderPanel(commit?: (nodes: ReactElement<TestProps>[]) => void, props: Partial<PanelProps> = {}) {
+  cursor = 0
+  const nodes = elements(PriceOverridesPanel({
+    models: [], onSaved: vi.fn(), footerTarget: {} as HTMLElement, ...props
+  }))
+  commit?.(nodes)
+  layoutEffects.splice(0).forEach((effect) => effect())
+  effects.splice(0).forEach((effect) => effect())
+  return nodes
+}
+
+function footerButton(nodes: ReactElement<TestProps>[], label: string) {
+  return nodes.find(({ type, props }) => type === 'button' && props.children === label)!
+}
+
+function rateInput(nodes: ReactElement<TestProps>[], label = 'custom 输入单价') {
+  return nodes.find(({ props }) => props['aria-label'] === label)!
+}
+
+describe('PriceOverridesPanel inside the settings window', () => {
+  it('reports dirty and saving state to the host and resets edits to the saved baseline', async () => {
+    mockApi(Promise.resolve(presets))
+    const onStatusChange = vi.fn()
+    renderPanel(undefined, { onStatusChange })
+    await Promise.resolve()
+    let nodes = renderPanel(undefined, { onStatusChange })
+    expect(onStatusChange).toHaveBeenLastCalledWith({ changed: false, saving: false })
+    expect(footerButton(nodes, '重置改动').props.disabled).toBe(true)
+    expect(footerButton(nodes, '保存').props.disabled).toBe(true)
+
+    rateInput(nodes).props.onChange!({ target: { value: '5' } })
+    nodes = renderPanel(undefined, { onStatusChange })
+    expect(onStatusChange).toHaveBeenLastCalledWith({ changed: true, saving: false })
+    expect(footerButton(nodes, '重置改动').props.disabled).toBe(false)
+    expect(footerButton(nodes, '保存').props.disabled).toBe(false)
+
+    footerButton(nodes, '重置改动').props.onClick!({ currentTarget: {} as HTMLButtonElement })
+    nodes = renderPanel(undefined, { onStatusChange })
+    expect(rateInput(nodes).props.value).toBe('1')
+    expect(onStatusChange).toHaveBeenLastCalledWith({ changed: false, saving: false })
+    expect(nodes.some(({ props }) => props.className === 'price-panel-hint')).toBe(false)
+  })
+
+  it('saves without closing, reprices, refreshes the baseline, and shows a quiet hint', async () => {
+    const savePricingSettings = mockApi(Promise.resolve(presets))
+    const onSaved = vi.fn()
+    renderPanel(undefined, { onSaved })
+    await Promise.resolve()
+    let nodes = renderPanel(undefined, { onSaved })
+    rateInput(nodes).props.onChange!({ target: { value: '5' } })
+    nodes = renderPanel(undefined, { onSaved })
+    footerButton(nodes, '保存').props.onClick!({ currentTarget: {} as HTMLButtonElement })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(savePricingSettings).toHaveBeenCalledOnce()
+    expect(savePricingSettings.mock.calls[0]![0]).toEqual({
+      priceOverrides: { custom: { inputCostPerMillionTokens: 5, outputCostPerMillionTokens: 2 } }
+    })
+    expect(onSaved).toHaveBeenCalledOnce()
+
+    nodes = renderPanel(undefined, { onSaved })
+    expect(nodes.find(({ props }) => props.className === 'price-panel-hint')!.props.children).toBe('已保存')
+    expect(footerButton(nodes, '保存').props.disabled).toBe(true)
+    expect(rateInput(nodes).props.value).toBe('5')
+
+    // The saved values become the baseline the next 重置改动 returns to.
+    rateInput(nodes).props.onChange!({ target: { value: '7' } })
+    nodes = renderPanel(undefined, { onSaved })
+    footerButton(nodes, '重置改动').props.onClick!({ currentTarget: {} as HTMLButtonElement })
+    nodes = renderPanel(undefined, { onSaved })
+    expect(rateInput(nodes).props.value).toBe('5')
+  })
+
+  it('renders no action bar when the host footer is not mounted yet', async () => {
+    mockApi(Promise.resolve(presets))
+    renderPanel(undefined, { footerTarget: null })
+    await Promise.resolve()
+    const nodes = renderPanel(undefined, { footerTarget: null })
+    expect(nodes.some(({ props }) => props.className === 'price-panel-footer')).toBe(false)
+    expect(rateInput(nodes)).toBeDefined()
+  })
+
+  it('repositions the preset picker when the settings page scrolls', async () => {
+    mockApi(Promise.resolve(presets))
+    Object.assign(window, { innerWidth: 800, innerHeight: 600, addEventListener: vi.fn(), removeEventListener: vi.fn() })
+    renderPanel()
+    await Promise.resolve()
+    let anchorRect = { left: 604, right: 700, top: 40, bottom: 70 }
+    openPicker(renderPanel(), { getBoundingClientRect: () => anchorRect } as HTMLButtonElement)
+    const listStyle = { maxHeight: '' }
+    const panel = {
+      style: { width: '', maxHeight: '', left: '', top: '' },
+      matches: vi.fn(() => true),
+      showPopover: vi.fn(),
+      querySelector: () => ({ style: listStyle })
+    }
+    const scrollBox = { addEventListener: vi.fn(), removeEventListener: vi.fn() }
+    const body = { closest: vi.fn(() => scrollBox) }
+    renderPanel((nodes) => {
+      const menu = nodes.find(({ props }) => props.className === 'preset-picker-menu')!
+      Object.assign(menu.props.ref!, { current: panel })
+      const dialogBody = nodes.find(({ props }) => props.className === 'dialog-body price-dialog-body')!
+      Object.assign(dialogBody.props.ref!, { current: body })
+    })
+    expect(body.closest).toHaveBeenCalledWith('.settings-content')
+    const reposition = scrollBox.addEventListener.mock.calls.find(([type]) => type === 'scroll')?.[1]
+    expect(reposition).toBeDefined()
+    anchorRect = { left: 204, right: 300, top: 40, bottom: 70 }
+    reposition!()
+    expect(panel.style.left).toBe('8px')
+  })
+
+  it('lets Escape close the open picker before the settings window handles it', async () => {    mockApi(Promise.resolve(presets))
+    Object.assign(window, { innerWidth: 800, innerHeight: 600, addEventListener: vi.fn(), removeEventListener: vi.fn() })
+    renderPanel()
+    await Promise.resolve()
+    openPicker(renderPanel(), {
+      focus: vi.fn(),
+      getBoundingClientRect: () => ({ left: 604, right: 700, top: 40, bottom: 70 })
+    } as unknown as HTMLButtonElement)
+    let open = true
+    const menu = {
+      style: { width: '', maxHeight: '', left: '', top: '' },
+      matches: vi.fn(() => open), hidePopover: vi.fn(() => { open = false })
+    }
+    let nodes = renderPanel((list) => {
+      const presetMenu = list.find(({ props }) => props.className === 'preset-picker-menu')!
+      Object.assign(presetMenu.props.ref!, { current: menu })
+    })
+    const preventDefault = vi.fn()
+    const stopPropagation = vi.fn()
+    nodes.find(({ props }) => props.className === 'price-panel-form')!
+      .props.onKeyDownCapture!({ key: 'Escape', preventDefault, stopPropagation })
+    expect(preventDefault).toHaveBeenCalledOnce()
+    expect(stopPropagation).toHaveBeenCalledOnce()
+    expect(menu.hidePopover).toHaveBeenCalledOnce()
+    nodes = renderPanel()
+    expect(nodes.find(({ props }) => props.className === 'price-preset-trigger')!.props['aria-expanded'])
+      .toBe(false)
+
+    // With nothing open Escape belongs to the settings window again.
+    const hostEscape = vi.fn()
+    nodes.find(({ props }) => props.className === 'price-panel-form')!
+      .props.onKeyDownCapture!({ key: 'Escape', preventDefault: hostEscape, stopPropagation: vi.fn() })
+    expect(hostEscape).not.toHaveBeenCalled()
+  })
+
+  it('does not count an empty new row as a pending change until it is edited', async () => {
+    mockApi(Promise.resolve(presets))
+    const onStatusChange = vi.fn()
+    renderPanel(undefined, { onStatusChange })
+    await Promise.resolve()
+    let nodes = renderPanel(undefined, { onStatusChange })
+    addModelRow(nodes)
+    nodes = renderPanel(undefined, { onStatusChange })
+    expect(onStatusChange).toHaveBeenLastCalledWith({ changed: false, saving: false })
+    expect(footerButton(nodes, '保存').props.disabled).toBe(true)
+
+    rateInput(nodes, '新模型 输入单价').props.onChange!({ target: { value: '9' } })
+    nodes = renderPanel(undefined, { onStatusChange })
+    expect(onStatusChange).toHaveBeenLastCalledWith({ changed: true, saving: false })
+    expect(footerButton(nodes, '保存').props.disabled).toBe(false)
+  })
+
+  it('stays busy and keeps the change pending until reprice finishes', async () => {
+    mockApi(Promise.resolve(presets))
+    let finishReprice!: () => void
+    const onSaved = vi.fn(() => new Promise<void>((resolve) => { finishReprice = resolve }))
+    const onStatusChange = vi.fn()
+    renderPanel(undefined, { onSaved, onStatusChange })
+    await Promise.resolve()
+    let nodes = renderPanel(undefined, { onSaved, onStatusChange })
+    rateInput(nodes).props.onChange!({ target: { value: '5' } })
+    nodes = renderPanel(undefined, { onSaved, onStatusChange })
+    footerButton(nodes, '保存').props.onClick!({ currentTarget: {} as HTMLButtonElement })
+    await Promise.resolve()
+    nodes = renderPanel(undefined, { onSaved, onStatusChange })
+    expect(onStatusChange).toHaveBeenLastCalledWith({ changed: true, saving: true })
+    const saving = nodes.find(({ type, props }) => type === 'button' && props.className?.includes('primary-action'))!
+    expect(saving.props.children).toBe('正在保存…')
+    expect(saving.props.disabled).toBe(true)
+
+    // A second click while the reprice runs must not save twice.
+    saving.props.onClick!({ currentTarget: {} as HTMLButtonElement })
+    expect(onSaved).toHaveBeenCalledOnce()
+
+    finishReprice()
+    await Promise.resolve()
+    await Promise.resolve()
+    nodes = renderPanel(undefined, { onSaved, onStatusChange })
+    expect(onStatusChange).toHaveBeenLastCalledWith({ changed: false, saving: false })
+    expect(nodes.find(({ props }) => props.className === 'price-panel-hint')!.props.children).toBe('已保存')
+    expect(footerButton(nodes, '保存').props.disabled).toBe(true)
+  })
+
+  it('still reports saved settings when the reprice refresh fails', async () => {
+    mockApi(Promise.resolve(presets))
+    const onSaved = vi.fn(() => Promise.reject(new Error('refresh failed')))
+    renderPanel(undefined, { onSaved })
+    await Promise.resolve()
+    let nodes = renderPanel(undefined, { onSaved })
+    rateInput(nodes).props.onChange!({ target: { value: '5' } })
+    nodes = renderPanel(undefined, { onSaved })
+    footerButton(nodes, '保存').props.onClick!({ currentTarget: {} as HTMLButtonElement })
+    await Promise.resolve()
+    await Promise.resolve()
+    nodes = renderPanel(undefined, { onSaved })
+    expect(nodes.find(({ props }) => props.className === 'price-panel-hint')!.props.children).toBe('已保存')
+    expect(nodes.find(({ props }) => props.role === 'alert')!.props.children).toBe('价格已保存，费用刷新失败。')
+    expect(footerButton(nodes, '保存').props.disabled).toBe(true)
+  })
+
+  it('keeps the standalone dialog following its own scroll body', async () => {
+    mockApi(Promise.resolve(presets))
+    Object.assign(window, { innerWidth: 800, innerHeight: 600, addEventListener: vi.fn(), removeEventListener: vi.fn() })
+    render()
+    await Promise.resolve()
+    openPicker(render(), {
+      getBoundingClientRect: () => ({ left: 604, right: 700, top: 40, bottom: 70 })
+    } as HTMLButtonElement)
+    const panel = {
+      style: { width: '', maxHeight: '', left: '', top: '' },
+      matches: vi.fn(() => true),
+      showPopover: vi.fn(),
+      querySelector: () => ({ style: { maxHeight: '' } })
+    }
+    const body = { addEventListener: vi.fn(), removeEventListener: vi.fn(), closest: vi.fn(() => null) }
+    render((nodes) => {
+      const menu = nodes.find(({ props }) => props.className === 'preset-picker-menu')!
+      Object.assign(menu.props.ref!, { current: panel })
+      const dialogBody = nodes.find(({ props }) => props.className === 'dialog-body price-dialog-body')!
+      Object.assign(dialogBody.props.ref!, { current: body })
+    })
+    expect(body.closest).toHaveBeenCalledWith('.settings-content')
+    expect(body.addEventListener.mock.calls.some(([type]) => type === 'scroll')).toBe(true)
   })
 })

@@ -2,6 +2,7 @@ import { isValidElement, type ReactElement, type ReactNode } from 'react'
 import { describe, expect, it, vi } from 'vitest'
 import { AppModals, type AppModal } from '../src/renderer/AppModals'
 import { PriceOverridesDialog } from '../src/renderer/components/PriceOverridesDialog'
+import { SettingsDialog } from '../src/renderer/components/SettingsDialog'
 import { UsageModelDialog } from '../src/renderer/components/UsageModelDialog'
 import { UsagePeriodDialog } from '../src/renderer/components/UsagePeriodDialog'
 import { EMPTY_TOTALS, type UsageSummary } from '../src/shared/types'
@@ -38,7 +39,9 @@ function render(modal: AppModal | null, onModal = vi.fn(), reprice = vi.fn().moc
     modal, onModal, summary, query, metric: 'cost', hiddenProviders: new Set(),
     seenModels: [], unpricedModels: new Set(), windowModelTokens: new Map(),
     refreshPeriod: vi.fn().mockResolvedValue(undefined),
-    refreshProvider: vi.fn().mockResolvedValue(undefined), reprice
+    refreshProvider: vi.fn().mockResolvedValue(undefined), reprice,
+    onAccountsChanged: vi.fn(),
+    updates: { state: null, disabled: false, feedback: null, dismissFeedback: vi.fn(), run: vi.fn(async () => {}) }
   }))
   return { nodes, onModal, reprice }
 }
@@ -114,21 +117,14 @@ describe('app modal stack', () => {
     expect(onModal).toHaveBeenLastCalledWith(scopedModel)
   })
 
-  it('returns to the main view after closing or saving prices opened from the top bar', async () => {
-    const order: string[] = []
-    const onModal = vi.fn(() => { order.push('modal') })
-    const reprice = vi.fn(async () => { order.push('reprice') })
-    const { nodes } = render({ kind: 'prices' }, onModal, reprice)
-    const dialog = byType(nodes, PriceOverridesDialog)!
-    expect(dialog.props.stacked).toBe(false)
-    expect(nodes.slice(1).map(({ type }) => type)).toEqual([PriceOverridesDialog])
-
+  it.each(['accounts', 'about', 'prices'] as const)('opens settings at %s and changes its section in place', (section) => {
+    const { nodes, onModal, reprice } = render({ kind: 'settings', section })
+    const dialog = byType(nodes, SettingsDialog)!
+    expect(dialog.props).toMatchObject({ section, reprice })
+    expect(byType(nodes, PriceOverridesDialog)).toBeUndefined()
+    dialog.props.onSectionChange('automation-history')
+    expect(onModal).toHaveBeenLastCalledWith({ kind: 'settings', section: 'automation-history' })
     dialog.props.onClose()
-    expect(onModal).toHaveBeenCalledWith(null)
-
-    order.length = 0
-    await dialog.props.onSaved()
-    expect(order).toEqual(['reprice', 'modal'])
     expect(onModal).toHaveBeenLastCalledWith(null)
   })
 })
