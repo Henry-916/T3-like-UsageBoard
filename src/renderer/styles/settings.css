@@ -45,15 +45,19 @@
 }
 
 .settings-nav-group + .settings-nav-group {
-  margin-top: 14px;
+  margin-top: 8px;
+  padding-top: 10px;
+  border-top: 1px solid #1a1a1a;
 }
 
 .settings-nav-label {
   margin: 0;
   padding: 0 8px 4px;
-  color: var(--color-subtle);
+  color: #787881;
   font-size: 11px;
+  letter-spacing: 0.04em;
   line-height: 1.4;
+  user-select: none;
 }
 
 .settings-nav-item {
@@ -79,6 +83,10 @@
   background: #1b1b1b;
   color: var(--color-ink);
   font-weight: 500;
+}
+
+.settings-nav-item > svg {
+  flex: none;
 }
 
 .settings-nav-item:focus-visible {
@@ -133,6 +141,21 @@
 
 .settings-header .dialog-close {
   flex: none;
+  align-self: flex-start;
+}
+
+.settings-heading {
+  min-width: 0;
+}
+
+.settings-subtitle {
+  margin-top: 4px;
+  overflow: hidden;
+  color: var(--color-subtle);
+  font-size: 12px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .settings-content {

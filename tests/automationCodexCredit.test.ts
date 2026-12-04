@@ -4,6 +4,8 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AutomationSettings } from '../src/shared/automationTypes'
 import type { ConsumeResetCreditOutcome, LimitAccountReading, LimitsReport } from '../src/shared/limitsTypes'
+import { identityKey } from '../src/main/accounts/identities'
+import { createAutomationStateStore } from '../src/main/automation/stateStore'
 import { createAutomationService, type AutomationService } from '../src/main/automation/service'
 
 const T0 = Date.parse('2026-12-01T00:00:00.000Z')
@@ -479,5 +481,367 @@ describe('Codex reset-credit reminder and auto-redeem', () => {
       }
     })
     expect(Object.keys(store.get().creditStates)).toEqual(['live'])
+  })
+})
+
+// SPEC-015 §4.4: `leadMinutes: 0` never reminds, yet still redeems silently five minutes before
+// expiry. Every case below uses `@example.com` identities and a temporary state directory.
+describe('Codex reset-credit silent auto-redeem (leadMinutes: 0)', () => {
+  const silent = () => creditSettings({ leadMinutes: 0 })
+  const accountKey = identityKey('codex', 'email:user@example.com')
+
+  it('never reminds or writes a reminder record, and redeems five minutes before expiry', async () => {
+    const harness = await setup({ account: codexAccount(), settings: silent() })
+    harness.service.observe(report(codexAccount()))
+    await harness.service.idle()
+    expect(harness.showReminder).not.toHaveBeenCalled()
+    expect(harness.service.getSnapshot().pendingCredits).toEqual([])
+    expect(harness.service.getSnapshot().history).toEqual([])
+
+    await harness.clock.advance(34 * MINUTE)
+    await harness.service.idle()
+    expect(harness.consume).not.toHaveBeenCalled()
+
+    await harness.clock.advance(MINUTE)
+    await harness.service.idle()
+    expect(harness.consume).toHaveBeenCalledTimes(1)
+    expect(harness.consume).toHaveBeenCalledWith('codex-slot-1', 'credit-1')
+
+    const snapshot = harness.service.getSnapshot()
+    expect(snapshot.pendingCredits).toEqual([])
+    expect(snapshot.history.map(row => row.kind)).toEqual(['codex_credit_redeem'])
+    expect(snapshot.history[0]).toMatchObject({ outcome: 'ok' })
+    expect(harness.notify).toHaveBeenCalledWith(expect.objectContaining({ tone: 'success' }))
+    expect(harness.showReminder).not.toHaveBeenCalled()
+    const persisted = JSON.parse(await readFile(harness.stateFile, 'utf8')) as {
+      creditStates: Record<string, { status: string }>
+    }
+    expect(Object.values(persisted.creditStates)).toEqual([expect.objectContaining({ status: 'redeemed' })])
+  })
+
+  it('skips safely without a live refresh once the known ticket is already inside the margin', async () => {
+    const account = codexAccount({ expiresAt: T0 + 8_000 })
+    const harness = await setup({ account, settings: silent() })
+    harness.service.observe(report(account))
+    await harness.service.idle()
+    await harness.service.idle()
+
+    expect(harness.consume).not.toHaveBeenCalled()
+    expect(harness.refresh).not.toHaveBeenCalled()
+    expect(harness.showReminder).not.toHaveBeenCalled()
+    expect(harness.service.getSnapshot().pendingCredits).toEqual([])
+    expect(harness.service.getSnapshot().history[0]).toMatchObject({
+      kind: 'codex_credit_redeem', outcome: 'skipped', detail: '剩余时间不足，已安全跳过'
+    })
+  })
+
+  it('skips when the live recheck itself eats the remaining margin', async () => {
+    const harness = await setup({ account: codexAccount(), settings: silent() })
+    harness.service.observe(report(codexAccount()))
+    await harness.service.idle()
+    harness.setRefresh(async () => report(
+      codexAccount({ expiresAt: harness.clock.now() + 4_000 }), harness.clock.now()))
+
+    await harness.clock.advance(35 * MINUTE)
+    await harness.service.idle()
+
+    expect(harness.refresh).toHaveBeenCalledTimes(1)
+    expect(harness.consume).not.toHaveBeenCalled()
+    expect(harness.service.getSnapshot().history[0]).toMatchObject({
+      kind: 'codex_credit_redeem', outcome: 'skipped', detail: '剩余时间不足，已安全跳过'
+    })
+  })
+
+  it('skips when the refreshed ticket is already expired, and stays silent when it went stale', async () => {
+    const expired = await setup({ account: codexAccount(), settings: silent() })
+    expired.service.observe(report(codexAccount()))
+    await expired.service.idle()
+    expired.setRefresh(async () => report(
+      codexAccount({ expiresAt: T0 - 1_000 }), expired.clock.now()))
+    await expired.clock.advance(35 * MINUTE)
+    await expired.service.idle()
+    expect(expired.consume).not.toHaveBeenCalled()
+    expect(expired.service.getSnapshot().history[0]).toMatchObject({
+      kind: 'codex_credit_redeem', outcome: 'skipped', detail: '重置券已过期'
+    })
+
+    const stale = await setup({ account: codexAccount(), settings: silent() })
+    stale.service.observe(report(codexAccount()))
+    await stale.service.idle()
+    stale.setRefresh(async () => report(
+      { ...codexAccount(), stale: true }, stale.clock.now()))
+    await stale.clock.advance(35 * MINUTE)
+    await stale.service.idle()
+    expect(stale.consume).not.toHaveBeenCalled()
+    expect(stale.service.getSnapshot().history).toEqual([])
+    expect(stale.service.getSnapshot().pendingCredits).toEqual([])
+  })
+
+  it('skips with a redeem record but no reminder when every window is still empty', async () => {
+    const account = codexAccount({ usedPercent: 0 })
+    const harness = await setup({ account, settings: silent() })
+    harness.service.observe(report(account))
+    await harness.service.idle()
+    await harness.clock.advance(35 * MINUTE)
+    await harness.service.idle()
+
+    expect(harness.consume).not.toHaveBeenCalled()
+    expect(harness.showReminder).not.toHaveBeenCalled()
+    expect(harness.service.getSnapshot().history[0]).toMatchObject({
+      kind: 'codex_credit_redeem', outcome: 'skipped'
+    })
+  })
+
+  it('does not redeem before the revised expiry enters its five-minute window', async () => {
+    const account = codexAccount({ expiresAt: T0 + 3 * MINUTE })
+    const harness = await setup({
+      account,
+      settings: silent(),
+      // Every live recheck reports a renewed ticket: the silent window must move with it.
+      refresh: async () => report(codexAccount({ expiresAt: T0 + 30 * MINUTE }))
+    })
+    harness.service.observe(report(account))
+    await harness.service.idle()
+    expect(harness.consume).not.toHaveBeenCalled()
+
+    await harness.clock.advance(22 * MINUTE)
+    await harness.service.idle()
+    expect(harness.consume).not.toHaveBeenCalled()
+
+    await harness.clock.advance(3 * MINUTE)
+    await harness.service.idle()
+    expect(harness.consume).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a persisted reminder cancellable after switching to 无 and never consumes', async () => {
+    const harness = await setup({ account: codexAccount() })
+    await remind(harness)
+    const [pending] = harness.service.getSnapshot().pendingCredits
+
+    harness.setSettings(silent())
+    await harness.service.settingsChanged()
+    await harness.service.idle()
+    // SPEC-015 §4.4 allows the existing reminder to keep its original cancellable autoRedeemAt.
+    expect(harness.service.getSnapshot().pendingCredits).toHaveLength(1)
+
+    await harness.service.cancelAutoRedeem(pending.accountKey, pending.creditId)
+    await harness.clock.advance(25 * MINUTE)
+    await harness.service.idle()
+    expect(harness.consume).not.toHaveBeenCalled()
+  })
+
+  it('re-plans an unreminded ticket onto a reminder when the lead is restored', async () => {
+    const harness = await setup({ account: codexAccount(), settings: silent() })
+    harness.service.observe(report(codexAccount()))
+    await harness.service.idle()
+    expect(harness.showReminder).not.toHaveBeenCalled()
+
+    harness.setSettings(creditSettings({ leadMinutes: 180 }))
+    await harness.service.settingsChanged()
+    await harness.service.idle()
+
+    expect(harness.showReminder).toHaveBeenCalledTimes(1)
+    expect(harness.consume).not.toHaveBeenCalled()
+    const [pending] = harness.service.getSnapshot().pendingCredits
+    expect(pending).toMatchObject({
+      creditId: 'credit-1',
+      expiresAt: new Date(T0 + 40 * MINUTE).toISOString(),
+      autoRedeemAt: new Date(T0 + 35 * MINUTE).toISOString()
+    })
+  })
+
+  it('never dispatches when the user leaves 无 while the silent recheck is awaited', async () => {
+    const account = codexAccount({ expiresAt: T0 + 10 * MINUTE })
+    const harness = await setup({ account, settings: silent() })
+    harness.service.observe(report(account))
+    await harness.service.idle()
+
+    let release: ((value: LimitsReport) => void) | undefined
+    let hold = true
+    harness.setRefresh(() => hold
+      ? new Promise<LimitsReport>(resolve => { release = resolve })
+      : Promise.resolve(report(account, harness.clock.now())))
+
+    await harness.clock.advance(5 * MINUTE)
+    await flush()
+    expect(release).toBeDefined()
+
+    harness.setSettings(creditSettings())
+    await harness.service.settingsChanged()
+    expect(harness.consume).not.toHaveBeenCalled()
+
+    hold = false
+    release!(report(account, harness.clock.now()))
+    await harness.service.idle()
+
+    expect(harness.consume).not.toHaveBeenCalled()
+    expect(harness.showReminder).toHaveBeenCalled()
+    expect(harness.service.getSnapshot().pendingCredits).toHaveLength(1)
+    const persisted = JSON.parse(await readFile(harness.stateFile, 'utf8')) as {
+      creditStates: Record<string, { status: string }>
+    }
+    expect(Object.values(persisted.creditStates)).toEqual([expect.objectContaining({ status: 'reminded' })])
+  })
+
+  it('treats a rejection after a mode change as no decision, so the new plan still runs', async () => {
+    const account = codexAccount({ expiresAt: T0 + 10 * MINUTE })
+    const harness = await setup({ account, settings: silent() })
+    harness.service.observe(report(account))
+    await harness.service.idle()
+
+    let reject: ((error: Error) => void) | undefined
+    harness.setRefresh(() => new Promise<LimitsReport>((_resolve, fail) => { reject = fail }))
+    await harness.clock.advance(5 * MINUTE)
+    await flush()
+    expect(reject).toBeDefined()
+
+    harness.setSettings(creditSettings())
+    await harness.service.settingsChanged()
+    harness.setRefresh(async () => report(account, harness.clock.now()))
+    reject!(new Error('refresh failed'))
+    await harness.service.idle()
+
+    expect(harness.service.getSnapshot().history.every(row => row.outcome !== 'failed')).toBe(true)
+    expect(harness.showReminder).toHaveBeenCalled()
+    expect(harness.consume).not.toHaveBeenCalled()
+  })
+
+  it('ignores a guessed cancellation that was never shown and still redeems silently', async () => {
+    const harness = await setup({ account: codexAccount(), settings: silent() })
+    harness.service.observe(report(codexAccount()))
+    await harness.service.idle()
+
+    const snapshot = await harness.service.cancelAutoRedeem(accountKey, 'credit-1')
+    expect(snapshot.pendingCredits).toEqual([])
+    expect(snapshot.history).toEqual([])
+
+    await harness.clock.advance(35 * MINUTE)
+    await harness.service.idle()
+    expect(harness.consume).toHaveBeenCalledTimes(1)
+    expect(harness.service.getSnapshot().history.map(row => row.kind)).toEqual(['codex_credit_redeem'])
+  })
+
+  it('does not let a guessed cancellation take over the silent write-ahead marker', async () => {
+    let releaseConsume: ((value: ConsumeResetCreditOutcome) => void) | undefined
+    const account = codexAccount({ expiresAt: T0 + 6 * MINUTE })
+    const harness = await setup({
+      account,
+      settings: silent(),
+      consume: () => new Promise<ConsumeResetCreditOutcome>(resolve => { releaseConsume = resolve })
+    })
+    harness.service.observe(report(account))
+    await harness.service.idle()
+
+    await harness.clock.advance(MINUTE)
+    await vi.waitFor(() => { expect(releaseConsume).toBeDefined() })
+
+    await harness.service.cancelAutoRedeem(accountKey, 'credit-1')
+    releaseConsume!('reset')
+    await harness.service.idle()
+
+    expect(harness.consume).toHaveBeenCalledTimes(1)
+    const history = harness.service.getSnapshot().history
+    expect(history[0]).toMatchObject({ kind: 'codex_credit_redeem', outcome: 'ok' })
+    expect(history.some(row => row.kind === 'codex_credit_cancel')).toBe(false)
+  })
+
+  it('recovers a crashed silent marker as failed instead of replaying the redemption', async () => {
+    const dir = await stateDir()
+    const stateFile = join(dir, 'automation-state.json')
+    const seeded = createAutomationStateStore({ file: stateFile, now: () => T0 - 1_000 })
+    await seeded.commit({
+      wakeupCooldowns: {},
+      history: [],
+      creditStates: {
+        [`${accountKey}:credit-1`]: {
+          status: 'redeemed', detail: 'auto-redeem:submitted', accountId: accountKey,
+          displayName: 'u***@example.com', creditId: 'credit-1',
+          expiresAt: new Date(T0 + 30 * MINUTE).toISOString(),
+          autoRedeemAt: new Date(T0 + 25 * MINUTE).toISOString(),
+          updatedAt: T0 - 1_000
+        }
+      }
+    })
+
+    const harness = await setup({
+      account: codexAccount({ expiresAt: T0 + 30 * MINUTE }), settings: silent(), stateFile
+    })
+    harness.service.observe(report(codexAccount({ expiresAt: T0 + 30 * MINUTE })))
+    await harness.service.idle()
+    await harness.clock.advance(30 * MINUTE)
+    await harness.service.idle()
+
+    expect(harness.consume).not.toHaveBeenCalled()
+    expect(harness.service.getSnapshot().pendingCredits).toEqual([])
+    const persisted = JSON.parse(await readFile(stateFile, 'utf8')) as {
+      creditStates: Record<string, { status: string }>
+    }
+    expect(Object.values(persisted.creditStates)).toEqual([expect.objectContaining({ status: 'failed' })])
+  })
+
+  it('records a terminal skip when the write-ahead itself consumes the remaining margin', async () => {
+    // Re-import the service against a writer that holds only the irreversible marker write, so the
+    // wall clock can move between that write and the post-marker guard deterministically.
+    vi.resetModules()
+    let releaseMarker: (() => void) | undefined
+    vi.doMock('../src/main/jsonFile', async importOriginal => {
+      const actual = await importOriginal<typeof import('../src/main/jsonFile')>()
+      return {
+        ...actual,
+        writeJsonAtomic: (file: string, value: unknown) => {
+          if (JSON.stringify(value).includes('auto-redeem:submitted')) {
+            return new Promise<void>(resolve => { releaseMarker = resolve })
+          }
+          return actual.writeJsonAtomic(file, value)
+        }
+      }
+    })
+    try {
+      const { createAutomationService: createService } = await import('../src/main/automation/service')
+      const clock = createHarness()
+      const dir = await stateDir()
+      const stateFile = join(dir, 'automation-state.json')
+      const account = codexAccount()
+      const latest = report(account)
+      const consume = vi.fn(async () => 'reset' as const)
+      const service = createService({
+        stateFile,
+        getSettings: async () => silent(),
+        getReport: () => latest,
+        refresh: async () => latest,
+        exclusive: async operation => operation(),
+        wakeup: async () => undefined,
+        consumeCredit: consume,
+        now: clock.now,
+        timers: clock.timers,
+        delay: async () => undefined,
+        notify: vi.fn()
+      })
+      services.push(service)
+      await service.ready
+      service.observe(latest)
+      await service.idle()
+
+      await clock.advance(35 * MINUTE)
+      await vi.waitFor(() => { expect(releaseMarker).toBeDefined() })
+      // Two seconds before expiry: inside AUTO_REDEEM_MARGIN once the marker lands.
+      clock.setNow(Date.parse(account.resetCreditsExpiresAt!) - 2_000)
+      releaseMarker!()
+      await service.idle()
+
+      expect(consume).not.toHaveBeenCalled()
+      const snapshot = service.getSnapshot()
+      expect(snapshot.pendingCredits).toEqual([])
+      expect(snapshot.history[0]).toMatchObject({
+        kind: 'codex_credit_redeem', outcome: 'skipped', detail: '剩余时间不足，已安全跳过'
+      })
+      const persisted = JSON.parse(await readFile(stateFile, 'utf8')) as {
+        creditStates: Record<string, { status: string; detail?: string }>
+      }
+      expect(Object.values(persisted.creditStates)).toEqual([expect.objectContaining({ status: 'skipped' })])
+    } finally {
+      vi.doUnmock('../src/main/jsonFile')
+      vi.resetModules()
+    }
   })
 })

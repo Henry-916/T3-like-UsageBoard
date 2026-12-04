@@ -202,6 +202,11 @@ function toAccountView(account: LimitAccountReading): AutomationAccount {
   }
 }
 
+/** The fields a `leadMinutes: 0` outcome row needs when no reminder was ever persisted. */
+type CreditOutcomeSeed = Pick<
+  PersistedCreditState, 'accountId' | 'creditId' | 'displayName' | 'expiresAt' | 'autoRedeemAt'
+>
+
 export function createAutomationService(options: AutomationServiceOptions): AutomationService {
   const now = options.now ?? Date.now
   const timers = options.timers ?? defaultTimers
@@ -230,6 +235,12 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
   const retryEpisodes = new Map<string, number>()
   const cancelIntents = new Set<string>()
   const dispatchedCredits = new Set<string>()
+  /** Keys whose write-ahead marker was created by the silent (`leadMinutes: 0`) path. */
+  const silentMarkers = new Set<string>()
+  /** Guards a plan re-armed by a settings change while that key's evaluation is still in flight. */
+  let settingsVersion = 0
+  const runningCreditVersion = new Map<string, number>()
+  const rerunCredits = new Set<string>()
   let reportQueue: Promise<void> = Promise.resolve()
   let releaseStop: () => void = () => undefined
   const stoppedSignal = new Promise<void>(resolve => { releaseStop = resolve })
@@ -307,6 +318,11 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
   function creditEnabled(account: LimitAccountReading): boolean {
     return account.provider === 'codex' && settings.codexAutoRedeem.enabled === true
       && !excluded(settings.codexAutoRedeem.excludedAccountIds, account)
+  }
+
+  /** True while the active plan is the silent `leadMinutes: 0` mode (SPEC-015 §4.4). */
+  function silentCreditPlan(): boolean {
+    return settings.codexAutoRedeem.enabled === true && settings.codexAutoRedeem.leadMinutes === 0
   }
 
   function weeklySpent(account: LimitAccountReading, familyKey: string): boolean {
@@ -697,12 +713,23 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
   }
 
   function scheduleCreditCheck(key: string): void {
-    if (stopped || runningCredits.has(key)) return
+    if (stopped) return
+    if (runningCredits.has(key)) {
+      // A settings change can arm a plan that is already due while this key is still being
+      // evaluated; remember it so the only immediate opportunity is not silently dropped.
+      if (runningCreditVersion.get(key) !== settingsVersion) rerunCredits.add(key)
+      return
+    }
     const { accountKey } = parseCreditKey(key)
     runningCredits.add(key)
+    runningCreditVersion.set(key, settingsVersion)
     void serialize(accountKey, () => evaluateCredit(key))
       .catch(() => undefined)
-      .finally(() => runningCredits.delete(key))
+      .finally(() => {
+        runningCredits.delete(key)
+        runningCreditVersion.delete(key)
+        if (rerunCredits.delete(key)) scheduleCreditCheck(key)
+      })
   }
 
   async function reconcileCredits(report: LimitsReport, nowMs: number): Promise<void> {
@@ -733,9 +760,14 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
         armCreditCheck(key, Date.parse(state.autoRedeemAt))
         continue
       }
-      const remindAt = expiresAt - settings.codexAutoRedeem.leadMinutes * MINUTE
-      if (nowMs >= remindAt) scheduleCreditCheck(key)
-      else armCreditCheck(key, remindAt)
+      // SPEC-015 §4.4: `leadMinutes: 0` never creates a reminder; the ticket is first looked at
+      // `AUTO_REDEEM_LEAD` before expiry. A `reminded` row persisted under an earlier lead keeps
+      // its own cancellable `autoRedeemAt` (handled above) instead of being re-planned.
+      const checkAt = settings.codexAutoRedeem.leadMinutes === 0
+        ? expiresAt - AUTO_REDEEM_LEAD
+        : expiresAt - settings.codexAutoRedeem.leadMinutes * MINUTE
+      if (nowMs >= checkAt) scheduleCreditCheck(key)
+      else armCreditCheck(key, checkAt)
     }
 
     for (const [key, credit] of Object.entries(store.get().creditStates)) {
@@ -786,7 +818,12 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
         armCreditCheck(key, autoRedeemAt)
         return
       }
-      await redeemCredit(key)
+      await dispatchRedemption(key, false)
+      return
+    }
+    // SPEC-015 §4.4: with no lead the ticket is never reminded, only rechecked silently.
+    if (settings.codexAutoRedeem.leadMinutes === 0) {
+      await dispatchRedemption(key, true)
       return
     }
     await remindCredit(key)
@@ -803,11 +840,20 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
       account.provider === 'codex' && !account.stale && accountKeyFor(account) === accountKey)
   }
 
+  /** Re-plan against the newest settled report after a marker rollback dropped the plan. */
+  function requeueCreditReconcile(): void {
+    if (stopped || !latestSettled) return
+    void enqueueProcess(latestSettled)
+  }
+
   async function remindCredit(key: string): Promise<void> {
     const { accountKey, creditId } = parseCreditKey(key)
     let report: LimitsReport
     try { report = await refreshForDecision() } catch { return }
     if (stopped) return
+    // The user may have picked 「无」 while this probe was in flight: the reconcile pass that
+    // accompanied the toggle owns the silent plan from here, so never surface a reminder.
+    if (settings.codexAutoRedeem.leadMinutes === 0) return
     const account = liveCreditAccount(report, accountKey)
     if (!account || !creditEnabled(account)) return
     if (typeof account.resetCredits !== 'number' || account.resetCredits <= 0) return
@@ -863,61 +909,179 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
     armCreditCheck(key, autoRedeemAt)
   }
 
-  async function redeemCredit(key: string): Promise<void> {
+  /**
+   * The single redemption path (SPEC-014 §3.1, SPEC-015 §4.4): live recheck, write-ahead crash
+   * marker, the irreversible `consumeResetCredit` call, history and notification.
+   *
+   * `silent` (`leadMinutes: 0`) never had a reminder, so its row is created immediately before
+   * dispatch and deleted again if the process aborts before anything was submitted. A departed
+   * reminder is restored to `reminded` instead, exactly as before.
+   */
+  async function dispatchRedemption(key: string, silent: boolean): Promise<void> {
     const { accountKey, creditId } = parseCreditKey(key)
-    const before = store.get().creditStates[key]
-    if (!before || before.status !== 'reminded') return
+    const seedFor = (account: LimitAccountReading, expiresAt: number): CreditOutcomeSeed => ({
+      accountId: accountKey,
+      creditId,
+      displayName: maskAccountName(account.displayName),
+      expiresAt: iso(expiresAt),
+      autoRedeemAt: iso(expiresAt - AUTO_REDEEM_LEAD)
+    })
+
     await exclusive(async () => {
-      const gateway = store.get().creditStates[key]
-      if (!gateway || gateway.status !== 'reminded') return
+      if (stopped) return
+      if (silent) {
+        // A durable decision (reminder, cancellation or outcome) owns the ticket from here on.
+        if (store.get().creditStates[key] || !silentCreditPlan()) return
+      } else {
+        const gateway = store.get().creditStates[key]
+        if (!gateway || gateway.status !== 'reminded') return
+        if (cancelIntents.has(key)) return
+      }
+
+      let silentSeed: CreditOutcomeSeed | undefined
+      if (silent) {
+        const known = liveAccounts.get(accountKey)
+        // A stale/disabled/excluded reading must not settle the ticket: leave it unplanned so a
+        // later fresh report decides again.
+        if (!known || known.stale || !creditEnabled(known) || known.nextResetCreditId !== creditId) return
+        const knownExpires = Date.parse(known.resetCreditsExpiresAt ?? '')
+        if (!Number.isFinite(knownExpires) || knownExpires <= now()) return
+        // Never start before the five-minute window (clock skew or a replayed plan).
+        if (now() < knownExpires - AUTO_REDEEM_LEAD) {
+          armCreditCheck(key, knownExpires - AUTO_REDEEM_LEAD)
+          return
+        }
+        // Cheap margin guard: a doomed redemption is skipped without spending a refresh.
+        if (knownExpires - now() < AUTO_REDEEM_MARGIN) {
+          await finalizeCredit(key, 'skipped', '剩余时间不足，已安全跳过', 'skipped', 'codex_credit_redeem',
+            seedFor(known, knownExpires))
+          return
+        }
+        silentSeed = seedFor(known, knownExpires)
+      }
 
       let report: LimitsReport
       try { report = await refreshForDecision() } catch (error) {
-        if (cancelIntents.has(key) || stopped) return
-        await finalizeCredit(key, 'failed', safeFailureSummary(error, '实时复检失败'), 'failed', 'codex_credit_redeem')
+        if (stopped) return
+        // The plan changed while refreshing: a terminal failure here would block the new plan.
+        if (silent ? !silentCreditPlan() : settings.codexAutoRedeem.leadMinutes === 0) return
+        if (!silent && cancelIntents.has(key)) return
+        const detail = safeFailureSummary(error, '实时复检失败')
+        if (silent) {
+          if (!silentSeed) return
+          await finalizeCredit(key, 'failed', detail, 'failed', 'codex_credit_redeem', silentSeed)
+        } else {
+          await finalizeCredit(key, 'failed', detail, 'failed', 'codex_credit_redeem')
+        }
         options.notify?.({ title: 'Codex 重置券自动使用失败', body: '实时复检失败，已停止自动使用。', tone: 'failure' })
         return
       }
       if (stopped) return
 
-      // Cancellation may have landed while the refresh above was in flight.
-      const stillReminded = store.get().creditStates[key]
-      if (!stillReminded || stillReminded.status !== 'reminded') return
-      if (cancelIntents.has(key)) return
+      // Every await above is a cancellation/settings/quit boundary.
+      if (silent) {
+        if (store.get().creditStates[key] || !silentCreditPlan()) return
+      } else {
+        const stillReminded = store.get().creditStates[key]
+        if (!stillReminded || stillReminded.status !== 'reminded') return
+        if (cancelIntents.has(key)) return
+      }
 
       const account = liveCreditAccount(report, accountKey)
       if (!account || !creditEnabled(account)) return
-      const expiresAt = Date.parse(account?.resetCreditsExpiresAt ?? '')
-      const usable = !!account
-        && (account.resetCredits ?? 0) > 0
-        && account.nextResetCreditId === creditId
-        && Number.isFinite(expiresAt) && expiresAt > now()
-        && account.windows.some(window => window.usedPercent > 0)
-      if (!usable) {
-        await finalizeCredit(key, 'skipped', '实时复检未发现可重置额度', 'skipped', 'codex_credit_redeem')
+      const expiresAt = Date.parse(account.resetCreditsExpiresAt ?? '')
+      const hasUsage = account.windows.some(window => window.usedPercent > 0)
+      if (silent) {
+        if (account.nextResetCreditId !== creditId) return
+        if (typeof account.resetCredits !== 'number' || !Number.isFinite(expiresAt)) return
+        const seed = seedFor(account, expiresAt)
+        if (account.resetCredits <= 0) {
+          await finalizeCredit(key, 'skipped', '已无可用重置券', 'skipped', 'codex_credit_redeem', seed)
+          return
+        }
+        if (expiresAt <= now()) {
+          await finalizeCredit(key, 'skipped', '重置券已过期', 'skipped', 'codex_credit_redeem', seed)
+          return
+        }
+        // Post-refresh margin: the refresh itself may have eaten the remaining time.
+        if (expiresAt - now() < AUTO_REDEEM_MARGIN) {
+          await finalizeCredit(key, 'skipped', '剩余时间不足，已安全跳过', 'skipped', 'codex_credit_redeem', seed)
+          return
+        }
+        if (now() < expiresAt - AUTO_REDEEM_LEAD) {
+          armCreditCheck(key, expiresAt - AUTO_REDEEM_LEAD)
+          return
+        }
+        if (!hasUsage) {
+          await finalizeCredit(key, 'skipped', '实时复检未发现可重置额度', 'skipped', 'codex_credit_redeem', seed)
+          return
+        }
+        silentSeed = seed
+      } else {
+        const usable = (account.resetCredits ?? 0) > 0
+          && account.nextResetCreditId === creditId
+          && Number.isFinite(expiresAt) && expiresAt > now()
+          && hasUsage
+        if (!usable) {
+          await finalizeCredit(key, 'skipped', '实时复检未发现可重置额度', 'skipped', 'codex_credit_redeem')
+          return
+        }
+      }
+
+      if (!options.consumeCredit) {
+        await finalizeCredit(key, 'failed', '未配置重置券核销通道', 'failed', 'codex_credit_redeem',
+          silent ? silentSeed : undefined)
         return
       }
 
       // Write ahead: an irreversible network/CLI redemption must never be replayed from a crash.
-      await store.update(draft => {
-        const row = draft.creditStates[key]
-        if (!row || row.status !== 'reminded') return
-        row.status = 'redeemed'
-        row.detail = PENDING_REDEEM_DETAIL
-        row.updatedAt = now()
-      })
+      if (silent) {
+        const seed = silentSeed
+        if (!seed) return
+        silentMarkers.add(key)
+        try {
+          await store.update(draft => {
+            if (draft.creditStates[key]) return
+            draft.creditStates[key] = {
+              ...seed, status: 'redeemed', updatedAt: now(), detail: PENDING_REDEEM_DETAIL
+            }
+          })
+        } catch {
+          // The marker never became durable: dispatching now could be replayed after a crash.
+          silentMarkers.delete(key)
+          return
+        }
+      } else {
+        await store.update(draft => {
+          const row = draft.creditStates[key]
+          if (!row || row.status !== 'reminded') return
+          row.status = 'redeemed'
+          row.detail = PENDING_REDEEM_DETAIL
+          row.updatedAt = now()
+        })
+      }
       const written = store.get().creditStates[key]
-      if (!written || written.status !== 'redeemed' || written.detail !== PENDING_REDEEM_DETAIL) return
+      if (!written || written.status !== 'redeemed' || written.detail !== PENDING_REDEEM_DETAIL) {
+        silentMarkers.delete(key)
+        return
+      }
 
       // Every await above is a cancellation/settings/quit boundary. Recheck before dispatch.
       if (stopped) {
-        await restorePendingCredit(key)
+        await releasePendingRedemption(key, silent)
         return
       }
-      if (cancelIntents.has(key)) return
+      if (!silent && cancelIntents.has(key)) return
+      if (silent && !silentCreditPlan()) {
+        await releasePendingRedemption(key, true)
+        // `settingsChanged` reconciled against the temporary terminal marker, so nothing re-armed
+        // this key. Re-plan the newest report; the settings-version guard keeps it to one rerun.
+        requeueCreditReconcile()
+        return
+      }
       const launch = liveAccounts.get(accountKey)
       if (!launch || launch.stale || !creditEnabled(launch)) {
-        await restorePendingCredit(key)
+        await releasePendingRedemption(key, silent)
         return
       }
       const launchExpires = Date.parse(launch.resetCreditsExpiresAt ?? '')
@@ -925,15 +1089,26 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
         || (launch.resetCredits ?? 0) <= 0
         || !Number.isFinite(launchExpires) || launchExpires <= now()
         || !launch.windows.some(window => window.usedPercent > 0)) {
-        await finalizeCredit(key, 'skipped', '实时复检未发现可重置额度', 'skipped', 'codex_credit_redeem')
+        await finalizeCredit(key, 'skipped', '实时复检未发现可重置额度', 'skipped', 'codex_credit_redeem',
+          silent ? silentSeed : undefined)
         return
       }
-      if (!options.consumeCredit) {
-        await finalizeCredit(key, 'failed', '未配置重置券核销通道', 'failed', 'codex_credit_redeem')
-        return
+      if (silent) {
+        // The marker write is another await: a revised ticket must not be consumed early…
+        if (now() < launchExpires - AUTO_REDEEM_LEAD) {
+          await releasePendingRedemption(key, true)
+          armCreditCheck(key, launchExpires - AUTO_REDEEM_LEAD)
+          return
+        }
+        // …and never with less than the safety margin left (SPEC-015 §4.4: skip **and** record).
+        if (launchExpires - now() < AUTO_REDEEM_MARGIN) {
+          await finalizeCredit(key, 'skipped', '剩余时间不足，已安全跳过', 'skipped', 'codex_credit_redeem',
+            silentSeed)
+          return
+        }
       }
       if (stopped) {
-        await restorePendingCredit(key)
+        await releasePendingRedemption(key, silent)
         return
       }
 
@@ -958,6 +1133,7 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
         options.notify?.({ title: 'Codex 重置券自动使用失败', body: `${displayName} · ${detail}`, tone: 'failure' })
       } finally {
         dispatchedCredits.delete(key)
+        silentMarkers.delete(key)
       }
     })
   }
@@ -967,23 +1143,33 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
     status: PersistedCreditState['status'],
     detail: string | undefined,
     outcome: AutomationHistoryEntry['outcome'],
-    kind: AutomationHistoryEntry['kind']
+    kind: AutomationHistoryEntry['kind'],
+    /** Row template for outcomes that never had a reminder (`leadMinutes: 0`). */
+    seed?: CreditOutcomeSeed
   ): Promise<void> {
     clearTimer(`credit:${key}`)
+    silentMarkers.delete(key)
     const { accountKey } = parseCreditKey(key)
     let displayName = '账号'
     await store.update(draft => {
-      const credit = draft.creditStates[key]
-      if (!credit) return
-      // A user cancellation always wins; a terminal result is never rewritten by a late callback.
-      if (credit.status === 'cancelled' && status !== 'cancelled') return
-      if (status !== 'cancelled' && isTerminal(credit.status)
-        && !(credit.status === 'redeemed' && credit.detail === PENDING_REDEEM_DETAIL)) return
-      credit.status = status
-      credit.updatedAt = now()
-      if (detail === undefined) delete credit.detail
-      else credit.detail = detail
-      displayName = credit.displayName
+      const existing = draft.creditStates[key]
+      if (!existing && !seed) return
+      if (existing) {
+        // A user cancellation always wins; a terminal result is never rewritten by a late callback.
+        if (existing.status === 'cancelled' && status !== 'cancelled') return
+        if (status !== 'cancelled' && isTerminal(existing.status)
+          && !(existing.status === 'redeemed' && existing.detail === PENDING_REDEEM_DETAIL)) return
+        existing.status = status
+        existing.updatedAt = now()
+        if (detail === undefined) delete existing.detail
+        else existing.detail = detail
+        displayName = existing.displayName
+      } else if (seed) {
+        draft.creditStates[key] = {
+          ...seed, status, updatedAt: now(), ...(detail === undefined ? {} : { detail })
+        }
+        displayName = seed.displayName
+      }
       addHistory(draft, {
         kind, provider: 'codex', displayName,
         targetLabel: 'Codex 重置券', outcome, ...(detail ? { detail } : {})
@@ -1002,17 +1188,39 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
     })
   }
 
+  /** Undo a write-ahead marker that never reached the consumer: nothing irreversible happened. */
+  async function releasePendingRedemption(key: string, silent: boolean): Promise<void> {
+    silentMarkers.delete(key)
+    if (!silent) {
+      await restorePendingCredit(key)
+      return
+    }
+    // A silent marker has no reminder to fall back to: drop it so a later report re-plans, and
+    // never let it surface as (or turn into) a `reminded` row the user never saw.
+    await store.update(draft => {
+      const credit = draft.creditStates[key]
+      if (!credit || credit.status !== 'redeemed' || credit.detail !== PENDING_REDEEM_DETAIL) return
+      delete draft.creditStates[key]
+    })
+  }
+
   async function cancelAutoRedeem(accountKey: string, creditId: string): Promise<AutomationSnapshot> {
     const key = creditKey(accountKey, creditId)
+    const row = store.get().creditStates[key]
+    // SPEC-015 §4.4: only a reminder the user actually saw is cancellable. A `leadMinutes: 0`
+    // ticket is never surfaced, so a guessed key must not poison its plan or write a record.
+    const cancellable = row?.status === 'reminded'
+      || (row?.status === 'redeemed' && row.detail === PENDING_REDEEM_DETAIL && !silentMarkers.has(key))
+    if (!cancellable) return buildSnapshot()
     // Synchronous intent: a redemption still awaiting its write-ahead must see this before dispatch.
     cancelIntents.add(key)
     await store.update(draft => {
       const credit = draft.creditStates[key]
       if (!credit || dispatchedCredits.has(key)) return
       if (credit.status === 'cancelled') return
-      const cancellable = credit.status === 'reminded'
+      const pending = credit.status === 'reminded'
         || (credit.status === 'redeemed' && credit.detail === PENDING_REDEEM_DETAIL)
-      if (!cancellable) return
+      if (!pending) return
       credit.status = 'cancelled'
       credit.updatedAt = now()
       credit.detail = '用户取消本次自动使用'
@@ -1069,6 +1277,7 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
       releaseStop()
       retryEpisodes.clear()
       cancelIntents.clear()
+      rerunCredits.clear()
       for (const key of [...timerHandles.keys()]) clearTimer(key)
       await ready.catch(() => undefined)
       await reportQueue.catch(() => undefined)
@@ -1090,6 +1299,7 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
     async settingsChanged(next?: AutomationSettings): Promise<void> {
       settingsTouched = true
       settings = next ? cloneSettings(next) : await loadSettings()
+      settingsVersion += 1
       // Hide disabled/excluded reminders immediately, before any probe work.
       emit()
       clearTimer('reset-refresh')

@@ -1,4 +1,4 @@
-import { LoaderCircle } from 'lucide-react'
+import { History, Info, LoaderCircle, Tag, Ticket, Users, Zap } from 'lucide-react'
 import { isValidElement, type ReactElement, type ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SettingsDialog, type SettingsSection } from '../src/renderer/components/SettingsDialog'
@@ -94,10 +94,14 @@ describe('SettingsDialog navigation and leave protection', () => {
   it('groups six pages and updates the detail and aria-current after navigation', () => {
     const { render } = mount('accounts')
     const first = render()
-    expect(first.nav.map((button) => button.props.children[0])).toEqual([
+    expect(first.nav.map((button) => button.props.children[1])).toEqual([
       '账号', '模型价格', '自动唤醒', '重置券自动使用', '执行记录', '关于与更新'
     ])
-    expect(first.groups.map((element) => element.props.children)).toEqual(['自动化', '系统'])
+    expect(first.groups.map((element) => element.props.children)).toEqual(['通用', '自动化', '系统'])
+    expect(first.nav.map((button) => button.props.children[0].type)).toEqual([Users, Tag, Zap, Ticket, History, Info])
+    for (const button of first.nav) {
+      expect(button.props.children[0].props).toMatchObject({ size: 14, strokeWidth: 1.6, 'aria-hidden': 'true' })
+    }
     expect(first.button('账号').props['aria-current']).toBe('page')
     first.button('执行记录').props.onClick()
     const next = render()
@@ -105,6 +109,19 @@ describe('SettingsDialog navigation and leave protection', () => {
     expect(next.button('执行记录').props['aria-current']).toBe('page')
     expect(next.byType('h3').props.children).toBe('执行记录')
     expect(next.byType(AutomationSettingsPage).props.section).toBe('automation-history')
+  })
+
+  it('shows the short wakeup subtitle directly after its heading and only on that page', () => {
+    const { render } = mount('automation-wakeup')
+    const header = elements(render().byType('header'))
+    const heading = header.find((node) => node.props.className === 'settings-heading')!
+    expect(heading.props.children[0].type).toBe('h3')
+    expect(heading.props.children[1]).toMatchObject({
+      type: 'p',
+      props: { className: 'settings-subtitle', children: '额度重置后自动发一条短消息，开启新一轮倒计时' }
+    })
+    render().button('重置券自动使用').props.onClick()
+    expect(elements(render().byType('header')).some((node) => node.props.className === 'settings-subtitle')).toBe(false)
   })
 
   it('moves focus without selecting a section using ArrowUp / ArrowDown / Home / End', () => {
@@ -185,7 +202,7 @@ describe('SettingsDialog navigation and leave protection', () => {
   })
 
   it('opens release notes as a new layer and leaves About selected after closing it', () => {
-    const { render, onClose, onSectionChange } = mount('about')
+    const { render, onClose, onSectionChange, dismissFeedback } = mount('about')
     // Render the hook-free About page to drive its actual button.
     const about = render().byType('h3')
     expect(about.props.children).toBe('关于与更新')
@@ -199,6 +216,7 @@ describe('SettingsDialog navigation and leave protection', () => {
     expect(render().button('关于与更新').props['aria-current']).toBe('page')
     expect(onClose).not.toHaveBeenCalled()
     expect(onSectionChange).not.toHaveBeenCalled()
+    expect(dismissFeedback).not.toHaveBeenCalled()
     escape(render())
     expect(onClose).toHaveBeenCalledOnce()
   })

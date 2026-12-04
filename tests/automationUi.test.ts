@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { createElement, isValidElement, type ReactElement, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -9,6 +10,9 @@ import {
   AutomationHistoryView, AutomationRedeemView, AutomationSettingsPage, AutomationWakeupView,
   type AutomationSettingsController
 } from '../src/renderer/components/AutomationSettings'
+import {
+  cancelExampleCredit, exampleAutomationFeed
+} from '../src/renderer/components/AutomationHistoryPreview'
 import { CreditReminderView } from '../src/renderer/components/CreditReminderPanel'
 import {
   createCreditReminderWindow, creditReminderMaxHeight, creditReminderWidth
@@ -294,7 +298,10 @@ describe('automation settings pages', () => {
 
     expect(chips).toHaveLength(1)
     expect(chips[0].props.checked).toBe(true)
-    expect(html).toContain('参与账号')
+    const legend = nodes.find((node) => node.type === 'legend')!
+    expect(legend.props.className).toBe('sr-only')
+    expect(legend.props.children).toBe('参与账号')
+    expect(html).toContain('<legend class="sr-only">参与账号</legend>')
     expect(html).toContain('codex@example.com')
     expect(html).not.toContain('disabled@example.com')
     expect(html).not.toContain('agy@example.com')
@@ -340,19 +347,21 @@ describe('automation settings pages', () => {
     expect(onCancelAutoRedeem).toHaveBeenCalledWith(pending)
   })
 
-  it('shows five lead times, Codex account chips and the master switch when enabled', () => {
+  it('shows six lead times, Codex account chips and the master switch when enabled', () => {
     const onSettings = vi.fn()
     const { nodes, html } = renderRedeem({ onSettings })
 
     expect(html).toContain('提前提醒')
-    for (const label of ['30 分钟', '1 小时', '3 小时', '5 小时', '1 天']) expect(html).toContain(label)
-    expect(html).toContain('到期前 5 分钟自动使用，期间可随时取消')
-    expect(html).toContain('参与账号')
+    for (const label of ['无', '30 分钟', '1 小时', '3 小时', '5 小时', '1 天']) expect(html).toContain(label)
+    expect(html).toContain('重置券到期前 5 分钟自动使用')
+    expect(html).not.toContain('到期前 5 分钟自动使用，期间可随时取消')
+    const legend = nodes.find((node) => node.type === 'legend' && node.props.children === '参与账号')!
+    expect(legend.props.className).toBe('sr-only')
     expect(html).toContain('codex@example.com')
     expect(html).not.toContain('disabled@example.com')
 
     const radios = inputs(nodes).filter((node) => node.props.type === 'radio')
-    expect(radios).toHaveLength(5)
+    expect(radios).toHaveLength(6)
     expect(radios.filter((node) => node.props.checked).map((node) => node.props.value)).toEqual([180])
 
     const lead = inputs(nodes).find((node) => node.props.type === 'radio' && node.props.value === 60)!
@@ -367,6 +376,25 @@ describe('automation settings pages', () => {
     const master = inputs(nodes).find((node) => node.props.role === 'switch')!
     master.props.onChange({ currentTarget: { checked: false } })
     expect((onSettings.mock.calls[2][0] as AutomationSettings).codexAutoRedeem.enabled).toBe(false)
+  })
+
+  it('offers a quiet no-reminder lead option and saves it like any other', () => {
+    const onSettings = vi.fn()
+    const { nodes, html } = renderRedeem({ onSettings })
+    const radios = inputs(nodes).filter((node) => node.props.type === 'radio')
+
+    expect(html).toContain('无')
+    expect(radios).toHaveLength(6)
+    expect(radios.filter((node) => node.props.checked).map((node) => node.props.value)).toEqual([180])
+
+    radios.find((node) => node.props.value === 0)!.props.onChange()
+    expect((onSettings.mock.calls[0][0] as AutomationSettings).codexAutoRedeem.leadMinutes).toBe(0)
+
+    const stored = renderRedeem({
+      settings: settingsFrom({ codexAutoRedeem: { enabled: true, leadMinutes: 0 } })
+    })
+    const selected = inputs(stored.nodes).filter((node) => node.props.type === 'radio' && node.props.checked)
+    expect(selected.map((node) => node.props.value)).toEqual([0])
   })
 
   it('renders up to 20 history rows with action and outcome labels, or an empty state', () => {
@@ -407,6 +435,52 @@ describe('automation settings pages', () => {
     const failed = renderPage('automation-wakeup', controller({ settings: null, failed: true }))
     expect(failed).toContain('无法读取自动化设置')
     expect(failed).toContain('重试')
+  })
+})
+
+describe('automation history example preview (DEV only)', () => {
+  it('offers the toggle on the history page, including the failed snapshot state', () => {
+    expect(renderPage('automation-history', controller())).toContain('预览示例')
+    expect(renderPage('automation-history', controller({ settings: null, failed: true }))).toContain('预览示例')
+    expect(renderPage('automation-wakeup', controller())).not.toContain('预览示例')
+    expect(renderPage('automation-redeem', controller())).not.toContain('预览示例')
+  })
+
+  it('ships one pending credit and six runs covering every action and outcome', () => {
+    const feed = exampleAutomationFeed(Date.parse('2026-12-04T09:00:00.000Z'))
+
+    expect(feed.pending).toHaveLength(1)
+    expect(feed.history).toHaveLength(6)
+    expect(new Set(feed.history.map((entry) => entry.kind))).toEqual(
+      new Set(['wakeup', 'codex_credit_remind', 'codex_credit_redeem', 'codex_credit_cancel'])
+    )
+    expect(new Set(feed.history.map((entry) => entry.outcome))).toEqual(
+      new Set(['ok', 'skipped', 'cancelled', 'failed'])
+    )
+    for (const entry of [...feed.history, ...feed.pending]) expect(entry.displayName).toMatch(/@example\.com$/)
+  })
+
+  it('cancels an example credit locally without touching the original feed', () => {
+    const feed = exampleAutomationFeed(Date.parse('2026-12-04T09:00:00.000Z'))
+    const next = cancelExampleCredit(feed, feed.pending[0], Date.parse('2026-12-04T09:01:00.000Z'))
+
+    expect(next.pending).toEqual([])
+    expect(next.history).toHaveLength(7)
+    expect(next.history[0]).toMatchObject({
+      kind: 'codex_credit_cancel', outcome: 'cancelled', displayName: 'preview@example.com'
+    })
+    expect(feed.pending).toHaveLength(1)
+    expect(feed.history).toHaveLength(6)
+
+    // A second click on the same strip is a no-op rather than a duplicate row.
+    const repeated = cancelExampleCredit(next, feed.pending[0], Date.parse('2026-12-04T09:02:00.000Z'))
+    expect(repeated).toBe(next)
+    expect(repeated.history).toHaveLength(7)
+  })
+
+  it('keeps the preview module free of IPC, persistence and host writes', () => {
+    const source = readFileSync(new URL('../src/renderer/components/AutomationHistoryPreview.tsx', import.meta.url), 'utf8')
+    expect(source).not.toMatch(/usageApi|ipcRenderer|ipcMain|automation-state|writeFile/)
   })
 })
 

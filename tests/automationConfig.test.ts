@@ -50,6 +50,20 @@ test('non-default automation counts as prior configuration and round-trips with 
   expect(automationSettingsSchema.safeParse({ codexAutoRedeem: { leadMinutes: 45 } }).success).toBe(false)
 })
 
+test('accepts the 「无」 lead option (0) while keeping 180 minutes as the default', async () => {
+  expect(automationSettingsSchema.parse({}).codexAutoRedeem).toEqual({
+    enabled: false, leadMinutes: 180, excludedAccountIds: []
+  })
+  expect(automationSettingsSchema.parse({ codexAutoRedeem: { leadMinutes: 0 } }).codexAutoRedeem)
+    .toMatchObject({ leadMinutes: 0 })
+  expect(automationSettingsSchema.safeParse({ codexAutoRedeem: { leadMinutes: 15 } }).success).toBe(false)
+
+  const userData = await fixture()
+  const automation = automationSettingsSchema.parse({ codexAutoRedeem: { enabled: true, leadMinutes: 0 } })
+  await updateConfig(userData, config => ({ ...config, automation }))
+  expect((await readConfig(userData)).automation.codexAutoRedeem.leadMinutes).toBe(0)
+})
+
 test('atomically replaces automation state and prunes only old terminal entries and excess history', async () => {
   const userData = await fixture()
   const now = Date.parse('2030-02-01T00:00:00Z')

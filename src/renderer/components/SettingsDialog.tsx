@@ -1,4 +1,4 @@
-import { LoaderCircle, X } from 'lucide-react'
+import { History, Info, LoaderCircle, Tag, Ticket, Users, X, Zap } from 'lucide-react'
 import { useCallback, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { latestReleaseNote } from '../../shared/releaseNotes'
 import { APP_VERSION } from '../../shared/version'
@@ -21,8 +21,17 @@ const sectionTitles = {
 
 export type SettingsSection = keyof typeof sectionTitles
 
-const navigation: readonly { label?: string; sections: readonly SettingsSection[] }[] = [
-  { sections: ['accounts', 'prices'] },
+const sectionIcons = {
+  accounts: Users,
+  prices: Tag,
+  'automation-wakeup': Zap,
+  'automation-redeem': Ticket,
+  'automation-history': History,
+  about: Info
+} as const
+
+const navigation: readonly { label: string; sections: readonly SettingsSection[] }[] = [
+  { label: '通用', sections: ['accounts', 'prices'] },
   { label: '自动化', sections: ['automation-wakeup', 'automation-redeem', 'automation-history'] },
   { label: '系统', sections: ['about'] }
 ]
@@ -192,22 +201,30 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
           <nav className="settings-nav" aria-label="设置分类" onKeyDown={moveNavFocus}>
             {navigation.map(({ label, sections }) => (
               <div key={sections[0]} className="settings-nav-group">
-                {label && <div className="settings-nav-label">{label}</div>}
-                {sections.map((item) => (
-                  <button key={item} type="button" className="settings-nav-item" aria-current={item === section ? 'page' : undefined}
-                    disabled={locked && item !== section} onClick={() => void requestLeave(item)}>
-                    {sectionTitles[item]}
-                    {item in dots && dots[item as keyof typeof dots] &&
-                      <span className="settings-nav-dot" data-tone={item === 'automation-redeem' ? 'warning' : undefined} aria-hidden="true" />}
-                  </button>
-                ))}
+                <div className="settings-nav-label">{label}</div>
+                {sections.map((item) => {
+                  const Icon = sectionIcons[item]
+                  return (
+                    <button key={item} type="button" className="settings-nav-item" aria-current={item === section ? 'page' : undefined}
+                      disabled={locked && item !== section} onClick={() => void requestLeave(item)}>
+                      <Icon size={14} strokeWidth={1.6} aria-hidden="true" />
+                      {sectionTitles[item]}
+                      {item in dots && dots[item as keyof typeof dots] &&
+                        <span className="settings-nav-dot" data-tone={item === 'automation-redeem' ? 'warning' : undefined} aria-hidden="true" />}
+                    </button>
+                  )
+                })}
               </div>
             ))}
           </nav>
         </aside>
         <div className="settings-detail">
           <header className="settings-header">
-            <h3>{sectionTitles[section]}</h3>
+            <div className="settings-heading">
+              <h3>{sectionTitles[section]}</h3>
+              {section === 'automation-wakeup' &&
+                <p className="settings-subtitle">额度重置后自动发一条短消息，开启新一轮倒计时</p>}
+            </div>
             <button type="button" className="icon-button dialog-close" aria-label="关闭弹窗" title="关闭 (Esc)"
               disabled={locked} onClick={() => void requestLeave(null)}><X size={16} aria-hidden="true" /></button>
           </header>

@@ -3,6 +3,7 @@ import type { AutomationHistoryEntry, CodexLeadMinutes, PendingAutoRedeem, Wakeu
 export const wakeupProviders = ['antigravity', 'codex', 'claude'] as const satisfies readonly WakeupProvider[]
 
 export const codexLeadOptions: readonly { value: CodexLeadMinutes; label: string }[] = [
+  { value: 0, label: '无' },
   { value: 30, label: '30 分钟' },
   { value: 60, label: '1 小时' },
   { value: 180, label: '3 小时' },

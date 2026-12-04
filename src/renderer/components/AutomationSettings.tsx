@@ -12,10 +12,28 @@ import {
 } from '../automationPresentation'
 import { useAccountsReport, useAutomationSnapshot } from '../hooks/useAutomationData'
 import { providerInfo } from '../usagePresentation'
+import { AutomationHistoryPreview, type AutomationPreviewFeed } from './AutomationHistoryPreview'
 import { ProviderMark } from './ProviderMark'
 import '../styles/automation.css'
 
 export type AutomationSettingsSection = 'automation-wakeup' | 'automation-redeem' | 'automation-history'
+
+/**
+ * Dev-only history preview. `import.meta.env.DEV` folds to `false` in a
+ * production build, so the branch - and the whole preview module - is dropped.
+ */
+const DevHistoryPreview = import.meta.env.DEV ? AutomationHistoryPreview : null
+
+function exampleHistoryView(feed: AutomationPreviewFeed, cancel: (credit: PendingAutoRedeem) => void) {
+  return (
+    <AutomationHistoryView history={feed.history} pendingCredits={feed.pending} cancelling=""
+      onCancelAutoRedeem={cancel} />
+  )
+}
+
+function historyPreviewToggle() {
+  return DevHistoryPreview ? <DevHistoryPreview renderExample={exampleHistoryView} /> : null
+}
 
 const noPendingCredits: PendingAutoRedeem[] = []
 const noHistory: AutomationHistoryEntry[] = []
@@ -137,7 +155,7 @@ function AccountChips({ accounts, excluded, disabled, onChange }: {
 }) {
   return (
     <fieldset className="automation-chips">
-      <legend>参与账号</legend>
+      <legend className="sr-only">参与账号</legend>
       <div className="automation-chip-list">
         {accounts.map((account) => {
           const included = !excluded.includes(account.id)
@@ -286,7 +304,7 @@ export function AutomationRedeemView({ settings, accounts, pendingCredits, savin
                 )
               })}
             </div>
-            <p className="automation-hint">到期前 5 分钟自动使用，期间可随时取消</p>
+            <p className="automation-hint">重置券到期前 5 分钟自动使用</p>
           </fieldset>
           {codexAccounts.length > 0 ? (
             <AccountChips accounts={codexAccounts}
@@ -350,6 +368,7 @@ export function AutomationSettingsPage({ section, automation }: {
             <p>无法读取自动化设置。</p>
             <button type="button" className="action-button" onClick={automation.retry}>重试</button>
           </div>
+          {section === 'automation-history' && historyPreviewToggle()}
         </div>
       )
     }
@@ -362,6 +381,10 @@ export function AutomationSettingsPage({ section, automation }: {
   }
 
   const settings = automation.settings
+  const history = (
+    <AutomationHistoryView history={automation.history} pendingCredits={automation.pendingCredits}
+      cancelling={automation.cancelling} onCancelAutoRedeem={automation.cancelAutoRedeem} />
+  )
   return (
     <div className="automation-page" aria-busy={automation.saving}>
       <p role="status" className="sr-only">{automation.saving ? '正在保存自动化设置…' : ''}</p>
@@ -377,8 +400,9 @@ export function AutomationSettingsPage({ section, automation }: {
           pendingCredits={automation.pendingCredits} saving={automation.saving} cancelling={automation.cancelling}
           onSettings={automation.applySettings} onCancelAutoRedeem={automation.cancelAutoRedeem} />
       ) : section === 'automation-history' ? (
-        <AutomationHistoryView history={automation.history} pendingCredits={automation.pendingCredits}
-          cancelling={automation.cancelling} onCancelAutoRedeem={automation.cancelAutoRedeem} />
+        DevHistoryPreview
+          ? <DevHistoryPreview renderExample={exampleHistoryView}>{history}</DevHistoryPreview>
+          : history
       ) : (
         <AutomationWakeupView settings={settings} accounts={automation.accounts}
           saving={automation.saving} onSettings={automation.applySettings} />

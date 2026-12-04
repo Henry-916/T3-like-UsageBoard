@@ -5,7 +5,9 @@ export const wakeupProviderSchema = z.enum(['antigravity', 'codex', 'claude'])
 export type WakeupProvider = z.infer<typeof wakeupProviderSchema>
 
 export const codexLeadMinutesSchema = z.union([
-  z.literal(30), z.literal(60), z.literal(180), z.literal(300), z.literal(1440)
+  z.literal(30), z.literal(60), z.literal(180), z.literal(300), z.literal(1440),
+  /** SPEC-015 §4.4: `0` disables the reminder; the ticket is redeemed silently five minutes before expiry. */
+  z.literal(0)
 ])
 export type CodexLeadMinutes = z.infer<typeof codexLeadMinutesSchema>
 

@@ -72,13 +72,6 @@
   border: 0;
 }
 
-.automation-chips legend {
-  margin-bottom: 6px;
-  padding: 0;
-  color: var(--color-subtle);
-  font-size: 11px;
-}
-
 .automation-chip-list {
   display: flex;
   flex-wrap: wrap;
