@@ -53,7 +53,7 @@ html {
 }
 
 body { overflow: hidden; }
-button, select { cursor: pointer; }
+button, select { cursor: pointer; user-select: none; }
 button:disabled { cursor: default; }
 :where(button, select, input, [tabindex]):focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 
@@ -824,6 +824,7 @@ button:disabled { cursor: default; }
   background: var(--color-panel);
   color: var(--color-ink);
   box-shadow: 0 18px 44px -18px rgb(0 0 0 / 0.85);
+  user-select: none;
 }
 .provider-select-menu:popover-open { display: grid; }
 @supports (position-area: block-end span-inline-end) and (position-try-fallbacks: flip-block) {
