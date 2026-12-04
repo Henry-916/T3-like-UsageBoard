@@ -340,7 +340,7 @@ describe('automation settings pages', () => {
 
     expect(switches).toHaveLength(1)
     expect(switches[0].props.checked).toBe(false)
-    expect(html).toContain('Codex 重置券自动使用')
+    expect(html).toContain('Codex 自动重置')
     expect(html).toContain('待自动使用')
     expect(html).not.toContain('提前提醒')
 
@@ -404,7 +404,7 @@ describe('automation settings pages', () => {
     }))
     const { nodes, html } = renderHistory({ history: many })
 
-    expect(html).toContain('自动使用重置券')
+    expect(html).toContain('自动重置')
     expect(html).toContain('成功')
     expect(html).toMatch(/\d{2}-\d{2} \d{2}:\d{2}/)
     expect(nodes.filter((node) => node.props.className === 'automation-status')).toHaveLength(20)
@@ -416,20 +416,21 @@ describe('automation settings pages', () => {
 
   it('renders four cells per history row with the matching provider mark and plain outcome text', () => {
     const cases = [
-      ['codex', 'ok', '成功'],
-      ['antigravity', 'failed', '失败'],
-      ['claude', 'skipped', '已跳过'],
-      ['codex', 'cancelled', '已取消']
+      ['codex', 'codex_credit_redeem', 'ok', '自动重置', 'ok', '成功'],
+      ['codex', 'codex_credit_remind', 'ok', '自动重置', 'reminded', '已提醒'],
+      ['antigravity', 'wakeup', 'failed', '自动唤醒', 'failed', '失败'],
+      ['codex', 'codex_credit_remind', 'skipped', '自动重置', 'skipped', '已跳过'],
+      ['codex', 'codex_credit_cancel', 'cancelled', '自动重置', 'cancelled', '已取消']
     ] as const
-    const entries = cases.map(([provider, outcome], index): AutomationHistoryEntry => ({
-      ...history[0], id: `case-${index}`, provider, outcome,
+    const entries = cases.map(([provider, kind, outcome], index): AutomationHistoryEntry => ({
+      ...history[0], id: `case-${index}`, provider, kind, outcome,
       displayName: `fixture-${provider}-long-identifier@example.com`
     }))
     const { nodes } = renderHistory({ history: entries })
     const rows = nodes.filter((node) => node.type === 'li')
     expect(rows).toHaveLength(cases.length)
     rows.forEach((row, index) => {
-      const [provider, outcome, label] = cases[index]
+      const [provider, , , action, status, label] = cases[index]
       const cells = row.props.children
       expect(cells.map((cell: ReactElement) => cell.type)).toEqual(['time', 'span', 'span', 'span'])
       const [mark, name] = cells[1].props.children
@@ -437,7 +438,8 @@ describe('automation settings pages', () => {
       expect(mark.props).toMatchObject({ provider, className: 'size-3.5 shrink-0' })
       expect(name.props).toMatchObject({ className: 'automation-account-name', children: entries[index].displayName })
       expect(cells[1].props.title).toBe(entries[index].displayName)
-      expect(cells[3].props).toMatchObject({ className: 'automation-status', 'data-outcome': outcome, children: label })
+      expect(cells[2].props.children).toBe(action)
+      expect(cells[3].props).toMatchObject({ className: 'automation-status', 'data-outcome': status, children: label })
     })
   })
 
@@ -446,7 +448,7 @@ describe('automation settings pages', () => {
     const { nodes, html } = renderHistory({ history, pendingCredits: [pending], onCancelAutoRedeem })
 
     expect(html.indexOf('待自动使用')).toBeGreaterThan(-1)
-    expect(html.indexOf('待自动使用')).toBeLessThan(html.indexOf('自动使用重置券'))
+    expect(html.indexOf('待自动使用')).toBeLessThan(html.indexOf('automation-history-action'))
     const account = nodes.find((node) => node.props.className === 'automation-pending-account')!
     const [mark, name] = account.props.children
     expect(mark.type).toBe(ProviderMark)
@@ -462,7 +464,7 @@ describe('automation settings pages', () => {
     expect(renderPage('automation-redeem', loading)).toContain('正在读取自动化设置')
 
     expect(renderPage('automation-wakeup', controller())).toContain('Antigravity')
-    expect(renderPage('automation-redeem', controller())).toContain('Codex 重置券自动使用')
+    expect(renderPage('automation-redeem', controller())).toContain('Codex 自动重置')
     expect(renderPage('automation-history', controller())).toContain('暂无执行记录')
 
     const failed = renderPage('automation-wakeup', controller({ settings: null, failed: true }))

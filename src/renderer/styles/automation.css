@@ -310,6 +310,10 @@
   color: #4ea885;
 }
 
+.automation-status[data-outcome="reminded"] {
+  color: #c4c4ca;
+}
+
 .automation-status[data-outcome="failed"] {
   color: var(--color-error);
 }

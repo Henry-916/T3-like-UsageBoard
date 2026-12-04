@@ -14,7 +14,7 @@ const sectionTitles = {
   accounts: '账号',
   prices: '模型价格',
   'automation-wakeup': '自动唤醒',
-  'automation-redeem': '重置券自动使用',
+  'automation-redeem': '自动重置',
   'automation-history': '执行记录',
   about: '关于与更新'
 } as const

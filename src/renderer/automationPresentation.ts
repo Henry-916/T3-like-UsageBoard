@@ -50,24 +50,24 @@ export function automationPendingKey(credit: Pick<PendingAutoRedeem, 'accountKey
   return `${credit.accountKey}:${credit.creditId}`
 }
 
-const actionLabels: Record<AutomationHistoryEntry['kind'], string> = {
-  wakeup: '自动发消息刷新计时',
-  codex_credit_remind: '重置券到期提醒',
-  codex_credit_redeem: '自动使用重置券',
-  codex_credit_cancel: '取消自动使用'
-}
+type HistoryStatus = AutomationHistoryEntry['outcome'] | 'reminded'
 
-const outcomeLabels: Record<AutomationHistoryEntry['outcome'], string> = {
+const outcomeLabels: Record<HistoryStatus, string> = {
   ok: '成功',
+  reminded: '已提醒',
   skipped: '已跳过',
   cancelled: '已取消',
   failed: '失败'
 }
 
 export function automationActionLabel(kind: AutomationHistoryEntry['kind']): string {
-  return actionLabels[kind] ?? kind
+  return kind === 'wakeup' ? '自动唤醒' : '自动重置'
 }
 
-export function automationOutcomeLabel(outcome: AutomationHistoryEntry['outcome']): string {
-  return outcomeLabels[outcome] ?? outcome
+export function automationHistoryStatus({ kind, outcome }: Pick<AutomationHistoryEntry, 'kind' | 'outcome'>): HistoryStatus {
+  return kind === 'codex_credit_remind' && outcome === 'ok' ? 'reminded' : outcome
+}
+
+export function automationOutcomeLabel(outcome: HistoryStatus): string {
+  return outcomeLabels[outcome]
 }

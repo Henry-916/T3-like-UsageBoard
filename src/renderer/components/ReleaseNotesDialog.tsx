@@ -1,5 +1,5 @@
 import { Fragment, type ReactNode } from 'react'
-import type { ReleaseNote } from '../../shared/releaseNotes'
+import { releaseNotes, type ReleaseNote } from '../../shared/releaseNotes'
 import { UsageDialog } from './UsageDialog'
 
 type Block =
@@ -49,19 +49,36 @@ function inline(text: string): ReactNode[] {
   return nodes
 }
 
+function blocks(markdown: string, headingLevel: 3 | 4 = 3): ReactNode[] {
+  const Heading = `h${headingLevel}` as 'h3' | 'h4'
+  return parseBlocks(markdown).map((block, index) => {
+    if (block.kind === 'heading') return <Heading key={index}>{inline(block.text)}</Heading>
+    if (block.kind === 'list') {
+      return <ul key={index}>{block.items.map((item, at) => <li key={at}>{inline(item)}</li>)}</ul>
+    }
+    return <p key={index}>{inline(block.text)}</p>
+  })
+}
+
 export function ReleaseNotesDialog({ note, onClose, stacked }: { note: ReleaseNote; onClose: () => void; stacked?: boolean }) {
+  const history = releaseNotes.filter((entry) => entry.version !== note.version)
   return (
     <UsageDialog title="更新公告" subtitle={`v${note.version}`} onClose={onClose} stacked={stacked}>
       <div className="dialog-body release-notes-body">
-        <div className="release-notes-markdown">
-          {parseBlocks(note.markdown).map((block, index) => {
-            if (block.kind === 'heading') return <h3 key={index}>{inline(block.text)}</h3>
-            if (block.kind === 'list') {
-              return <ul key={index}>{block.items.map((item, at) => <li key={at}>{inline(item)}</li>)}</ul>
-            }
-            return <p key={index}>{inline(block.text)}</p>
-          })}
-        </div>
+        <div className="release-notes-markdown">{blocks(note.markdown)}</div>
+        {history.length > 0 && (
+          <div className="release-notes-history">
+            {history.map((entry) => (
+              <section key={entry.version} className="release-notes-entry">
+                <header className="release-notes-entry-header">
+                  <h3 className="release-notes-version">v{entry.version}</h3>
+                  {entry.date && <time className="release-notes-date" dateTime={entry.date}>{entry.date}</time>}
+                </header>
+                <div className="release-notes-markdown">{blocks(entry.markdown, 4)}</div>
+              </section>
+            ))}
+          </div>
+        )}
       </div>
       <footer className="dialog-footer">
         <button type="button" className="action-button primary-action" onClick={onClose}>知道了</button>

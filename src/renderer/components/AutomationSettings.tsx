@@ -7,7 +7,7 @@ import {
 import type { AccountView } from '../../shared/limitsTypes'
 import type { UsageProviderKind } from '../../shared/types'
 import {
-  automationActionLabel, automationClock, automationOutcomeLabel, automationPendingKey,
+  automationActionLabel, automationClock, automationHistoryStatus, automationOutcomeLabel, automationPendingKey,
   automationStamp, codexLeadOptions, wakeupProviders
 } from '../automationPresentation'
 import { useAccountsReport, useAutomationSnapshot } from '../hooks/useAutomationData'
@@ -195,7 +195,7 @@ function PendingStrip({ credits, cancelling, onCancel }: {
               </span>
               <span className="automation-pending-time">预计 {automationClock(credit.autoRedeemAt)} 自动使用</span>
               <button type="button" className="action-button automation-pending-cancel" disabled={pending}
-                aria-busy={pending} aria-label={`取消本次 ${credit.displayName} 的重置券自动使用`}
+                aria-busy={pending} aria-label={`取消本次 ${credit.displayName} 的自动重置`}
                 onClick={() => onCancel(credit)}>
                 {pending ? '正在取消…' : '取消本次'}
               </button>
@@ -257,7 +257,7 @@ export function AutomationWakeupView({ settings, accounts, saving, onSettings }:
 }
 
 /**
- * `自动化 / 重置券自动使用`: master switch, lead-time segmented control,
+ * `自动化 / 自动重置`: master switch, lead-time segmented control,
  * Codex account chips, and the pending-cancel strip whenever one exists.
  */
 export function AutomationRedeemView({ settings, accounts, pendingCredits, saving, cancelling, onSettings,
@@ -279,7 +279,7 @@ export function AutomationRedeemView({ settings, accounts, pendingCredits, savin
       <div className="automation-setting-row">
         <label className="automation-setting-label" id={labelId} htmlFor={switchId}>
           <ProviderMark provider="codex" className="size-4" />
-          Codex 重置券自动使用
+          Codex 自动重置
         </label>
         <span className="account-toggle">
           <input id={switchId} type="checkbox" role="switch" aria-labelledby={labelId}
@@ -339,19 +339,22 @@ export function AutomationHistoryView({ history, pendingCredits, cancelling, onC
         ? <p className="automation-history-empty">暂无执行记录</p>
         : (
           <ul className="automation-history">
-            {history.slice(0, 20).map((entry) => (
-              <li key={entry.id}>
-                <time className="automation-history-time" dateTime={entry.timestamp}>{automationStamp(entry.timestamp)}</time>
-                <span className="automation-history-account" title={entry.displayName}>
-                  <ProviderMark provider={entry.provider} className="size-3.5 shrink-0" />
-                  <span className="automation-account-name">{entry.displayName}</span>
-                </span>
-                <span className="automation-history-action" title={entry.detail ?? entry.targetLabel}>
-                  {automationActionLabel(entry.kind)}
-                </span>
-                <span className="automation-status" data-outcome={entry.outcome}>{automationOutcomeLabel(entry.outcome)}</span>
-              </li>
-            ))}
+            {history.slice(0, 20).map((entry) => {
+              const status = automationHistoryStatus(entry)
+              return (
+                <li key={entry.id}>
+                  <time className="automation-history-time" dateTime={entry.timestamp}>{automationStamp(entry.timestamp)}</time>
+                  <span className="automation-history-account" title={entry.displayName}>
+                    <ProviderMark provider={entry.provider} className="size-3.5 shrink-0" />
+                    <span className="automation-account-name">{entry.displayName}</span>
+                  </span>
+                  <span className="automation-history-action" title={entry.detail ?? entry.targetLabel}>
+                    {automationActionLabel(entry.kind)}
+                  </span>
+                  <span className="automation-status" data-outcome={status}>{automationOutcomeLabel(status)}</span>
+                </li>
+              )
+            })}
           </ul>
         )}
     </>

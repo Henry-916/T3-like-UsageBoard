@@ -95,7 +95,7 @@ describe('SettingsDialog navigation and leave protection', () => {
     const { render } = mount('accounts')
     const first = render()
     expect(first.nav.map((button) => button.props.children[1])).toEqual([
-      '账号', '模型价格', '自动唤醒', '重置券自动使用', '执行记录', '关于与更新'
+      '账号', '模型价格', '自动唤醒', '自动重置', '执行记录', '关于与更新'
     ])
     expect(first.groups.map((element) => element.props.children)).toEqual(['通用', '自动化', '系统'])
     expect(first.nav.map((button) => button.props.children[0].type)).toEqual([Users, Tag, Zap, Ticket, History, Info])
@@ -120,7 +120,8 @@ describe('SettingsDialog navigation and leave protection', () => {
       type: 'p',
       props: { className: 'settings-subtitle', children: '额度重置后自动发一条短消息，开启新一轮倒计时' }
     })
-    render().button('重置券自动使用').props.onClick()
+    render().button('自动重置').props.onClick()
+    expect(render().byType('h3').props.children).toBe('自动重置')
     expect(elements(render().byType('header')).some((node) => node.props.className === 'settings-subtitle')).toBe(false)
   })
 

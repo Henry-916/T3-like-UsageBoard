@@ -101,7 +101,8 @@ describe('history example preview switching', () => {
     html = renderToStaticMarkup(tree)
     expect(html).not.toContain('待自动使用')
     expect(html.match(/data-outcome="cancelled"/g)).toHaveLength(2)
-    expect(html.indexOf('取消自动使用')).toBeLessThan(html.indexOf('自动发消息刷新计时'))
+    expect(collect(tree).filter((node) => node.props.className === 'automation-history-action')
+      .slice(0, 2).map((node) => node.props.children)).toEqual(['自动重置', '自动唤醒'])
     expect(liveCancel).not.toHaveBeenCalled()
 
     button(tree, '退出示例')!.props.onClick()
