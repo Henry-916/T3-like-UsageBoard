@@ -542,6 +542,7 @@ button:disabled { cursor: default; }
   min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
+  user-select: none;
 }
 .preset-picker-empty { padding: 18px 8px; text-align: center; color: var(--color-subtle); font-size: 12px; }
 .preset-picker-option {
@@ -733,7 +734,7 @@ button:disabled { cursor: default; }
 
 .accounts-body { display: grid; gap: 12px; }
 .accounts-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
-.account-toggle { display: inline-flex; align-items: center; gap: 8px; color: var(--color-ink); font-size: 13px; cursor: pointer; }
+.account-toggle { display: inline-flex; align-items: center; gap: 8px; color: var(--color-ink); font-size: 13px; cursor: pointer; user-select: none; }
 .account-toggle input {
   appearance: none;
   display: flex;

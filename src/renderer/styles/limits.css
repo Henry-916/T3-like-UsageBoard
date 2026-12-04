@@ -33,6 +33,7 @@
   font-size: 12px;
   line-height: 1.4;
   text-align: start;
+  user-select: none;
 }
 .limits-view .limit-account-pill[data-current="true"] { color: var(--color-ink); }
 .limits-view .limit-pill-name {
