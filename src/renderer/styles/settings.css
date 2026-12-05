@@ -371,6 +371,8 @@
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   text-align: end;
+  /* Keep the rate text selectable while the surrounding labels stay inert. */
+  user-select: text;
 }
 
 .preferences-rate-input::placeholder {
@@ -385,7 +387,7 @@
   opacity: 0.5;
 }
 
-.preferences-rate-button {
+.preferences-rate-reset {
   display: grid;
   width: 28px;
   height: 28px;
@@ -396,32 +398,12 @@
   user-select: none;
 }
 
-.preferences-rate-button:hover:not(:disabled) {
+.preferences-rate-reset:hover:not(:disabled) {
   color: var(--color-ink);
   background: var(--hover);
 }
 
-.preferences-rate-button:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
-.preferences-rate-restore {
-  height: 28px;
-  flex: none;
-  padding-inline: 8px;
-  border-radius: 6px;
-  color: #a1a1aa;
-  font-size: 12px;
-  user-select: none;
-}
-
-.preferences-rate-restore:hover:not(:disabled) {
-  color: var(--color-ink);
-  background: var(--hover);
-}
-
-.preferences-rate-restore:disabled {
+.preferences-rate-reset:disabled {
   opacity: 0.45;
   cursor: default;
 }
@@ -452,7 +434,7 @@
   .settings-nav-item {
     transition: color .14s ease-out, background-color .14s ease-out;
   }
-  .preferences-rate-button, .preferences-rate-restore {
+  .preferences-rate-reset {
     transition: color .14s ease-out, background-color .14s ease-out;
   }
 }

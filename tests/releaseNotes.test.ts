@@ -25,7 +25,8 @@ describe('release notes', () => {
 
   it('announces settings, currency estimates, the tray menu and both opt-in automation features', () => {
     for (const text of [
-      '### 统一设置', '偏好设置', '关于与更新', '`USD` / `CNY`', '人民币金额按参考汇率估算', '托盘右键',
+      '### 统一设置', '偏好设置', '关于与更新', '`USD` / `CNY`', '模型详情单价按参考汇率估算',
+      '自定义价格仍以美元录入', '离线无缓存时使用 6.67', '托盘右键',
       '### 自动化设置', '自动唤醒', '自动重置', '到期前 5 分钟', '默认关闭'
     ]) {
       expect(releaseNote.markdown).toContain(text)

@@ -51,13 +51,12 @@ function mount(initial: SettingsSection, updateState: Partial<Pick<UpdateControl
   const onClose = vi.fn()
   const dismissFeedback = vi.fn()
   const onSaveAppPreferences = vi.fn(async () => {})
-  const onRefreshExchangeRate = vi.fn(async () => {})
   function render() {
     cursor = 0
     const nodes = elements(SettingsDialog({
       section, onSectionChange, onClose, onAccountsChanged: vi.fn(), models: [], reprice: vi.fn(async () => {}),
       updates: { state: null, disabled: false, feedback: null, dismissFeedback, run: vi.fn(async () => {}), ...updateState },
-      appPreferences: preferences, onSaveAppPreferences, onRefreshExchangeRate
+      appPreferences: preferences, onSaveAppPreferences
     }))
     return {
       byType: (type: unknown) => nodes.find((element) => element.type === type)!,
@@ -67,7 +66,7 @@ function mount(initial: SettingsSection, updateState: Partial<Pick<UpdateControl
       groups: nodes.filter((node) => node.props.className === 'settings-nav-label')
     }
   }
-  return { render, onSectionChange, onClose, dismissFeedback, onSaveAppPreferences, onRefreshExchangeRate }
+  return { render, onSectionChange, onClose, dismissFeedback, onSaveAppPreferences }
 }
 
 type SettingsView = ReturnType<ReturnType<typeof mount>['render']>
@@ -123,18 +122,18 @@ describe('SettingsDialog navigation and leave protection', () => {
     const preferences: AppPreferencesSnapshot = {
       launchAtLogin: false,
       startToTray: true,
+      showCurrencySwitch: true,
       currency: 'USD',
       customUsdToCnyRate: null,
       exchangeRate: { usdToCny: 7.25, source: 'live', fetchedAt: null }
     }
-    const { render, onSaveAppPreferences, onRefreshExchangeRate } = mount('preferences', {}, preferences)
+    const { render, onSaveAppPreferences } = mount('preferences', {}, preferences)
     const view = render()
     expect(view.byType('h3').props.children).toBe('偏好设置')
     expect(view.button('偏好设置').props['aria-current']).toBe('page')
-    expect(view.byType(PreferencesSettings).props).toMatchObject({
+    expect(view.byType(PreferencesSettings).props).toEqual({
       preferences,
-      onSave: onSaveAppPreferences,
-      onRefreshRate: onRefreshExchangeRate
+      onSave: onSaveAppPreferences
     })
   })
 

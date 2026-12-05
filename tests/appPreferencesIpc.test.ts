@@ -28,9 +28,10 @@ const reminder = windowFixture()
 const snapshot: AppPreferencesSnapshot = {
   launchAtLogin: false,
   startToTray: true,
+  showCurrencySwitch: false,
   currency: 'CNY',
   customUsdToCnyRate: 7.9,
-  exchangeRate: { usdToCny: 7.25, source: 'fallback', fetchedAt: null }
+  exchangeRate: { usdToCny: 6.67, source: 'fallback', fetchedAt: null }
 }
 const appPreferences = {
   getSnapshot: vi.fn(async () => snapshot),
@@ -71,7 +72,7 @@ describe('app preferences IPC', () => {
       await expect(invoke(usageChannels.saveAppPreferences, main.event, invalid)).rejects.toThrow()
     }
     expect(appPreferences.save).not.toHaveBeenCalled()
-    const patch = { currency: 'CNY', customUsdToCnyRate: 7.9 }
+    const patch = { currency: 'CNY', customUsdToCnyRate: 7.9, showCurrencySwitch: false }
     expect(await invoke(usageChannels.saveAppPreferences, main.event, patch)).toBe(snapshot)
     expect(appPreferences.save).toHaveBeenCalledWith(patch)
   })

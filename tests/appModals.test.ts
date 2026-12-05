@@ -35,23 +35,22 @@ const summary: UsageSummary = {
 const query = { sinceDay: '2026-11-28', untilDay: '2026-11-28', timeZone: 'Asia/Shanghai', resolution: 'hour' as const }
 const costDisplay = { currency: 'CNY', usdToCny: 7.4 } as const
 const appPreferences: AppPreferencesSnapshot = {
-  currency: 'CNY', launchAtLogin: false, startToTray: true, customUsdToCnyRate: 7.4,
-  exchangeRate: { source: 'fallback', usdToCny: 7.25, fetchedAt: null }
+  currency: 'CNY', launchAtLogin: false, startToTray: true, showCurrencySwitch: true, customUsdToCnyRate: 7.4,
+  exchangeRate: { source: 'fallback', usdToCny: 6.67, fetchedAt: null }
 }
 
 function render(modal: AppModal | null, onModal = vi.fn(), reprice = vi.fn().mockResolvedValue(undefined)) {
   const onSaveAppPreferences = vi.fn(async () => {})
-  const onRefreshExchangeRate = vi.fn(async () => {})
   const nodes = elements(AppModals({
     modal, onModal, summary, query, metric: 'cost', hiddenProviders: new Set(),
-    costDisplay, appPreferences, onSaveAppPreferences, onRefreshExchangeRate,
+    costDisplay, appPreferences, onSaveAppPreferences,
     seenModels: [], unpricedModels: new Set(), windowModelTokens: new Map(),
     refreshPeriod: vi.fn().mockResolvedValue(undefined),
     refreshProvider: vi.fn().mockResolvedValue(undefined), reprice,
     onAccountsChanged: vi.fn(),
     updates: { state: null, disabled: false, feedback: null, dismissFeedback: vi.fn(), run: vi.fn(async () => {}) }
   }))
-  return { nodes, onModal, reprice, onSaveAppPreferences, onRefreshExchangeRate }
+  return { nodes, onModal, reprice, onSaveAppPreferences }
 }
 
 describe('app modal stack', () => {
@@ -137,9 +136,9 @@ describe('app modal stack', () => {
   })
 
   it('wires the shared preferences snapshot and actions into settings', () => {
-    const { nodes, onSaveAppPreferences, onRefreshExchangeRate } = render({ kind: 'settings', section: 'preferences' })
+    const { nodes, onSaveAppPreferences } = render({ kind: 'settings', section: 'preferences' })
     expect(byType(nodes, SettingsDialog)!.props).toMatchObject({
-      section: 'preferences', appPreferences, onSaveAppPreferences, onRefreshExchangeRate
+      section: 'preferences', appPreferences, onSaveAppPreferences
     })
   })
 })

@@ -37,16 +37,12 @@ export function useAppPreferences() {
     }
   }, [apply])
 
-  const refresh = useCallback(async () => {
-    const startedAt = revision.current
-    const next = await window.usageApi.refreshExchangeRate()
-    if (revision.current === startedAt) apply(next)
-  }, [apply])
-
-  const currency = pendingCurrency ?? snapshot?.currency ?? 'USD'
+  const showCurrencySwitch = snapshot?.showCurrencySwitch ?? true
+  // Hiding the switch overrides display only; it doesn't erase the user's choice.
+  const currency = showCurrencySwitch ? (pendingCurrency ?? snapshot?.currency ?? 'USD') : 'USD'
   const usdToCny = snapshot?.customUsdToCnyRate ?? snapshot?.exchangeRate.usdToCny ?? DEFAULT_USD_TO_CNY_RATE
   return {
-    preferences: snapshot && (snapshot.currency === currency ? snapshot : { ...snapshot, currency }),
-    currency, usdToCny, save, refresh
+    preferences: snapshot,
+    currency, showCurrencySwitch, usdToCny, save
   }
 }

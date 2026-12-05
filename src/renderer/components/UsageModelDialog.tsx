@@ -2,7 +2,7 @@ import { CircleHelp, RefreshCw } from 'lucide-react'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { UsageBucket, UsageModelPrice, UsageProviderKind, UsageSummaryInput } from '../../shared/types'
 import { describePeakSchedules, peakPeriodLabel } from '../../shared/pricingMultipliers'
-import { formatCost, formatPercent, formatTokens, type CostDisplay } from '../../shared/usageFormat'
+import { convertUsdCost, formatCost, formatPercent, formatTokens, type CostDisplay } from '../../shared/usageFormat'
 import { formatUsageCost, formatCacheHitRate, providerInfo, trendTitle, usageFigures, usageSegments, visibleUsage, type UsageMetric, type UsageModel } from '../usagePresentation'
 import { useDaySnapshot } from '../hooks/useDaySnapshot'
 import { ModelSwitcher, modelSwitcherItems } from './ModelSwitcher'
@@ -18,7 +18,7 @@ export function UsageModelDialog({ model, buckets, query, metric, hiddenProvider
   model: UsageModel; buckets: readonly UsageBucket[]; query: UsageSummaryInput; metric: UsageMetric
   hiddenProviders: ReadonlySet<UsageProviderKind>; price?: UsageModelPrice
   period?: UsagePeriod
-  /** Renders cost values in this currency; the price note below stays in US$/M. */
+  /** Renders cost values and the effective price note in this currency. */
   costDisplay?: CostDisplay
   /** False while another dialog sits on top: the covered copy must not answer R. */
   active?: boolean
@@ -102,7 +102,7 @@ export function UsageModelDialog({ model, buckets, query, metric, hiddenProvider
   const periodLabel = period ? periodTitle(period, query.timeZone) : undefined
   const subtitle = `${providerInfo[model.provider].label}${periodLabel ? ` · ${periodLabel}` : ''}${!values.costUnknown && total > 0
     ? ` · ${formatPercent(values.costUsd / total)} 费用占比` : ''}`
-  const priceNote = price ? <ModelPriceNote price={price} timeZone={query.timeZone} /> : null
+  const priceNote = price ? <ModelPriceNote price={price} timeZone={query.timeZone} costDisplay={costDisplay} /> : null
   return (
     <UsageDialog onClose={onClose} stacked={stacked}
       title={switchable && onSelectModel ? (<>
@@ -168,7 +168,12 @@ function priceText(value: number): string {
   return String(Number(value.toPrecision(6)))
 }
 
-function peakPriceParts(price: UsageModelPrice, factor: number): string[] {
+/** A compact per-million price rendered in the active display currency. */
+function priceLabel(usd: number, display?: CostDisplay): string {
+  return priceText(convertUsdCost(usd, display))
+}
+
+function peakPriceParts(price: UsageModelPrice, factor: number, display?: CostDisplay): string[] {
   const fields: [string, number | undefined][] = [
     ['入', price.inputCostPerMillionTokens],
     ['出', price.outputCostPerMillionTokens],
@@ -176,7 +181,7 @@ function peakPriceParts(price: UsageModelPrice, factor: number): string[] {
     ['创', price.cacheWriteCostPerMillionTokens]
   ]
   return fields.flatMap(([label, value]) => typeof value === 'number'
-    ? [`${label} ${priceText(value * factor)}`] : [])
+    ? [`${label} ${priceLabel(value * factor, display)}`] : [])
 }
 
 const priceRows = [
@@ -186,7 +191,9 @@ const priceRows = [
   ['缓存创建', 'cacheWriteCostPerMillionTokens']
 ] as const
 
-function ModelPriceNote({ price, timeZone }: { price: UsageModelPrice; timeZone: string }) {
+function ModelPriceNote({ price, timeZone, costDisplay }: {
+  price: UsageModelPrice; timeZone: string; costDisplay?: CostDisplay
+}) {
   const id = useId()
   const note = useRef<HTMLSpanElement>(null)
   const tip = useRef<HTMLSpanElement>(null)
@@ -195,6 +202,7 @@ function ModelPriceNote({ price, timeZone }: { price: UsageModelPrice; timeZone:
   const [position, setPosition] = useState<{ left: number; top: number } | null>(null)
   const schedules = describePeakSchedules(price.multipliers, timeZone)
   const singleSchedule = schedules.length === 1 ? schedules[0] : undefined
+  const priceUnit = costDisplay?.currency === 'CNY' ? '¥' : 'US$'
 
   const place = useCallback(() => {
     const anchor = note.current
@@ -262,11 +270,11 @@ function ModelPriceNote({ price, timeZone }: { price: UsageModelPrice; timeZone:
             <span role="columnheader">类型</span>
             {singleSchedule ? (
               <>
-                <span role="columnheader">峰期（US$/M）</span>
-                <span role="columnheader">谷期（US$/M）</span>
+                <span role="columnheader">峰期（{priceUnit}/M）</span>
+                <span role="columnheader">谷期（{priceUnit}/M）</span>
               </>
             ) : (
-              <span role="columnheader">价格（US$/M）</span>
+              <span role="columnheader">价格（{priceUnit}/M）</span>
             )}
           </span>
           {priceRows.map(([label, key]) => {
@@ -278,25 +286,25 @@ function ModelPriceNote({ price, timeZone }: { price: UsageModelPrice; timeZone:
               return (
                 <span className="model-price-row" role="row" key={key}>
                   <span role="cell">{label}</span>
-                  <strong role="cell">{peak === undefined ? '—' : priceText(peak)}</strong>
-                  <strong role="cell">{offPeak === undefined ? '—' : priceText(offPeak)}</strong>
+                  <strong role="cell">{peak === undefined ? '—' : priceLabel(peak, costDisplay)}</strong>
+                  <strong role="cell">{offPeak === undefined ? '—' : priceLabel(offPeak, costDisplay)}</strong>
                 </span>
               )
             }
             return (
               <span className="model-price-row" role="row" key={key}>
                 <span role="cell">{label}</span>
-                <strong role="cell">{value === undefined ? '—' : priceText(value)}</strong>
+                <strong role="cell">{value === undefined ? '—' : priceLabel(value, costDisplay)}</strong>
               </span>
             )
           })}
         </span>
         {price.tiers?.map((tier) => (
           <span className="model-price-extra" key={tier.threshold}>
-            超过 {formatTokens(tier.threshold)}：输入 {priceText(tier.inputCostPerMillionTokens)} ·
-            输出 {priceText(tier.outputCostPerMillionTokens)}
-            {tier.cacheReadCostPerMillionTokens === undefined ? '' : ` · 缓存读取 ${priceText(tier.cacheReadCostPerMillionTokens)}`}
-            {tier.cacheWriteCostPerMillionTokens === undefined ? '' : ` · 缓存创建 ${priceText(tier.cacheWriteCostPerMillionTokens)}`}
+            超过 {formatTokens(tier.threshold)}：输入 {priceLabel(tier.inputCostPerMillionTokens, costDisplay)} ·
+            输出 {priceLabel(tier.outputCostPerMillionTokens, costDisplay)}
+            {tier.cacheReadCostPerMillionTokens === undefined ? '' : ` · 缓存读取 ${priceLabel(tier.cacheReadCostPerMillionTokens, costDisplay)}`}
+            {tier.cacheWriteCostPerMillionTokens === undefined ? '' : ` · 缓存创建 ${priceLabel(tier.cacheWriteCostPerMillionTokens, costDisplay)}`}
           </span>
         ))}
         {singleSchedule ? (
@@ -304,7 +312,7 @@ function ModelPriceNote({ price, timeZone }: { price: UsageModelPrice; timeZone:
             {peakPeriodLabel(singleSchedule.factor)}：{singleSchedule.schedule}
           </span>
         ) : schedules.map(({ schedule, factor }) => {
-          const prices = peakPriceParts(price, factor)
+          const prices = peakPriceParts(price, factor, costDisplay)
           return (
             <span className="model-price-extra" key={`${schedule}:${factor}`}>
               {peakPeriodLabel(factor)}：{schedule}{prices.length ? `（${prices.join(' · ')}）` : ''}

@@ -18,6 +18,7 @@ const configSchema = z.object({
     launchAtLogin: z.boolean().optional(),
     // Optional so a fresh install never records these defaults before the user changes them.
     startToTray: z.boolean().optional(),
+    showCurrencySwitch: z.boolean().optional(),
     customUsdToCnyRate: customUsdToCnyRateSchema.nullable().optional(),
     lastSeenVersion: z.string().trim().min(1).optional()
   }).default({}),

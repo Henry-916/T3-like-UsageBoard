@@ -2,7 +2,6 @@ import { isValidElement, type ReactElement, type ReactNode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AppPreferencesSnapshot } from '../src/shared/types'
 import { PreferencesSettings, parseRateInput, rateSourceLabel } from '../src/renderer/components/PreferencesSettings'
-import { Segmented } from '../src/renderer/components/TopBar'
 
 vi.mock('react', async (importOriginal) => ({
   ...await importOriginal<typeof import('react')>(),
@@ -36,6 +35,7 @@ function snapshot(overrides: Partial<AppPreferencesSnapshot> = {}): AppPreferenc
   return {
     launchAtLogin: false,
     startToTray: true,
+    showCurrencySwitch: true,
     currency: 'USD',
     customUsdToCnyRate: null,
     exchangeRate: { usdToCny: 7.25, source: 'live', fetchedAt: '2026-12-04T00:00:00.000Z' },
@@ -46,21 +46,27 @@ function snapshot(overrides: Partial<AppPreferencesSnapshot> = {}): AppPreferenc
 function setup(initial: AppPreferencesSnapshot | undefined) {
   let preferences = initial
   const onSave = vi.fn(async () => {})
-  const onRefreshRate = vi.fn(async () => {})
   function render() {
     cursor = 0
-    return elements(PreferencesSettings({ preferences, onSave, onRefreshRate }))
+    return elements(PreferencesSettings({ preferences, onSave }))
   }
   return {
     render,
     onSave,
-    onRefreshRate,
     setPreferences: (next: AppPreferencesSnapshot | undefined) => { preferences = next }
   }
 }
 
 function rateInput(nodes: ReactElement<any>[]) {
   return nodes.find((node) => node.type === 'input' && node.props.className === 'preferences-rate-input')!
+}
+
+function phaseSwitch(nodes: ReactElement<any>[]) {
+  return nodes.filter((node) => node.type === 'input' && node.props.role === 'switch')
+}
+
+function resetButton(nodes: ReactElement<any>[]) {
+  return nodes.find((node) => node.type === 'button' && node.props['aria-label'] === '重置为默认汇率')
 }
 
 function buttonsOf(nodes: ReactElement<any>[]) {
@@ -104,12 +110,9 @@ describe('PreferencesSettings', () => {
     const nodes = render()
     expect(nodes.filter((node) => node.props.className === 'preferences-group-title').map((node) => node.props.children))
       .toEqual(['启动', '费用显示'])
-    const switches = nodes.filter((node) => node.type === 'input' && node.props.role === 'switch')
-    expect(switches.map((node) => node.props.checked)).toEqual([false, true])
+    expect(phaseSwitch(nodes).map((node) => node.props.checked)).toEqual([false, true, true])
     const labels = nodes.filter((node) => node.type === 'label' && node.props.className === 'preferences-label')
-    expect(labels.map((node) => node.props.children)).toEqual(['开机自启', '启动到托盘', '参考汇率'])
-    const currency = nodes.find((node) => node.type === Segmented)!
-    expect(currency.props).toMatchObject({ label: '显示币种', value: 'USD' })
+    expect(labels.map((node) => node.props.children)).toEqual(['开机自启', '启动到托盘', '显示币种切换', '参考汇率'])
   })
 
   it('shows the effective rate with its source and the automatic rate as the placeholder', () => {
@@ -132,21 +135,15 @@ describe('PreferencesSettings', () => {
 
   it('saves each switch with a focused patch', async () => {
     const { render, onSave } = setup(snapshot())
-    const switches = render().filter((node) => node.type === 'input' && node.props.role === 'switch')
+    const switches = phaseSwitch(render())
     switches[0].props.onChange({ currentTarget: { checked: true } })
     expect(onSave).toHaveBeenNthCalledWith(1, { launchAtLogin: true })
     await settle()
     switches[1].props.onChange({ currentTarget: { checked: false } })
     expect(onSave).toHaveBeenNthCalledWith(2, { startToTray: false })
-  })
-
-  it('saves the currency from the segmented control only when it changes', () => {
-    const { render, onSave } = setup(snapshot())
-    const currency = render().find((node) => node.type === Segmented)!
-    currency.props.onChange('USD')
-    expect(onSave).not.toHaveBeenCalled()
-    currency.props.onChange('CNY')
-    expect(onSave).toHaveBeenCalledExactlyOnceWith({ currency: 'CNY' })
+    await settle()
+    switches[2].props.onChange({ currentTarget: { checked: false } })
+    expect(onSave).toHaveBeenNthCalledWith(3, { showCurrencySwitch: false })
   })
 
   it('commits a manual rate on Enter and on blur', async () => {
@@ -188,30 +185,75 @@ describe('PreferencesSettings', () => {
     expect(onSave).toHaveBeenCalledExactlyOnceWith({ customUsdToCnyRate: null })
   })
 
-  it('restores the automatic rate without committing the edited draft first', () => {
-    const { render, onSave } = setup(snapshot({ customUsdToCnyRate: 7.4 }))
-    rateInput(render()).props.onChange({ currentTarget: { value: '8.1' } })
-    const nodes = render()
-    const restore = buttonsOf(nodes).find((node) => node.props.children === '恢复自动')!
-    const preventDefault = vi.fn()
-    restore.props.onMouseDown({ preventDefault })
-    expect(preventDefault).toHaveBeenCalledOnce()
-    // The mousedown must not reach the input's blur, so no manual 8.1 write happens.
-    expect(onSave).not.toHaveBeenCalled()
-    restore.props.onClick()
-    expect(onSave).toHaveBeenCalledExactlyOnceWith({ customUsdToCnyRate: null })
+  it('disables reset while on the automatic rate with no draft', () => {
+    const { render } = setup(snapshot())
+    const reset = resetButton(render())
+    expect(reset?.props.disabled).toBe(true)
+    expect(reset?.props.title).toBe('重置为默认汇率')
+    expect(buttonsOf(render()).some((node) => node.props['aria-label'] === '刷新汇率')).toBe(false)
   })
 
-  it('offers a refresh only in automatic mode and calls it', async () => {
-    const automatic = setup(snapshot())
-    const refresh = buttonsOf(automatic.render()).find((node) => node.props['aria-label'] === '刷新汇率')!
-    expect(refresh).toBeDefined()
-    refresh.props.onClick()
-    expect(automatic.onRefreshRate).toHaveBeenCalledOnce()
+  it('resets a manual rate back to the automatic one', async () => {
+    const s = setup(snapshot({ customUsdToCnyRate: 7.4 }))
+    s.onSave.mockImplementationOnce(async () => { s.setPreferences(snapshot()) })
+    const reset = resetButton(s.render())!
+    expect(reset.props.disabled).toBe(false)
+    const preventDefault = vi.fn()
+    reset.props.onMouseDown({ preventDefault })
+    expect(preventDefault).toHaveBeenCalledOnce()
+    reset.props.onClick()
+    expect(s.onSave).toHaveBeenCalledExactlyOnceWith({ customUsdToCnyRate: null })
     await settle()
+    expect(rateInput(s.render()).props.value).toBe('')
+  })
 
-    const manual = setup(snapshot({ customUsdToCnyRate: 7.4 }))
-    expect(buttonsOf(manual.render()).some((node) => node.props['aria-label'] === '刷新汇率')).toBe(false)
+  it('clears an uncommitted draft without writing it', () => {
+    const { render, onSave } = setup(snapshot())
+    rateInput(render()).props.onChange({ currentTarget: { value: '8.1' } })
+    const nodes = render()
+    const reset = resetButton(nodes)!
+    expect(reset.props.disabled).toBe(false)
+    reset.props.onClick()
+    expect(onSave).not.toHaveBeenCalled()
+    expect(rateInput(render()).props.value).toBe('')
+  })
+
+  it('queues a reset behind a manual write that is still in flight', async () => {
+    const { render, onSave } = setup(snapshot())
+    let release!: () => void
+    onSave.mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve }))
+    rateInput(render()).props.onChange({ currentTarget: { value: '8.1' } })
+    rateInput(render()).props.onKeyDown({ key: 'Enter', preventDefault: vi.fn(), nativeEvent: {} })
+    expect(onSave).toHaveBeenCalledExactlyOnceWith({ customUsdToCnyRate: 8.1 })
+    const reset = resetButton(render())!
+    expect(reset.props.disabled).toBe(false)
+    // The snapshot is still automatic, yet reset still cancels the pending write.
+    reset.props.onClick()
+    expect(onSave).toHaveBeenCalledOnce()
+    release()
+    await settle()
+    await settle()
+    expect(onSave).toHaveBeenNthCalledWith(2, { customUsdToCnyRate: null })
+  })
+
+  it('keeps a newer draft when an earlier rate write settles', async () => {
+    const { render, onSave } = setup(snapshot())
+    let release!: () => void
+    onSave.mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve }))
+    rateInput(render()).props.onChange({ currentTarget: { value: '7.4' } })
+    rateInput(render()).props.onBlur()
+    expect(onSave).toHaveBeenCalledExactlyOnceWith({ customUsdToCnyRate: 7.4 })
+    rateInput(render()).props.onChange({ currentTarget: { value: '7.5' } })
+    release()
+    await settle()
+    expect(rateInput(render()).props.value).toBe('7.5')
+  })
+
+  it('commits on blur even when focus moves straight to reset', () => {
+    const { render, onSave } = setup(snapshot())
+    rateInput(render()).props.onChange({ currentTarget: { value: '7.5' } })
+    rateInput(render()).props.onBlur({ relatedTarget: resetButton(render())! })
+    expect(onSave).toHaveBeenCalledExactlyOnceWith({ customUsdToCnyRate: 7.5 })
   })
 
   it('queues a following switch write behind a rate write instead of dropping it', async () => {
@@ -221,7 +263,7 @@ describe('PreferencesSettings', () => {
     rateInput(render()).props.onChange({ currentTarget: { value: '7.4' } })
     rateInput(render()).props.onBlur()
     expect(onSave).toHaveBeenCalledExactlyOnceWith({ customUsdToCnyRate: 7.4 })
-    const launchSwitch = render().filter((node) => node.type === 'input' && node.props.role === 'switch')[0]
+    const launchSwitch = phaseSwitch(render())[0]
     expect(launchSwitch.props.disabled).toBeUndefined()
     launchSwitch.props.onChange({ currentTarget: { checked: true } })
     expect(onSave).toHaveBeenCalledOnce()

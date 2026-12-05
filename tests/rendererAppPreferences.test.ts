@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { AppPreferencesSnapshot } from '../src/shared/types'
+import type { AppPreferencesPatch, AppPreferencesSnapshot } from '../src/shared/types'
 import { useAppPreferences } from '../src/renderer/hooks/useAppPreferences'
 
 const hooks = vi.hoisted(() => ({ slots: [] as unknown[], cursor: 0, cleanup: undefined as (() => void) | undefined }))
@@ -20,8 +20,8 @@ vi.mock('react', () => ({
 }))
 
 const initial: AppPreferencesSnapshot = {
-  currency: 'USD', launchAtLogin: false, startToTray: true, customUsdToCnyRate: null,
-  exchangeRate: { source: 'fallback', fetchedAt: null, usdToCny: 7.25 }
+  currency: 'USD', launchAtLogin: false, startToTray: true, showCurrencySwitch: true, customUsdToCnyRate: null,
+  exchangeRate: { source: 'fallback', fetchedAt: null, usdToCny: 6.67 }
 }
 
 function deferred<T>() {
@@ -37,8 +37,7 @@ function fixture() {
   const api = {
     getAppPreferences: vi.fn(() => initialRead.promise),
     onAppPreferencesUpdated: vi.fn((listener: typeof push) => { push = listener; return unsubscribe }),
-    saveAppPreferences: vi.fn<(patch: { currency: string }) => Promise<AppPreferencesSnapshot>>(),
-    refreshExchangeRate: vi.fn<() => Promise<AppPreferencesSnapshot>>()
+    saveAppPreferences: vi.fn<(patch: AppPreferencesPatch) => Promise<AppPreferencesSnapshot>>()
   }
   vi.stubGlobal('window', { usageApi: api })
   const render = () => { hooks.cursor = 0; return useAppPreferences() }
@@ -69,14 +68,14 @@ describe('renderer app preferences', () => {
     expect(hooks.slots[0]).toMatchObject({ currency: 'CNY' })
   })
 
-  it('switches both consumers optimistically and returns to the confirmed currency on failure', async () => {
+  it('switches the display optimistically and returns to confirmed currency on failure', async () => {
     const { api, render, push } = fixture()
     push(initial)
     const updated = { ...initial, currency: 'CNY' } as const
     const write = deferred<AppPreferencesSnapshot>()
     api.saveAppPreferences.mockReturnValueOnce(write.promise).mockRejectedValueOnce(new Error('save failed'))
     const saving = render().save({ currency: 'CNY' })
-    expect(render()).toMatchObject({ currency: 'CNY', preferences: { currency: 'CNY' } })
+    expect(render().currency).toBe('CNY')
     expect(api.saveAppPreferences).toHaveBeenCalledExactlyOnceWith({ currency: 'CNY' })
     push(updated)
     write.resolve(updated)
@@ -87,14 +86,19 @@ describe('renderer app preferences', () => {
     expect(render()).toMatchObject({ currency: 'CNY', preferences: { currency: 'CNY' } })
   })
 
-  it('keeps newer preferences when a refresh reply races with a broadcast', async () => {
-    const { api, render, push } = fixture()
-    const reply = deferred<AppPreferencesSnapshot>()
-    api.refreshExchangeRate.mockReturnValue(reply.promise)
-    const refreshing = render().refresh()
+  it('forces USD while hidden and restores the saved currency when re-enabled', () => {
+    const { render, push } = fixture()
+    const selected = { ...initial, currency: 'CNY' } as const
+    push({ ...selected, showCurrencySwitch: false })
+    expect(render()).toMatchObject({ currency: 'USD', showCurrencySwitch: false, preferences: { currency: 'CNY' } })
+    push(selected)
+    expect(render()).toMatchObject({ currency: 'CNY', showCurrencySwitch: true })
+  })
+
+  it('uses the 6.67 fallback until a background rate is available', () => {
+    const { render, push } = fixture()
+    expect(render().usdToCny).toBe(6.67)
     push({ ...initial, currency: 'CNY', exchangeRate: { source: 'live', fetchedAt: '2026-12-04T00:00:00Z', usdToCny: 7.31 } })
-    reply.resolve(initial)
-    await refreshing
     expect(render()).toMatchObject({ currency: 'CNY', usdToCny: 7.31 })
   })
 })

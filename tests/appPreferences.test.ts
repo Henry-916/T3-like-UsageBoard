@@ -40,6 +40,7 @@ describe('app preferences persistence', () => {
     expect(await service.getSnapshot()).toEqual({
       launchAtLogin: false,
       startToTray: true,
+      showCurrencySwitch: true,
       currency: 'USD',
       customUsdToCnyRate: null,
       exchangeRate: fallbackRate
@@ -49,6 +50,7 @@ describe('app preferences persistence', () => {
     expect(raw.preferences.lastSeenVersion).toBe(APP_VERSION)
     expect(raw.preferences).not.toHaveProperty('currency')
     expect(raw.preferences).not.toHaveProperty('startToTray')
+    expect(raw.preferences).not.toHaveProperty('showCurrencySwitch')
     expect(raw.preferences).not.toHaveProperty('customUsdToCnyRate')
     expect(await readWhatsNewStatus(userData)).toEqual({ version: APP_VERSION, shouldShow: false })
   })
@@ -60,13 +62,16 @@ describe('app preferences persistence', () => {
     const service = createAppPreferencesService({
       userData, exchangeRate: exchange(), getLoginEnabled, setLoginEnabled
     })
-    expect(await service.save({ currency: 'CNY', customUsdToCnyRate: 7.9, startToTray: false }))
-      .toMatchObject({ currency: 'CNY', customUsdToCnyRate: 7.9, startToTray: false })
+    expect(await service.save({ currency: 'CNY', customUsdToCnyRate: 7.9, startToTray: false, showCurrencySwitch: false }))
+      .toMatchObject({ currency: 'CNY', customUsdToCnyRate: 7.9, startToTray: false, showCurrencySwitch: false })
     expect((await readConfig(userData)).preferences).toMatchObject({
-      currency: 'CNY', customUsdToCnyRate: 7.9, startToTray: false
+      currency: 'CNY', customUsdToCnyRate: 7.9, startToTray: false, showCurrencySwitch: false
     })
-    expect(await service.save({ customUsdToCnyRate: null })).toMatchObject({ customUsdToCnyRate: null })
+    expect(await service.save({ customUsdToCnyRate: null })).toMatchObject({
+      customUsdToCnyRate: null, exchangeRate: fallbackRate, showCurrencySwitch: false
+    })
     expect(await readConfig(userData)).toMatchObject({ preferences: { customUsdToCnyRate: null } })
+    expect(await service.save({ showCurrencySwitch: true })).toMatchObject({ showCurrencySwitch: true, currency: 'CNY' })
     expect(setLoginEnabled).not.toHaveBeenCalled()
   })
 
@@ -156,6 +161,7 @@ describe('app preferences persistence', () => {
       { customUsdToCnyRate: Number.NaN },
       { customUsdToCnyRate: '7.25' },
       { launchAtLogin: 'yes' },
+      { showCurrencySwitch: 'false' },
       { currency: 'CNY', extra: true }
     ]) {
       expect(appPreferencesPatchSchema.safeParse(input).success).toBe(false)

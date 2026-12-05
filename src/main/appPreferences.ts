@@ -14,6 +14,7 @@ interface Options {
 
 type StoredPreference = {
   startToTray?: boolean
+  showCurrencySwitch?: boolean
   currency?: DisplayCurrency
   customUsdToCnyRate?: number | null
 }
@@ -52,6 +53,7 @@ export function createAppPreferencesService(options: Options): AppPreferencesSer
     return {
       launchAtLogin,
       startToTray: config.preferences.startToTray ?? true,
+      showCurrencySwitch: config.preferences.showCurrencySwitch ?? true,
       currency: config.preferences.currency ?? 'USD',
       customUsdToCnyRate: config.preferences.customUsdToCnyRate ?? null,
       exchangeRate: exchange
@@ -73,6 +75,7 @@ export function createAppPreferencesService(options: Options): AppPreferencesSer
       if (patch.launchAtLogin !== undefined) await setLoginEnabled(userData, patch.launchAtLogin)
       const changes: StoredPreference = {}
       if (patch.startToTray !== undefined) changes.startToTray = patch.startToTray
+      if (patch.showCurrencySwitch !== undefined) changes.showCurrencySwitch = patch.showCurrencySwitch
       if (patch.currency !== undefined) changes.currency = patch.currency
       if ('customUsdToCnyRate' in patch) changes.customUsdToCnyRate = patch.customUsdToCnyRate ?? null
       if (Object.keys(changes).length) {

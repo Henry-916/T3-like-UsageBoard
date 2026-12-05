@@ -149,6 +149,114 @@ it('shows a dash for cache rates a price does not declare', () => {
   expect(html.match(/>—</g)).toHaveLength(2)
 })
 
+it('converts the effective price note to CNY when the display currency is CNY', () => {
+  const html = renderToStaticMarkup(createElement(UsageModelDialog, {
+    model: { provider: 'opencode', model: 'alibaba-cn/deepseek-v4.1-flash-1017' },
+    buckets: [fill('alibaba-cn/deepseek-v4.1-flash-1017', 1, 1000)],
+    query: { sinceDay: '2026-11-01', untilDay: '2026-11-24', timeZone: 'Asia/Shanghai' },
+    metric: 'cost',
+    hiddenProviders: new Set<UsageProviderKind>(),
+    costDisplay: { currency: 'CNY', usdToCny: 6.67 },
+    price: {
+      inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 2,
+      cacheReadCostPerMillionTokens: 0.5, cacheWriteCostPerMillionTokens: 3,
+      multipliers: [{ when: { utc_hours: { gte: '14:00' } }, factor: 0.5 }]
+    },
+    onRefresh: async () => undefined,
+    onPrice: () => undefined, onClose: () => undefined
+  }))
+  expect(html).toContain('峰期（¥/M）')
+  expect(html).toContain('谷期（¥/M）')
+  expect(html).not.toContain('US$/M')
+  // Peak keeps the base rate, off-peak halves it; both are converted at 6.67.
+  expect(html).toContain('>6.67<')
+  expect(html).toContain('>3.335<')
+  expect(html).toContain('>13.34<')
+  expect(html).toContain('>1.6675<')
+  expect(html).toContain('>20.01<')
+  expect(html).toContain('>10.005<')
+})
+
+it('converts the regular and tier prices in the CNY price note', () => {
+  const html = renderToStaticMarkup(createElement(UsageModelDialog, {
+    model: { provider: 'opencode', model: 'alpha' },
+    buckets: [fill('alpha', 1, 1000)],
+    query: { sinceDay: '2026-11-01', untilDay: '2026-11-24', timeZone: 'Asia/Shanghai' },
+    metric: 'cost',
+    hiddenProviders: new Set<UsageProviderKind>(),
+    costDisplay: { currency: 'CNY', usdToCny: 10 },
+    price: {
+      inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 2,
+      tiers: [{
+        threshold: 1_000_000, inputCostPerMillionTokens: 1.5, outputCostPerMillionTokens: 3,
+        cacheReadCostPerMillionTokens: 0.75, cacheWriteCostPerMillionTokens: 2
+      }]
+    },
+    onRefresh: async () => undefined,
+    onPrice: () => undefined, onClose: () => undefined
+  }))
+  expect(html).toContain('价格（¥/M）')
+  expect(html).not.toContain('US$/M')
+  expect(html).toContain('超过 1M：输入 15')
+  expect(html).toContain('输出 30')
+  expect(html).toContain('缓存读取 7.5')
+  expect(html).toContain('缓存创建 20')
+})
+
+it('converts each multi-schedule price in the CNY price note', () => {
+  const html = renderToStaticMarkup(createElement(UsageModelDialog, {
+    model: { provider: 'opencode', model: 'alpha' },
+    buckets: [fill('alpha', 1, 1000)],
+    query: { sinceDay: '2026-11-01', untilDay: '2026-11-24', timeZone: 'Asia/Shanghai' },
+    metric: 'cost',
+    hiddenProviders: new Set<UsageProviderKind>(),
+    costDisplay: { currency: 'CNY', usdToCny: 10 },
+    price: {
+      inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 2,
+      multipliers: [
+        {
+          when: {
+            utc_days: { in: ['mon', 'tue', 'wed', 'thu', 'fri'] },
+            utc_hours: { gte: '01:00', lt: '04:00' }
+          },
+          factor: 2
+        },
+        { when: { utc_hours: { gte: '14:00' } }, factor: 0.5 }
+      ]
+    },
+    onRefresh: async () => undefined,
+    onPrice: () => undefined, onClose: () => undefined
+  }))
+  expect(html).toContain('价格（¥/M）')
+  expect(html).not.toContain('US$/M')
+  expect(html).toContain('（入 20 · 出 40）')
+  expect(html).toContain('（入 5 · 出 10）')
+})
+
+it('keeps raw US$ prices when the display currency is USD', () => {
+  const html = renderToStaticMarkup(createElement(UsageModelDialog, {
+    model: { provider: 'opencode', model: 'alpha' },
+    buckets: [fill('alpha', 1, 1000)],
+    query: { sinceDay: '2026-11-01', untilDay: '2026-11-24', timeZone: 'Asia/Shanghai' },
+    metric: 'cost',
+    hiddenProviders: new Set<UsageProviderKind>(),
+    costDisplay: { currency: 'USD', usdToCny: 6.67 },
+    price: {
+      inputCostPerMillionTokens: 0.283, outputCostPerMillionTokens: 1.131,
+      multipliers: [{ when: { utc_hours: { gte: '14:00' } }, factor: 0.5 }]
+    },
+    onRefresh: async () => undefined,
+    onPrice: () => undefined, onClose: () => undefined
+  }))
+  expect(html).toContain('峰期（US$/M）')
+  expect(html).toContain('谷期（US$/M）')
+  expect(html).not.toContain('¥/M')
+  expect(html).toContain('>0.283<')
+  expect(html).toContain('>0.1415<')
+  expect(html).toContain('>1.131<')
+  expect(html).toContain('>0.5655<')
+})
+
 function fill(model: string, costUsd: number, tokens: number, patch: Partial<UsageBucket> = {}): UsageBucket {
   return {
     day: '2026-11-24', provider: 'opencode', model, costUsd, cacheSavingsUsd: 0, costSource: 'modelPriced',

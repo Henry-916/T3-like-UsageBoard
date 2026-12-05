@@ -1,13 +1,7 @@
-import { RefreshCw } from 'lucide-react'
+import { RotateCcw } from 'lucide-react'
 import { useId, useRef, useState } from 'react'
 import type { AppPreferencesPatch, AppPreferencesSnapshot } from '../../shared/types'
 import { formatRate } from '../currencyPresentation'
-import { Segmented } from './TopBar'
-
-const currencyOptions = [
-  { value: 'USD', label: 'USD' },
-  { value: 'CNY', label: 'CNY' }
-] as const
 
 export type RateInput = { kind: 'auto' } | { kind: 'value'; value: number } | { kind: 'invalid' }
 
@@ -28,20 +22,23 @@ export function rateSourceLabel(preferences: AppPreferencesSnapshot): '自动' |
 interface Props {
   preferences?: AppPreferencesSnapshot
   onSave?: (patch: AppPreferencesPatch) => Promise<void>
-  onRefreshRate?: () => Promise<void>
 }
 
-export function PreferencesSettings({ preferences, onSave, onRefreshRate }: Props) {
+export function PreferencesSettings({ preferences, onSave }: Props) {
   const [draft, setDraft] = useState<string | null>(null)
   const [pending, setPending] = useState(0)
-  const [refreshing, setRefreshing] = useState(false)
   const [rateError, setRateError] = useState('')
   const [saveError, setSaveError] = useState('')
   // Patches apply one after another, so a click that follows an input's blur
   // never reads a half-written config or gets swallowed by a saving state.
   const queue = useRef<Promise<void> | null>(null)
+  // The last rate written from this page, even before the snapshot catches up.
+  // It lets reset cancel a manual write that is still in flight.
+  const rateIntent = useRef<'auto' | 'manual' | null>(null)
   const startupId = useId()
   const displayId = useId()
+  const currencySwitchId = useId()
+  const currencySwitchLabelId = useId()
   const launchId = useId()
   const launchLabelId = useId()
   const trayId = useId()
@@ -56,8 +53,9 @@ export function PreferencesSettings({ preferences, onSave, onRefreshRate }: Prop
   const manualRate = preferences.customUsdToCnyRate
   const effectiveRate = manualRate ?? preferences.exchangeRate.usdToCny
   const source = rateSourceLabel(preferences)
-  const busy = pending > 0 || refreshing
+  const busy = pending > 0
   const rateValue = draft ?? (manualRate === null ? '' : String(manualRate))
+  const canResetRate = manualRate !== null || draft !== null || rateIntent.current === 'manual'
 
   function enqueue(patch: AppPreferencesPatch): Promise<void> {
     if (!onSave) return Promise.resolve()
@@ -79,10 +77,12 @@ export function PreferencesSettings({ preferences, onSave, onRefreshRate }: Prop
   }
 
   function saveRate(next: number | null, typed: string) {
+    rateIntent.current = next === null ? 'auto' : 'manual'
     setRateError('')
     setSaveError('')
     void enqueue({ customUsdToCnyRate: next })
-      .then(() => setDraft(null))
+      // A draft typed while this write was in flight must survive the reply.
+      .then(() => setDraft((current) => current === typed ? null : current))
       .catch(() => {
         // Keep the user's text so a failed write can be retried as typed.
         setDraft(typed)
@@ -104,21 +104,14 @@ export function PreferencesSettings({ preferences, onSave, onRefreshRate }: Prop
     saveRate(parsed.kind === 'auto' ? null : parsed.value, rateValue)
   }
 
-  function restoreAutomatic() {
+  function resetRate() {
     setDraft(null)
     setRateError('')
-    if (manualRate !== null) save({ customUsdToCnyRate: null })
-  }
-
-  function refreshRate() {
-    if (!onRefreshRate || refreshing) return
-    setDraft(null)
-    setRateError('')
-    setRefreshing(true)
-    setSaveError('')
-    void onRefreshRate()
-      .catch(() => setSaveError('无法刷新汇率，请稍后重试。'))
-      .finally(() => setRefreshing(false))
+    // Also clear a manual value that was queued but is not in the snapshot yet.
+    if (manualRate !== null || rateIntent.current === 'manual') {
+      rateIntent.current = 'auto'
+      save({ customUsdToCnyRate: null })
+    }
   }
 
   return (
@@ -149,11 +142,12 @@ export function PreferencesSettings({ preferences, onSave, onRefreshRate }: Prop
       <section className="preferences-group" aria-labelledby={displayId}>
         <h4 id={displayId} className="preferences-group-title">费用显示</h4>
         <div className="preferences-row">
-          <span className="preferences-label">显示币种</span>
-          <Segmented label="显示币种" options={currencyOptions} value={preferences.currency}
-            onChange={(currency) => {
-              if (currency !== preferences.currency) save({ currency })
-            }} />
+          <label id={currencySwitchLabelId} className="preferences-label" htmlFor={currencySwitchId}>显示币种切换</label>
+          <span className="account-toggle">
+            <input id={currencySwitchId} type="checkbox" role="switch" aria-labelledby={currencySwitchLabelId}
+              checked={preferences.showCurrencySwitch}
+              onChange={(event) => save({ showCurrencySwitch: event.currentTarget.checked })} />
+          </span>
         </div>
         <div className="preferences-row preferences-rate-row">
           <div className="preferences-rate-meta">
@@ -178,19 +172,11 @@ export function PreferencesSettings({ preferences, onSave, onRefreshRate }: Prop
                 event.preventDefault()
                 commitRate()
               }} />
-            {manualRate === null ? (
-              <button type="button" className="preferences-rate-button" aria-label="刷新汇率" title="刷新汇率"
-                disabled={refreshing || !onRefreshRate} onMouseDown={(event) => event.preventDefault()}
-                onClick={refreshRate}>
-                <RefreshCw size={13} className={refreshing ? 'motion-safe:animate-spin' : undefined} aria-hidden="true" />
-              </button>
-            ) : (
-              // Keep the input's blur from writing the draft before restore lands.
-              <button type="button" className="preferences-rate-restore"
-                onMouseDown={(event) => event.preventDefault()} onClick={restoreAutomatic}>
-                恢复自动
-              </button>
-            )}
+            <button type="button" className="preferences-rate-reset"
+              aria-label="重置为默认汇率" title="重置为默认汇率" disabled={!canResetRate}
+              onMouseDown={(event) => event.preventDefault()} onClick={resetRate}>
+              <RotateCcw size={13} aria-hidden="true" />
+            </button>
           </div>
         </div>
         {rateError && <p id={rateErrorId} className="preferences-error preferences-rate-error" role="alert">{rateError}</p>}

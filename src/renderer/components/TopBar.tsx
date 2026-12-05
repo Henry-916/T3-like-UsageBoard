@@ -16,14 +16,14 @@ export const views = [
 export function Segmented<T extends string>({ label, value, options, onChange }: {
   label: string
   value: T
-  options: readonly { value: T; label: string; shortcut?: string }[]
+  options: readonly { value: T; label: string; shortcut?: string; title?: string }[]
   onChange: (value: T) => void
 }) {
   return (
     <div className="segmented" role="group" aria-label={label}>
       {options.map((option) => (
         <button key={option.value} type="button" aria-pressed={option.value === value}
-          title={option.shortcut ? `${option.label} (${option.shortcut})` : undefined}
+          title={option.title ?? (option.shortcut ? `${option.label} (${option.shortcut})` : undefined)}
           onClick={() => onChange(option.value)}>
           {option.label}
         </button>
@@ -49,14 +49,15 @@ function placePopover(panel: HTMLDivElement | null, trigger: HTMLButtonElement |
 }
 
 export function TopBar({ hiddenProviders, range, view, refreshing, maximized, updates, settingsAboutOpen,
-  currency = 'USD', usdToCny = DEFAULT_USD_TO_CNY_RATE, onToggleCurrency,
+  currency = 'USD', showCurrencySwitch = true, usdToCny = DEFAULT_USD_TO_CNY_RATE, onCurrency,
   onHiddenProviders, onRange, onView, onRefresh, onSettings, onWindow }: {
   hiddenProviders: readonly UsageProviderKind[]; range: UsageRange; view: UsageView; refreshing: boolean; maximized: boolean
   updates: UpdateControls
   settingsAboutOpen: boolean
   currency?: DisplayCurrency
+  showCurrencySwitch?: boolean
   usdToCny?: number
-  onToggleCurrency?: () => void
+  onCurrency?: (currency: DisplayCurrency) => void
   onHiddenProviders: (providers: UsageProviderKind[]) => void
   onRange: (range: UsageRange) => void
   onView: (view: UsageView) => void
@@ -77,6 +78,10 @@ export function TopBar({ hiddenProviders, range, view, refreshing, maximized, up
     : visible.length === 1 ? providerInfo[visible[0]].label
     : `${visible.length} 个提供方`
   const maximizeLabel = maximized ? '向下还原' : '最大化'
+  const currencyOptions: readonly { value: DisplayCurrency; label: string; title: string }[] = [
+    { value: 'USD', label: 'USD', title: '美元（USD）' },
+    { value: 'CNY', label: 'CNY', title: `人民币估算（1 USD ≈ ${formatRate(usdToCny)} CNY）` }
+  ]
   const updateStatus = updates.state?.status
   const showUpdate = showUpdateCapsule(updates.state)
   const updating = updateStatus === 'checking' || updateStatus === 'downloading'
@@ -177,16 +182,10 @@ export function TopBar({ hiddenProviders, range, view, refreshing, maximized, up
       </div>
 
       <div className="titlebar-actions">
-        {view !== 'limits' && <Segmented label="时间范围" options={ranges} value={range} onChange={onRange} />}
-        {view !== 'limits' && (
-          <button type="button" className="currency-toggle" aria-label="切换费用币种"
-            aria-pressed={currency === 'CNY'} onClick={() => onToggleCurrency?.()}
-            title={currency === 'CNY'
-              ? `按汇率估算（1 USD ≈ ${formatRate(usdToCny)} CNY），点击切回 USD`
-              : `切换为人民币估算（1 USD ≈ ${formatRate(usdToCny)} CNY）`}>
-            {currency}
-          </button>
+        {view !== 'limits' && showCurrencySwitch && (
+          <Segmented label="显示币种" options={currencyOptions} value={currency} onChange={(next) => onCurrency?.(next)} />
         )}
+        {view !== 'limits' && <Segmented label="时间范围" options={ranges} value={range} onChange={onRange} />}
         <Segmented label="用量视图" options={views} value={view} onChange={onView} />
         <div className="titlebar-tools">
           <span role="status" className="sr-only">{!settingsAboutOpen && (showUpdate

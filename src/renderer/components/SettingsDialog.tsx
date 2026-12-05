@@ -86,7 +86,7 @@ type PriceStatus = { changed: boolean; saving: boolean }
 
 export function SettingsDialog({ section, onSectionChange, onClose, onAccountsChanged, updates,
   models, unpricedModels, windowModelTokens, seenModelTokens, reprice,
-  appPreferences, onSaveAppPreferences, onRefreshExchangeRate }: {
+  appPreferences, onSaveAppPreferences }: {
   section: SettingsSection
   onSectionChange: (section: SettingsSection) => void
   onClose: () => void
@@ -99,7 +99,6 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
   reprice: () => Promise<void>
   appPreferences?: AppPreferencesSnapshot
   onSaveAppPreferences?: (patch: AppPreferencesPatch) => Promise<void>
-  onRefreshExchangeRate?: () => Promise<void>
 }) {
   const titleId = useId()
   const confirmationId = useId()
@@ -245,8 +244,7 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
             ) : section === 'about' ? (
               <AboutSettings updates={updates} onReleaseNotes={note ? () => setShowNotes(true) : undefined} />
             ) : section === 'preferences' ? (
-              <PreferencesSettings preferences={appPreferences} onSave={onSaveAppPreferences}
-                onRefreshRate={onRefreshExchangeRate} />
+              <PreferencesSettings preferences={appPreferences} onSave={onSaveAppPreferences} />
             ) : (
               <AutomationSettingsPage section={section} automation={automation} />
             )}

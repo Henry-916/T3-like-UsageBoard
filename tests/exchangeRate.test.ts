@@ -158,7 +158,7 @@ describe('exchange rate service', () => {
     let now = Date.parse('2026-06-01T00:00:00.000Z')
     const service = createExchangeRateService({ userData, fetch: fn, now: () => now })
     expect(await service.refresh()).toEqual({
-      usdToCny: DEFAULT_USD_TO_CNY_RATE, source: 'fallback', fetchedAt: null
+      usdToCny: 6.67, source: 'fallback', fetchedAt: null
     })
     expect(fn).toHaveBeenCalledTimes(2)
     // `refreshRate` reads a snapshot right after the failed refresh; no immediate second attempt.

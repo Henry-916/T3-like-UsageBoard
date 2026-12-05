@@ -2,7 +2,7 @@ import { isValidElement, type ReactElement, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createElement } from 'react'
 import { describe, expect, it, vi } from 'vitest'
-import { TopBar } from '../src/renderer/components/TopBar'
+import { Segmented, TopBar } from '../src/renderer/components/TopBar'
 
 vi.mock('react', async (importOriginal) => ({
   ...await importOriginal<typeof import('react')>(),
@@ -11,13 +11,10 @@ vi.mock('react', async (importOriginal) => ({
   useEffect: () => {}
 }))
 
-function children(node: ReactNode): ReactElement<{
-  children?: ReactNode; 'aria-label'?: string; 'aria-pressed'?: boolean; className?: string; title?: string
-  onClick?: () => void
-}>[] {
+function children(node: ReactNode): ReactElement<any>[] {
   if (Array.isArray(node)) return node.flatMap(children)
   if (!isValidElement(node)) return []
-  const element = node as ReturnType<typeof children>[number]
+  const element = node as ReactElement<any>
   return [element, ...children(element.props.children)]
 }
 
@@ -50,30 +47,43 @@ describe('settings entry in the title bar', () => {
   })
 })
 
-describe('currency toggle in the title bar', () => {
-  it.each(['cost', 'tokens'] as const)('shows the current currency in the %s view', (view) => {
-    const html = renderToStaticMarkup(createElement(TopBar, { ...props, view, currency: 'USD', usdToCny: 7.25, onToggleCurrency: vi.fn() }))
-    expect(html).toContain('class="currency-toggle"')
-    expect(html).toContain('aria-label="切换费用币种"')
-    expect(html).toMatch(/aria-pressed="false"/)
-    expect(html).toContain('切换为人民币估算（1 USD ≈ 7.25 CNY）')
+describe('currency switch in the title bar', () => {
+  it.each(['cost', 'tokens'] as const)('shows the USD | CNY segmented control before the range in the %s view', (view) => {
+    const html = renderToStaticMarkup(createElement(TopBar, {
+      ...props, view, currency: 'USD', showCurrencySwitch: true, usdToCny: 7.256
+    }))
+    expect(html).toContain('aria-label="显示币种"')
+    expect(html).not.toContain('currency-toggle')
+    expect(html).toContain('title="美元（USD）"')
+    expect(html).toContain('title="人民币估算（1 USD ≈ 7.26 CNY）"')
     expect(html).toContain('>USD</button>')
+    expect(html).toContain('>CNY</button>')
+    // The currency control sits left of the time-range control.
+    expect(html.indexOf('aria-label="显示币种"')).toBeLessThan(html.indexOf('aria-label="时间范围"'))
   })
 
   it('stays hidden in the limits view', () => {
-    const html = renderToStaticMarkup(createElement(TopBar, { ...props, view: 'limits', currency: 'USD' }))
-    expect(html).not.toContain('currency-toggle')
+    const html = renderToStaticMarkup(createElement(TopBar, { ...props, view: 'limits', currency: 'USD', showCurrencySwitch: true }))
+    expect(html).not.toContain('aria-label="显示币种"')
   })
 
-  it('shows the estimated CNY state and toggles on click', () => {
-    const onToggleCurrency = vi.fn()
-    const nodes = children(TopBar({ ...props, currency: 'CNY', usdToCny: 7.256, onToggleCurrency }))
-    const button = nodes.find((node) => node.props.className === 'currency-toggle')!
-    expect(button.props['aria-pressed']).toBe(true)
-    expect(button.props.children).toBe('CNY')
-    // One shared rate format with the preferences page, so the hint cannot drift.
-    expect(button.props.title).toBe('按汇率估算（1 USD ≈ 7.26 CNY），点击切回 USD')
-    button.props.onClick!()
-    expect(onToggleCurrency).toHaveBeenCalledOnce()
+  it('stays hidden when the preference turns the switch off', () => {
+    const html = renderToStaticMarkup(createElement(TopBar, { ...props, view: 'cost', showCurrencySwitch: false }))
+    expect(html).not.toContain('aria-label="显示币种"')
+  })
+
+  it('marks the active currency and reports the chosen one', () => {
+    const onCurrency = vi.fn()
+    const nodes = children(TopBar({ ...props, currency: 'CNY', showCurrencySwitch: true, usdToCny: 7.256, onCurrency }))
+    const control = nodes.find((node) => node.type === Segmented && node.props.label === '显示币种')!
+    expect(control.props.value).toBe('CNY')
+    expect(control.props.options).toEqual([
+      { value: 'USD', label: 'USD', title: '美元（USD）' },
+      { value: 'CNY', label: 'CNY', title: '人民币估算（1 USD ≈ 7.26 CNY）' }
+    ])
+    control.props.onChange('USD')
+    expect(onCurrency).toHaveBeenCalledExactlyOnceWith('USD')
+    control.props.onChange('CNY')
+    expect(onCurrency).toHaveBeenLastCalledWith('CNY')
   })
 })

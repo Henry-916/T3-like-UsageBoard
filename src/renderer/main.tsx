@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { UsageApi } from '../shared/ipc'
 import { latestReleaseNote } from '../shared/releaseNotes'
-import { totalTokens, type UsageProviderKind } from '../shared/types'
+import { totalTokens, type DisplayCurrency, type UsageProviderKind } from '../shared/types'
 import { APP_VERSION } from '../shared/version'
 import { AppModals, type AppModal } from './AppModals'
 import { CostTokenView } from './components/CostTokenView'
@@ -44,11 +44,12 @@ function App() {
     useUsageData(range, keepHourlyWindow, preferencesReady)
   const limits = useLimitsData()
   const updates = useUpdates()
-  const { preferences: appPreferences, currency, usdToCny, save: saveAppPreferences, refresh: refreshExchangeRate } = useAppPreferences()
+  const { preferences: appPreferences, currency, showCurrencySwitch, usdToCny, save: saveAppPreferences } = useAppPreferences()
   const costDisplay = useMemo(() => ({ currency, usdToCny }), [currency, usdToCny])
-  const toggleCurrency = () => {
+  const selectCurrency = (next: DisplayCurrency) => {
+    if (next === currency) return
     setCurrencyError(false)
-    void saveAppPreferences({ currency: currency === 'CNY' ? 'USD' : 'CNY' }).catch(() => setCurrencyError(true))
+    void saveAppPreferences({ currency: next }).catch(() => setCurrencyError(true))
   }
   const activeRefreshing = view === 'limits' ? limits.refreshing : refreshing
   const refreshLimits = limits.refresh
@@ -217,7 +218,7 @@ function App() {
     <div className="app-shell">
       <TopBar hiddenProviders={hiddenProviders} range={range} view={view} refreshing={activeRefreshing} maximized={maximized}
         updates={updates} settingsAboutOpen={modal?.kind === 'settings' && modal.section === 'about'}
-        currency={currency} usdToCny={usdToCny} onToggleCurrency={toggleCurrency}
+        currency={currency} showCurrencySwitch={showCurrencySwitch} usdToCny={usdToCny} onCurrency={selectCurrency}
         onHiddenProviders={selectHiddenProviders} onRange={selectRange} onView={selectView} onRefresh={refreshActive}
         onSettings={() => setModal({ kind: 'settings', section: 'accounts' })}
         onWindow={(action) => void runWindowAction(action)} />
@@ -244,7 +245,7 @@ function App() {
       </main>
       <AppModals modal={modal} onModal={setModal} summary={summary} query={query} metric={metric}
         costDisplay={costDisplay} appPreferences={appPreferences}
-        onSaveAppPreferences={saveAppPreferences} onRefreshExchangeRate={refreshExchangeRate}
+        onSaveAppPreferences={saveAppPreferences}
         hiddenProviders={hiddenProviderSet} seenModels={seenModels} unpricedModels={unpricedModels}
         windowModelTokens={windowModelTokens} refreshPeriod={refreshPeriod}
         refreshProvider={refreshProvider} reprice={reprice} onAccountsChanged={refresh} updates={updates} />

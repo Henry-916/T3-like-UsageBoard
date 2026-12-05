@@ -19,7 +19,7 @@ export type AppModal =
 /** Keep the period → model → prices layers mounted in native top-layer order. */
 export function AppModals({ modal, onModal, summary, query, metric, hiddenProviders, seenModels,
   unpricedModels, windowModelTokens, refreshPeriod, refreshProvider, reprice, onAccountsChanged, updates,
-  costDisplay, appPreferences, onSaveAppPreferences, onRefreshExchangeRate }: {
+  costDisplay, appPreferences, onSaveAppPreferences }: {
   modal: AppModal | null
   onModal: (modal: AppModal | null) => void
   summary: UsageSummary | null
@@ -28,7 +28,6 @@ export function AppModals({ modal, onModal, summary, query, metric, hiddenProvid
   costDisplay?: CostDisplay
   appPreferences?: AppPreferencesSnapshot
   onSaveAppPreferences?: (patch: AppPreferencesPatch) => Promise<void>
-  onRefreshExchangeRate?: () => Promise<void>
   hiddenProviders: ReadonlySet<UsageProviderKind>
   seenModels: readonly string[]
   unpricedModels: ReadonlySet<string>
@@ -75,7 +74,7 @@ export function AppModals({ modal, onModal, summary, query, metric, hiddenProvid
           onClose={() => onModal(null)} onAccountsChanged={onAccountsChanged} updates={updates}
           models={seenModels} unpricedModels={unpricedModels} windowModelTokens={windowModelTokens}
           seenModelTokens={summary?.seenModelTokens} reprice={reprice}
-          appPreferences={appPreferences} onSaveAppPreferences={onSaveAppPreferences} onRefreshExchangeRate={onRefreshExchangeRate} />
+          appPreferences={appPreferences} onSaveAppPreferences={onSaveAppPreferences} />
       )}
     </>
   )
