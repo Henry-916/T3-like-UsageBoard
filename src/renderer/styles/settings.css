@@ -333,26 +333,6 @@
   align-items: center;
 }
 
-.preferences-rate-meta {
-  display: grid;
-  gap: 2px;
-  min-width: 0;
-}
-
-.preferences-rate-value {
-  color: var(--color-subtle);
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-  line-height: 1.4;
-  user-select: none;
-}
-
-.preferences-rate-source {
-  margin-inline-start: 6px;
-  color: #808088;
-  font-size: 11px;
-}
-
 .preferences-rate-actions {
   display: flex;
   flex: none;

@@ -37,12 +37,14 @@ function isValidRate(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 1 && value < 20
 }
 
+const roundAutomaticRate = (rate: number) => Math.round(rate * 100) / 100
+
 function snapshotFromCache(raw: unknown): ExchangeRateSnapshot | null {
   if (typeof raw !== 'object' || raw === null) return null
   const row = raw as Record<string, unknown>
   if (!isValidRate(row.usdToCny) || typeof row.fetchedAt !== 'string') return null
   if (!Number.isFinite(Date.parse(row.fetchedAt))) return null
-  return { usdToCny: row.usdToCny, source: 'cached', fetchedAt: row.fetchedAt }
+  return { usdToCny: roundAutomaticRate(row.usdToCny), source: 'cached', fetchedAt: row.fetchedAt }
 }
 
 export function createExchangeRateService(options: Options): ExchangeRateService {
@@ -90,7 +92,7 @@ export function createExchangeRateService(options: Options): ExchangeRateService
       const rates = (body as Record<string, unknown>).rates
       if (typeof rates !== 'object' || rates === null) return null
       const rate = (rates as Record<string, unknown>).CNY
-      return isValidRate(rate) ? rate : null
+      return isValidRate(rate) ? roundAutomaticRate(rate) : null
     } catch {
       return null
     }

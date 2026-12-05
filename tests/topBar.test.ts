@@ -62,6 +62,13 @@ describe('currency switch in the title bar', () => {
     expect(html.indexOf('aria-label="显示币种"')).toBeLessThan(html.indexOf('aria-label="时间范围"'))
   })
 
+  it('pads the automatic rate to two digits without truncating a manual rate', () => {
+    const automatic = renderToStaticMarkup(createElement(TopBar, { ...props, usdToCny: 6.7 }))
+    expect(automatic).toContain('1 USD ≈ 6.70 CNY')
+    const manual = renderToStaticMarkup(createElement(TopBar, { ...props, usdToCny: 6.685123, manualExchangeRate: true }))
+    expect(manual).toContain('1 USD ≈ 6.685123 CNY')
+  })
+
   it('stays hidden in the limits view', () => {
     const html = renderToStaticMarkup(createElement(TopBar, { ...props, view: 'limits', currency: 'USD', showCurrencySwitch: true }))
     expect(html).not.toContain('aria-label="显示币种"')

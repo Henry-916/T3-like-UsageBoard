@@ -7,13 +7,6 @@ const USD = new Intl.NumberFormat('zh-CN', {
   minimumFractionDigits: 2,
   maximumFractionDigits: 2
 })
-const CNY = new Intl.NumberFormat('zh-CN', {
-  style: 'currency',
-  currency: 'CNY',
-  currencyDisplay: 'narrowSymbol',
-  minimumFractionDigits: 2,
-  maximumFractionDigits: 2
-})
 const CNY_AXIS = new Intl.NumberFormat('zh-CN', {
   style: 'currency',
   currency: 'CNY',
@@ -21,13 +14,83 @@ const CNY_AXIS = new Intl.NumberFormat('zh-CN', {
   minimumFractionDigits: 0,
   maximumFractionDigits: 0
 })
+// A non-zero amount below the rate's precision keeps one significant digit
+// instead of collapsing to ¥0.00.
+const CNY_SMALL = new Intl.NumberFormat('zh-CN', {
+  style: 'currency',
+  currency: 'CNY',
+  currencyDisplay: 'narrowSymbol',
+  maximumSignificantDigits: 1
+})
 const INTEGER = new Intl.NumberFormat('en-US')
 const TOKEN_SUFFIXES = ['K', 'M', 'B', 'T'] as const
+
+const DEFAULT_CNY_FRACTION_DIGITS = 2
+const MAX_CNY_FRACTION_DIGITS = 6
 
 /** The currency a cost view renders in, with the rate used for CNY estimates. */
 export interface CostDisplay {
   currency: DisplayCurrency
   usdToCny: number
+  /** Decimals the active rate carries: 0..6, default 2 (automatic/fallback rates). */
+  usdToCnyFractionDigits?: number
+}
+
+/** CNY decimals follow the active rate, clamped to 0..6 and defaulting to 2. */
+export function cnyFractionDigits(display?: CostDisplay): number {
+  const digits = display?.usdToCnyFractionDigits
+  if (typeof digits !== 'number' || !Number.isFinite(digits)) return DEFAULT_CNY_FRACTION_DIGITS
+  return Math.min(MAX_CNY_FRACTION_DIGITS, Math.max(0, Math.round(digits)))
+}
+
+const cnyFormatters = new Map<number, Intl.NumberFormat>()
+const cnyPlainFormatters = new Map<number, Intl.NumberFormat>()
+const CNY_PLAIN_SMALL = new Intl.NumberFormat('zh-CN', {
+  maximumSignificantDigits: 1,
+  useGrouping: false
+})
+
+function cnyFormatter(digits: number): Intl.NumberFormat {
+  let formatter = cnyFormatters.get(digits)
+  if (!formatter) {
+    formatter = new Intl.NumberFormat('zh-CN', {
+      style: 'currency',
+      currency: 'CNY',
+      currencyDisplay: 'narrowSymbol',
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits
+    })
+    cnyFormatters.set(digits, formatter)
+  }
+  return formatter
+}
+
+function cnyPlainFormatter(digits: number): Intl.NumberFormat {
+  let formatter = cnyPlainFormatters.get(digits)
+  if (!formatter) {
+    formatter = new Intl.NumberFormat('zh-CN', {
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits,
+      useGrouping: false
+    })
+    cnyPlainFormatters.set(digits, formatter)
+  }
+  return formatter
+}
+
+/**
+ * Removes binary multiplication noise before formatting: 1.5 * 6.67 is stored
+ * as 10.004999999999999 but must display like the decimal product 10.005.
+ * Keep 15 significant digits so high-value totals retain their fractional
+ * precision while the binary rounding residue is removed.
+ */
+function normalizeAmount(value: number): number {
+  return Number.isFinite(value) && value !== 0 ? Number(value.toPrecision(15)) : value
+}
+
+/** True when a finite non-zero value rounds to zero at this many decimals. */
+function roundsToZero(value: number, digits: number): boolean {
+  return value !== 0 && Number.isFinite(value) && Math.abs(value) < 0.5 * 10 ** -digits
 }
 
 /** Converts a USD amount into the display currency; USD passes through untouched. */
@@ -37,7 +100,20 @@ export function convertUsdCost(usd: number, display?: CostDisplay): number {
 
 /** Formats an amount already expressed in the display currency, without converting. */
 export function formatConvertedCost(value: number, display?: CostDisplay): string {
-  return display?.currency === 'CNY' ? CNY.format(value) : USD.format(value)
+  if (display?.currency !== 'CNY') return USD.format(value)
+  const amount = normalizeAmount(value)
+  const digits = cnyFractionDigits(display)
+  return roundsToZero(amount, digits) ? CNY_SMALL.format(amount) : cnyFormatter(digits).format(amount)
+}
+
+/**
+ * Formats a CNY unit price as a bare number (no currency symbol or grouping) at
+ * the active rate's precision. Used by the model dialog's price note.
+ */
+export function formatCnyPrice(value: number, display?: CostDisplay): string {
+  const amount = normalizeAmount(value)
+  const digits = cnyFractionDigits(display)
+  return roundsToZero(amount, digits) ? CNY_PLAIN_SMALL.format(amount) : cnyPlainFormatter(digits).format(amount)
 }
 
 /** Formats a USD amount for the active display currency. */

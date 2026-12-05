@@ -14,11 +14,6 @@ export function parseRateInput(input: string): RateInput {
   return { kind: 'value', value }
 }
 
-export function rateSourceLabel(preferences: AppPreferencesSnapshot): '自动' | '手动' | '离线默认' {
-  if (preferences.customUsdToCnyRate !== null) return '手动'
-  return preferences.exchangeRate.source === 'fallback' ? '离线默认' : '自动'
-}
-
 interface Props {
   preferences?: AppPreferencesSnapshot
   onSave?: (patch: AppPreferencesPatch) => Promise<void>
@@ -51,8 +46,6 @@ export function PreferencesSettings({ preferences, onSave }: Props) {
   }
 
   const manualRate = preferences.customUsdToCnyRate
-  const effectiveRate = manualRate ?? preferences.exchangeRate.usdToCny
-  const source = rateSourceLabel(preferences)
   const busy = pending > 0
   const rateValue = draft ?? (manualRate === null ? '' : String(manualRate))
   const canResetRate = manualRate !== null || draft !== null || rateIntent.current === 'manual'
@@ -150,16 +143,10 @@ export function PreferencesSettings({ preferences, onSave }: Props) {
           </span>
         </div>
         <div className="preferences-row preferences-rate-row">
-          <div className="preferences-rate-meta">
-            <label className="preferences-label" htmlFor={rateId}>参考汇率</label>
-            <span className="preferences-rate-value">
-              {`1 USD ≈ ${formatRate(effectiveRate)} CNY`}
-              <span className="preferences-rate-source">{source}</span>
-            </span>
-          </div>
+          <label className="preferences-label" htmlFor={rateId}>自定义汇率</label>
           <div className="preferences-rate-actions">
             <input id={rateId} className="preferences-rate-input" type="text" inputMode="decimal"
-              aria-label="参考汇率（手动 USD 到 CNY）" aria-invalid={rateError ? true : undefined}
+              aria-label="自定义汇率（手动 USD 到 CNY）" aria-invalid={rateError ? true : undefined}
               aria-describedby={rateError ? rateErrorId : undefined}
               placeholder={formatRate(preferences.exchangeRate.usdToCny)} value={rateValue}
               onChange={(event) => {

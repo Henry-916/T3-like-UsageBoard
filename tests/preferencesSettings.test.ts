@@ -1,7 +1,7 @@
 import { isValidElement, type ReactElement, type ReactNode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AppPreferencesSnapshot } from '../src/shared/types'
-import { PreferencesSettings, parseRateInput, rateSourceLabel } from '../src/renderer/components/PreferencesSettings'
+import { PreferencesSettings, parseRateInput } from '../src/renderer/components/PreferencesSettings'
 
 vi.mock('react', async (importOriginal) => ({
   ...await importOriginal<typeof import('react')>(),
@@ -96,12 +96,6 @@ describe('rate input parsing', () => {
   ] as const)('parses %j', (input, expected) => {
     expect(parseRateInput(input)).toEqual(expected)
   })
-
-  it('names the source used by the shown rate', () => {
-    expect(rateSourceLabel(snapshot())).toBe('自动')
-    expect(rateSourceLabel(snapshot({ exchangeRate: { usdToCny: 7.25, source: 'fallback', fetchedAt: null } }))).toBe('离线默认')
-    expect(rateSourceLabel(snapshot({ customUsdToCnyRate: 7.4 }))).toBe('手动')
-  })
 })
 
 describe('PreferencesSettings', () => {
@@ -112,25 +106,33 @@ describe('PreferencesSettings', () => {
       .toEqual(['启动', '费用显示'])
     expect(phaseSwitch(nodes).map((node) => node.props.checked)).toEqual([false, true, true])
     const labels = nodes.filter((node) => node.type === 'label' && node.props.className === 'preferences-label')
-    expect(labels.map((node) => node.props.children)).toEqual(['开机自启', '启动到托盘', '显示币种切换', '参考汇率'])
+    expect(labels.map((node) => node.props.children)).toEqual(['开机自启', '启动到托盘', '显示币种切换', '自定义汇率'])
   })
 
-  it('shows the effective rate with its source and the automatic rate as the placeholder', () => {
-    const { render } = setup(snapshot())
+  it('keeps only the label, the field and reset, with the automatic rate as the placeholder', () => {
+    const { render } = setup(snapshot({
+      exchangeRate: { usdToCny: 6.68063, source: 'live', fetchedAt: '2026-12-04T00:00:00.000Z' }
+    }))
     const nodes = render()
-    const value = nodes.find((node) => node.props.className === 'preferences-rate-value')!
-    expect([value.props.children].flat()).toContain('1 USD ≈ 7.25 CNY')
-    expect(value.props.children[1].props.children).toBe('自动')
-    expect(rateInput(nodes).props.placeholder).toBe('7.25')
+    const row = nodes.find((node) => node.props.className?.includes('preferences-rate-row'))!
+    expect(row.props.children).toHaveLength(2)
+    expect(row.props.children[0].type).toBe('label')
+    expect(row.props.children[1].props.className).toBe('preferences-rate-actions')
+    expect(nodes.some((node) => node.props.className === 'preferences-rate-value')).toBe(false)
+    expect(nodes.some((node) => node.props.className === 'preferences-rate-source')).toBe(false)
+    expect(nodes.some((node) => typeof node.props.children === 'string' && node.props.children.includes('USD ≈'))).toBe(false)
+    const input = rateInput(nodes)
+    expect(input.props.placeholder).toBe('6.68')
+    expect(input.props['aria-label']).toBe('自定义汇率（手动 USD 到 CNY）')
+    expect(input.props.value).toBe('')
   })
 
-  it('keeps significant digits for a tiny manual rate instead of showing zero', () => {
+  it('shows a manual rate in the field and keeps the automatic rate in the placeholder', () => {
     const { render } = setup(snapshot({ customUsdToCnyRate: 0.0004 }))
     const nodes = render()
-    const value = nodes.find((node) => node.props.className === 'preferences-rate-value')!
-    expect([value.props.children].flat()).toContain('1 USD ≈ 0.0004 CNY')
-    expect([value.props.children].flat()).not.toContain('1 USD ≈ 0.00 CNY')
-    expect(rateInput(nodes).props.value).toBe('0.0004')
+    const input = rateInput(nodes)
+    expect(input.props.value).toBe('0.0004')
+    expect(input.props.placeholder).toBe('7.25')
   })
 
   it('saves each switch with a focused patch', async () => {

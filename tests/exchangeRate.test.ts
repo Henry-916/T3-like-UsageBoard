@@ -45,7 +45,7 @@ const settle = (check: () => unknown) => vi.waitFor(check, { timeout: 5000 })
 describe('exchange rate service', () => {
   it('uses the primary source and writes the atomic cache', async () => {
     const userData = await userDataDir()
-    const { fn, calls } = fetchMock({ [PRIMARY]: reply(rateBody(7.31)) })
+    const { fn, calls } = fetchMock({ [PRIMARY]: reply(rateBody(6.68063)) })
     const onUpdated = vi.fn()
     const service = createExchangeRateService({ userData, fetch: fn, onUpdated })
     const before = await service.getSnapshot()
@@ -53,9 +53,9 @@ describe('exchange rate service', () => {
     await settle(() => expect(onUpdated).toHaveBeenCalledOnce())
     expect(calls).toEqual([PRIMARY])
     const live = onUpdated.mock.calls[0][0]
-    expect(live).toMatchObject({ usdToCny: 7.31, source: 'live' })
+    expect(live).toMatchObject({ usdToCny: 6.68, source: 'live' })
     expect(JSON.parse(await readFile(join(userData, 'exchange-rate.json'), 'utf8')))
-      .toEqual({ usdToCny: 7.31, fetchedAt: live.fetchedAt })
+      .toEqual({ usdToCny: 6.68, fetchedAt: live.fetchedAt })
   })
 
   it('falls back to the backup source when the primary rejects', async () => {
@@ -86,7 +86,7 @@ describe('exchange rate service', () => {
   it('trusts a fresh cache without any network request', async () => {
     const userData = await userDataDir()
     const fetchedAt = new Date('2026-06-01T00:00:00.000Z').toISOString()
-    await writeFile(join(userData, 'exchange-rate.json'), JSON.stringify({ usdToCny: 7.4, fetchedAt }))
+    await writeFile(join(userData, 'exchange-rate.json'), JSON.stringify({ usdToCny: 7.4032, fetchedAt }))
     const { fn } = fetchMock({})
     const service = createExchangeRateService({
       userData, fetch: fn, now: () => Date.parse(fetchedAt) + 60_000

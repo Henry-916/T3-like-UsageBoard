@@ -168,13 +168,17 @@ it('converts the effective price note to CNY when the display currency is CNY', 
   expect(html).toContain('峰期（¥/M）')
   expect(html).toContain('谷期（¥/M）')
   expect(html).not.toContain('US$/M')
-  // Peak keeps the base rate, off-peak halves it; both are converted at 6.67.
+  // Peak keeps the base rate, off-peak halves it; both are converted at 6.67
+  // and rounded to the automatic rate's two decimals.
   expect(html).toContain('>6.67<')
-  expect(html).toContain('>3.335<')
+  expect(html).toContain('>3.34<')
   expect(html).toContain('>13.34<')
-  expect(html).toContain('>1.6675<')
+  expect(html).toContain('>1.67<')
   expect(html).toContain('>20.01<')
-  expect(html).toContain('>10.005<')
+  expect(html).toContain('>10.01<')
+  expect(html).not.toContain('3.335')
+  expect(html).not.toContain('1.6675')
+  expect(html).not.toContain('10.005')
 })
 
 it('converts the regular and tier prices in the CNY price note', () => {
@@ -197,10 +201,10 @@ it('converts the regular and tier prices in the CNY price note', () => {
   }))
   expect(html).toContain('价格（¥/M）')
   expect(html).not.toContain('US$/M')
-  expect(html).toContain('超过 1M：输入 15')
-  expect(html).toContain('输出 30')
-  expect(html).toContain('缓存读取 7.5')
-  expect(html).toContain('缓存创建 20')
+  expect(html).toContain('超过 1M：输入 15.00')
+  expect(html).toContain('输出 30.00')
+  expect(html).toContain('缓存读取 7.50')
+  expect(html).toContain('缓存创建 20.00')
 })
 
 it('converts each multi-schedule price in the CNY price note', () => {
@@ -229,8 +233,29 @@ it('converts each multi-schedule price in the CNY price note', () => {
   }))
   expect(html).toContain('价格（¥/M）')
   expect(html).not.toContain('US$/M')
-  expect(html).toContain('（入 20 · 出 40）')
-  expect(html).toContain('（入 5 · 出 10）')
+  expect(html).toContain('（入 20.00 · 出 40.00）')
+  expect(html).toContain('（入 5.00 · 出 10.00）')
+})
+
+it('follows a manual rate precision and keeps tiny CNY unit prices visible', () => {
+  const html = renderToStaticMarkup(createElement(UsageModelDialog, {
+    model: { provider: 'opencode', model: 'alpha' },
+    buckets: [fill('alpha', 1, 1000)],
+    query: { sinceDay: '2026-11-01', untilDay: '2026-11-24', timeZone: 'Asia/Shanghai' },
+    metric: 'cost',
+    hiddenProviders: new Set<UsageProviderKind>(),
+    costDisplay: { currency: 'CNY', usdToCny: 6.685, usdToCnyFractionDigits: 3 },
+    price: { inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 0.00001 },
+    onRefresh: async () => undefined,
+    onPrice: () => undefined, onClose: () => undefined
+  }))
+  expect(html).toContain('价格（¥/M）')
+  // 1 USD * 6.685 keeps all three manual decimals.
+  expect(html).toContain('>6.685<')
+  // 0.00001 USD * 6.685 would round to 0.000 at three decimals, so it keeps
+  // the first significant digit instead of showing a misleading zero.
+  expect(html).toContain('>0.00007<')
+  expect(html).not.toContain('>0.000<')
 })
 
 it('keeps raw US$ prices when the display currency is USD', () => {

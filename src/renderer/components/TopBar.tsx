@@ -49,7 +49,7 @@ function placePopover(panel: HTMLDivElement | null, trigger: HTMLButtonElement |
 }
 
 export function TopBar({ hiddenProviders, range, view, refreshing, maximized, updates, settingsAboutOpen,
-  currency = 'USD', showCurrencySwitch = true, usdToCny = DEFAULT_USD_TO_CNY_RATE, onCurrency,
+  currency = 'USD', showCurrencySwitch = true, usdToCny = DEFAULT_USD_TO_CNY_RATE, manualExchangeRate = false, onCurrency,
   onHiddenProviders, onRange, onView, onRefresh, onSettings, onWindow }: {
   hiddenProviders: readonly UsageProviderKind[]; range: UsageRange; view: UsageView; refreshing: boolean; maximized: boolean
   updates: UpdateControls
@@ -57,6 +57,7 @@ export function TopBar({ hiddenProviders, range, view, refreshing, maximized, up
   currency?: DisplayCurrency
   showCurrencySwitch?: boolean
   usdToCny?: number
+  manualExchangeRate?: boolean
   onCurrency?: (currency: DisplayCurrency) => void
   onHiddenProviders: (providers: UsageProviderKind[]) => void
   onRange: (range: UsageRange) => void
@@ -80,7 +81,7 @@ export function TopBar({ hiddenProviders, range, view, refreshing, maximized, up
   const maximizeLabel = maximized ? '向下还原' : '最大化'
   const currencyOptions: readonly { value: DisplayCurrency; label: string; title: string }[] = [
     { value: 'USD', label: 'USD', title: '美元（USD）' },
-    { value: 'CNY', label: 'CNY', title: `人民币估算（1 USD ≈ ${formatRate(usdToCny)} CNY）` }
+    { value: 'CNY', label: 'CNY', title: `人民币估算（1 USD ≈ ${formatRate(usdToCny, manualExchangeRate)} CNY）` }
   ]
   const updateStatus = updates.state?.status
   const showUpdate = showUpdateCapsule(updates.state)

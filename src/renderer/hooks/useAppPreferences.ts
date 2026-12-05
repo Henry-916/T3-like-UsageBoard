@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { DEFAULT_USD_TO_CNY_RATE, type AppPreferencesPatch, type AppPreferencesSnapshot, type DisplayCurrency } from '../../shared/types'
+import { rateFractionDigits } from '../currencyPresentation'
 
 export function useAppPreferences() {
   const [snapshot, setSnapshot] = useState<AppPreferencesSnapshot>()
@@ -40,9 +41,11 @@ export function useAppPreferences() {
   const showCurrencySwitch = snapshot?.showCurrencySwitch ?? true
   // Hiding the switch overrides display only; it doesn't erase the user's choice.
   const currency = showCurrencySwitch ? (pendingCurrency ?? snapshot?.currency ?? 'USD') : 'USD'
-  const usdToCny = snapshot?.customUsdToCnyRate ?? snapshot?.exchangeRate.usdToCny ?? DEFAULT_USD_TO_CNY_RATE
+  const manualRate = snapshot?.customUsdToCnyRate ?? null
+  const usdToCny = manualRate ?? snapshot?.exchangeRate.usdToCny ?? DEFAULT_USD_TO_CNY_RATE
   return {
     preferences: snapshot,
-    currency, showCurrencySwitch, usdToCny, save
+    currency, showCurrencySwitch, usdToCny, usdToCnyFractionDigits: rateFractionDigits(manualRate),
+    manualExchangeRate: manualRate !== null, save
   }
 }

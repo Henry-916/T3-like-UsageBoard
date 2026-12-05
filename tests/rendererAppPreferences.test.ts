@@ -58,7 +58,7 @@ describe('renderer app preferences', () => {
     push({ ...initial, currency: 'CNY', customUsdToCnyRate: 8 })
     initialRead.resolve(initial)
     await initialRead.promise
-    expect(render()).toMatchObject({ currency: 'CNY', usdToCny: 8 })
+    expect(render()).toMatchObject({ currency: 'CNY', usdToCny: 8, usdToCnyFractionDigits: 0 })
 
     hooks.cleanup?.()
     hooks.cleanup = undefined
@@ -99,6 +99,14 @@ describe('renderer app preferences', () => {
     const { render, push } = fixture()
     expect(render().usdToCny).toBe(6.67)
     push({ ...initial, currency: 'CNY', exchangeRate: { source: 'live', fetchedAt: '2026-12-04T00:00:00Z', usdToCny: 7.31 } })
-    expect(render()).toMatchObject({ currency: 'CNY', usdToCny: 7.31 })
+    expect(render()).toMatchObject({ currency: 'CNY', usdToCny: 7.31, usdToCnyFractionDigits: 2 })
   })
+
+  it.each([[6.7, 1], [6.685, 3], [6.685123, 6], [1e-7, 6]])(
+    'derives numeric precision from manual rate %s', (rate, digits) => {
+      const { render, push } = fixture()
+      push({ ...initial, currency: 'CNY', customUsdToCnyRate: rate })
+      expect(render()).toMatchObject({ usdToCny: rate, usdToCnyFractionDigits: digits })
+    }
+  )
 })

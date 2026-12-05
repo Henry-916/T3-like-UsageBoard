@@ -2,7 +2,7 @@ import { CircleHelp, RefreshCw } from 'lucide-react'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { UsageBucket, UsageModelPrice, UsageProviderKind, UsageSummaryInput } from '../../shared/types'
 import { describePeakSchedules, peakPeriodLabel } from '../../shared/pricingMultipliers'
-import { convertUsdCost, formatCost, formatPercent, formatTokens, type CostDisplay } from '../../shared/usageFormat'
+import { convertUsdCost, formatCost, formatCnyPrice, formatPercent, formatTokens, type CostDisplay } from '../../shared/usageFormat'
 import { formatUsageCost, formatCacheHitRate, providerInfo, trendTitle, usageFigures, usageSegments, visibleUsage, type UsageMetric, type UsageModel } from '../usagePresentation'
 import { useDaySnapshot } from '../hooks/useDaySnapshot'
 import { ModelSwitcher, modelSwitcherItems } from './ModelSwitcher'
@@ -170,7 +170,9 @@ function priceText(value: number): string {
 
 /** A compact per-million price rendered in the active display currency. */
 function priceLabel(usd: number, display?: CostDisplay): string {
-  return priceText(convertUsdCost(usd, display))
+  const converted = convertUsdCost(usd, display)
+  // CNY follows the active rate's decimals; USD keeps the compact six-digit form.
+  return display?.currency === 'CNY' ? formatCnyPrice(converted, display) : priceText(converted)
 }
 
 function peakPriceParts(price: UsageModelPrice, factor: number, display?: CostDisplay): string[] {

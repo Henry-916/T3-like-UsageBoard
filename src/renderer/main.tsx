@@ -44,8 +44,9 @@ function App() {
     useUsageData(range, keepHourlyWindow, preferencesReady)
   const limits = useLimitsData()
   const updates = useUpdates()
-  const { preferences: appPreferences, currency, showCurrencySwitch, usdToCny, save: saveAppPreferences } = useAppPreferences()
-  const costDisplay = useMemo(() => ({ currency, usdToCny }), [currency, usdToCny])
+  const { preferences: appPreferences, currency, showCurrencySwitch, usdToCny, usdToCnyFractionDigits, manualExchangeRate,
+    save: saveAppPreferences } = useAppPreferences()
+  const costDisplay = useMemo(() => ({ currency, usdToCny, usdToCnyFractionDigits }), [currency, usdToCny, usdToCnyFractionDigits])
   const selectCurrency = (next: DisplayCurrency) => {
     if (next === currency) return
     setCurrencyError(false)
@@ -218,7 +219,8 @@ function App() {
     <div className="app-shell">
       <TopBar hiddenProviders={hiddenProviders} range={range} view={view} refreshing={activeRefreshing} maximized={maximized}
         updates={updates} settingsAboutOpen={modal?.kind === 'settings' && modal.section === 'about'}
-        currency={currency} showCurrencySwitch={showCurrencySwitch} usdToCny={usdToCny} onCurrency={selectCurrency}
+        currency={currency} showCurrencySwitch={showCurrencySwitch} usdToCny={usdToCny}
+        manualExchangeRate={manualExchangeRate} onCurrency={selectCurrency}
         onHiddenProviders={selectHiddenProviders} onRange={selectRange} onView={selectView} onRefresh={refreshActive}
         onSettings={() => setModal({ kind: 'settings', section: 'accounts' })}
         onWindow={(action) => void runWindowAction(action)} />
