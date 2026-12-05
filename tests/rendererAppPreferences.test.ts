@@ -86,11 +86,11 @@ describe('renderer app preferences', () => {
     expect(render()).toMatchObject({ currency: 'CNY', preferences: { currency: 'CNY' } })
   })
 
-  it('forces USD while hidden and restores the saved currency when re-enabled', () => {
+  it('keeps the selected currency when the TopBar switcher is hidden', () => {
     const { render, push } = fixture()
     const selected = { ...initial, currency: 'CNY' } as const
     push({ ...selected, showCurrencySwitch: false })
-    expect(render()).toMatchObject({ currency: 'USD', showCurrencySwitch: false, preferences: { currency: 'CNY' } })
+    expect(render()).toMatchObject({ currency: 'CNY', showCurrencySwitch: false, preferences: { currency: 'CNY' } })
     push(selected)
     expect(render()).toMatchObject({ currency: 'CNY', showCurrencySwitch: true })
   })

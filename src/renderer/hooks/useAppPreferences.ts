@@ -39,8 +39,8 @@ export function useAppPreferences() {
   }, [apply])
 
   const showCurrencySwitch = snapshot?.showCurrencySwitch ?? true
-  // Hiding the switch overrides display only; it doesn't erase the user's choice.
-  const currency = showCurrencySwitch ? (pendingCurrency ?? snapshot?.currency ?? 'USD') : 'USD'
+  // Hiding the TopBar switcher keeps whichever display currency is already active.
+  const currency = pendingCurrency ?? snapshot?.currency ?? 'USD'
   const manualRate = snapshot?.customUsdToCnyRate ?? null
   const usdToCny = manualRate ?? snapshot?.exchangeRate.usdToCny ?? DEFAULT_USD_TO_CNY_RATE
   return {
