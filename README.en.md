@@ -28,15 +28,15 @@ If you use **Codex, Claude Code, OpenCode, or Antigravity** on Windows and want 
 
 ### Standalone Desktop & Incremental Additions
 
-- **Windows System Tray & Compact Quota Popover**: Closing the window minimizes to the system tray (with optional launch-at-startup). Left-click the tray icon to open a 360px borderless popover showing remaining quotas, pace ticks, local reset times, and reset credit counts without opening the main window.
-- **One-Click Multi-Account Switching**: Switch active **Codex** and **Antigravity** accounts directly from the tray popover, the Accounts tab, or Account Management (confirmation dialog with Cancel focused by default, automatic encrypted snapshots to prevent refresh-token collisions, and targeted client restart without killing CLI sessions).
-- **Isolated In-App Multi-Account Login**: Automatically discovers native local logins and lets you sign in to additional accounts inside isolated profiles (OAuth links are auto-copied without hijacking your browser; OpenCode supports Go API keys). Credentials are encrypted via Windows native `safeStorage` without modifying existing tool configs, and Antigravity tokens auto-renew in isolation via local `agy` CLI.
-- **Provider-Isolated Pricing & Peak-Hour Presets**: Aggregates models per upstream provider (`<provider>/<model>`), bundles a `models.dev` pricing snapshot with background updates, supports official presets with peak/off-peak multiplier toggles, and read-only loads custom rates from local `opencode.json` / `opencode.jsonc`. Unknown relay prefixes are marked unpriced rather than guessed.
-- **Installer & Portable Builds with In-App Updates**: Ships as both an NSIS installer and a standalone portable executable, with built-in GitHub Releases update checking and downloads.
+- **Windows System Tray & Compact Quota Popover**: Starts minimized to the tray by default, minimizes to tray on window close, and supports launch-at-startup. Left-click the tray icon to open a 360px borderless popover showing remaining quotas, pace ticks, local reset times, and reset credit counts (hover for expiry countdown) without opening the main window.
+- **One-Click Multi-Account Switching & Isolated Login**: Switch active **Codex** and **Antigravity** accounts directly from the tray popover, the Accounts tab, or Settings → Accounts (confirmation dialog with Cancel focused by default, automatic encrypted snapshots to prevent refresh-token collisions, and targeted client restart without killing CLI sessions). Automatically discovers native logins and supports isolated in-app logins (OAuth links auto-copied without hijacking your browser; OpenCode supports Go API keys) encrypted via Windows `safeStorage`, with isolated `agy` CLI token renewal for Antigravity.
+- **Opt-In Background Automation**: Disabled by default. Includes **Auto Wakeup** (sends a minimal prompt in an isolated temporary directory once a short-term Antigravity, Codex, or Claude Code window resets to kick off the next timer) and **Codex Auto Reset** (redeems expiring reset credits 5 minutes before expiry while quota is used, with configurable advance reminder or silent execution and one-click cancellation), per-account exclusions, and a 20-entry execution history.
+- **Provider-Isolated Pricing, Peak-Hour Presets & Dual Currency**: Aggregates models per upstream provider (`<provider>/<model>`), bundles a `models.dev` pricing snapshot with background updates, supports official presets with peak/off-peak toggles and context tiers, read-only loads custom rates from local `opencode.json` / `opencode.jsonc`, and marks unknown relay prefixes as unpriced rather than guessing. Top bar offers a `USD / CNY` switcher powered by daily reference rates (with custom rate override and optional switcher hiding).
+- **Unified Settings & In-App Updates**: A single Settings dialog centralizes Accounts, Model Prices, Preferences, Automation, and Release Notes history. Ships as both an NSIS installer and a standalone portable executable with built-in GitHub Releases update checking and downloads.
 
 ### Core Capabilities Adapted from T3 Code
 
-- **OLED-Black Usage Dashboard**: Track cost and token trends across `24h / 7d / 30d / 90d`, filter by provider, inspect 4-segment breakdowns (`Cache Read / Cache Write / Input / Output`), and drill into per-model rate tables.
+- **OLED-Black Usage Dashboard**: Track cost and token trends across `24h / 7d / 30d / 90d`, filter by provider, inspect 4-segment breakdowns (`Cache Read / Cache Write / Input / Output`) and cache hit-rate metrics/curves, drill into per-day/per-hour and per-model breakdowns, switch models in-place, and view effective rate tables.
 - **Live Quota & Reset Credits**: Side-by-side multi-account quota bars with pace markers, recovery estimates, reset countdowns, and confirmation-guarded Codex reset credit redemption.
 
 ---
@@ -55,7 +55,7 @@ Download the latest Windows x64 build from [**GitHub Releases**](https://github.
 
 ### Tray & Shortcuts
 
-- **System Tray**: Left-click to toggle the live quota popover; right-click to open the main window, toggle launch-at-startup, check for updates, or quit.
+- **System Tray**: Left-click to toggle the live quota popover; right-click to open the main window or quit (launch-at-startup, start-to-tray, and update checks live under Settings).
 - **Shortcuts**: `C` Cost / `T` Tokens / `A` Accounts, `Ctrl+Shift+1`–`4` switch time range, `R` refresh, `Esc` dismiss popovers or hide to tray.
 
 ---
@@ -66,6 +66,10 @@ Download the latest Windows x64 build from [**GitHub Releases**](https://github.
   <img src="docs/assets/preview-accounts.png" alt="Multi-account live quota view" width="88%" />
 </p>
 
+<p align="center">
+  <img src="docs/assets/preview-settings.png" alt="Unified Settings and Auto Wakeup configuration" width="88%" />
+</p>
+
 > All screenshots above are rendered with fictional demo data.
 
 ---
@@ -73,9 +77,9 @@ Download the latest Windows x64 build from [**GitHub Releases**](https://github.
 ## Privacy & Security
 
 - **Local-First, No Custom Backend**: All history logs are parsed locally. Prompts, conversation logs, emails, and API keys are never uploaded to any third-party backend.
-- **Minimal Network Calls**: Outbound requests are limited to official provider quota endpoints, public pricing metadata from `models.dev`, and GitHub Releases update checks.
+- **Minimal Official & Public Network Calls**: Outbound requests are limited to official provider quota endpoints, public pricing metadata from `models.dev`, a daily public FX rate lookup (`open.er-api.com` / `api.frankfurter.dev`), and GitHub Releases update checks. Automation features are off by default and only issue isolated wakeup prompts or credit redemptions when explicitly enabled.
 - **OS-Level Credential Encryption**: In-app logins and imported credentials are encrypted using Windows `safeStorage` under `%APPDATA%\t3-like-usageboard`. Reading `opencode.json` projects only model pricing fields and never reads or caches secrets.
-- **Irreversible Action Guard**: Redeeming a Codex reset credit requires explicit confirmation (defaulting focus to Cancel) and cannot be undone once confirmed.
+- **Irreversible Action Guard**: Manual Codex reset credit redemption requires explicit confirmation (defaulting focus to Cancel) and cannot be undone once confirmed. Auto Reset is disabled by default and shows a 3-hour advance reminder card with one-click cancellation when enabled.
 
 ---
 
@@ -84,7 +88,7 @@ Download the latest Windows x64 build from [**GitHub Releases**](https://github.
 <details>
 <summary><strong>Why do some models show as unpriced?</strong></summary>
 
-Models behind unknown or private relay prefixes are intentionally marked unpriced instead of guessing rates. You can pick an official preset or set custom rates under Settings → Custom Model Prices.
+Models behind unknown or private relay prefixes are intentionally marked unpriced instead of guessing rates. You can pick an official preset or set custom rates under Settings → Model Prices.
 </details>
 
 <details>
