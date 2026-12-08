@@ -13,6 +13,25 @@ export interface ReleaseNote {
 export const releaseNote: ReleaseNote = {
   version: APP_VERSION,
   markdown: `
+### Antigravity
+- 额度查询改由官方 \`agy usage --json\` 完成；非活跃账号停止 5 分钟后台轮询，仅手动刷新与开启自动唤醒的窗口到期时按需更新。
+- 恢复非活跃账号的定点自动唤醒：仅在 5 小时窗口到期时通过临时沙盒执行官方 \`agy\`，令牌轮转安全回写，不触碰系统凭据。
+
+### Codex
+- 额度查询与重置券核销全面切换为官方 \`codex app-server\`，移除内部接口直调与客户端标识伪装。
+- 补齐沙盒令牌安全回写：CLI 刷新或轮转登录态后按对比写回原凭据，外部已变更时自动跳过。
+
+### Claude Code
+- 改用官方 \`statusLine\` 机制零请求被动同步额度，自动无损兼容已有 HUD，可一键开启与还原。
+- 移除自动唤醒与应用内登录，保留原生 \`~/.claude\` 与本地目录用量统计。
+`.trim(),
+}
+
+export const releaseNotes: readonly ReleaseNote[] = [
+  releaseNote,
+  {
+    version: '0.7.0', date: '2026-12-07',
+    markdown: `
 ### 统一设置
 - 顶栏「设置」集中管理账号、模型价格、偏好与自动化。「偏好设置」可控制开机自启、启动到托盘及自定义汇率；「关于与更新」可回看本版和历史更新日志。
 - 费用和 token 视图在时间范围左侧提供 \`USD\` / \`CNY\` 切换。人民币金额和模型详情单价按当前汇率换算，显示位数随汇率变化；自定义价格仍以美元录入。可在「偏好设置」中隐藏顶栏切换器；汇率自动更新，离线无缓存时使用 6.67。
@@ -23,10 +42,7 @@ export const releaseNote: ReleaseNote = {
 - **自动重置：** Codex 仍有已用额度时，通常在重置券到期前 5 分钟自动使用。提前提醒可设为「无」；已提醒的券仍可在提醒窗或设置里取消本次。
 - 自动化默认关闭，可指定参与账号，并查看最近 20 条执行记录。
 `.trim(),
-}
-
-export const releaseNotes: readonly ReleaseNote[] = [
-  releaseNote,
+  },
   {
     version: '0.6.1', date: '2026-12-03',
     markdown: `

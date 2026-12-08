@@ -32,7 +32,7 @@
 - **统一设置窗口（[SettingsDialog.tsx](../src/renderer/components/SettingsDialog.tsx)）**：顶栏设置与额度页账号引导直达「账号」。固定双栏原生 `<dialog>` 左侧分为通用（「账号」「模型价格」「偏好设置」）、自动化（「自动唤醒」「自动重置」「执行记录」）和系统（「关于与更新」），右侧详情独立滚动。`AccountsPanel` 在写操作期间锁定离开，浏览器登录中须先取消才能离开；`PriceOverridesPanel` 内嵌保存后留在原页，未保存时切页或关闭需确认。模型详情仍使用堆叠的 `PriceOverridesDialog`。三个自动化页面共享设置窗口级快照与账号数据；执行记录的示例预览仅供开发使用，数据和撤销操作都留在组件内。
 - **偏好设置**：开机自启默认关，启动到托盘和显示币种切换默认开，显示币种默认 USD。手动和登录后冷启动均遵循「启动到托盘」；静默启动时不弹升级公告，待用户打开主面板再按现有规则展示。「自定义汇率」输入框可选中编辑，占位符显示两位自动汇率；有效正数失焦或回车保存，留空或点击「重置为默认汇率」恢复自动。重置在有草稿或手动覆盖时可用，不发起联网刷新。未修改的新增偏好不写入 `config.json`。
 - **自动汇率（[exchangeRate.ts](../src/main/usage/exchangeRate.ts)）**：主进程先返回 `userData/exchange-rate.json` 内的缓存或 `6.67` 离线兜底值，不等待联网；读取旧缓存与拉取的新汇率均四舍五入到两位后用于换算。缓存缺失或超过 24 小时在后台合并刷新，优先 ExchangeRate-API，失败后用 Frankfurter（每个源限时 8 秒）。成功后原子保存并将新汇率推给主面板；失败保留旧缓存，手动汇率优先于自动汇率。
-- **应用内更新公告（[releaseNotes.ts](../src/shared/releaseNotes.ts)、[ReleaseNotesDialog.tsx](../src/renderer/components/ReleaseNotesDialog.tsx)）**：内置当前版及 v0.6.1 至 v0.5.0 历史版本的简体中文 Markdown，经轻量解析（`###` 小节、`- ` 列表、`**加粗**`、`` `行内代码` ``，不使用 `dangerouslySetInnerHTML`）渲染；按 `config.json` 历史配置痕迹与 `preferences.lastSeenVersion` 区分全新安装（静默记录当前版本）与旧版升级（主面板可见且无其他模态框时自动弹出）。「关于与更新」可堆叠打开公告，在同一滚动区按版本倒序浏览，不改变首次提示状态。
+- **应用内更新公告（[releaseNotes.ts](../src/shared/releaseNotes.ts)、[ReleaseNotesDialog.tsx](../src/renderer/components/ReleaseNotesDialog.tsx)）**：内置当前版及 v0.7.0 至 v0.5.0 历史版本的简体中文 Markdown，经轻量解析（`###` 小节、`- ` 列表、`**加粗**`、`` `行内代码` ``，不使用 `dangerouslySetInnerHTML`）渲染；按 `config.json` 历史配置痕迹与 `preferences.lastSeenVersion` 区分全新安装（静默记录当前版本）与旧版升级（主面板可见且无其他模态框时自动弹出）。「关于与更新」可堆叠打开公告，在同一滚动区按版本倒序浏览，不改变首次提示状态。
 - **提供方图标**：[ProviderMark.tsx](../src/renderer/components/ProviderMark.tsx) 中 `Antigravity` 1:1 采用 T3 原版实心多色渐变图标（128×128 PNG data URI）。
 
 ### 2.2 账号发现、历史扫描、应用内登录、身份归并与快捷切号
@@ -49,9 +49,9 @@
   - [limits/service.ts](../src/main/limits/service.ts)：「限制」页与托盘额度面板严格尊重启用状态；当前账号只探测默认激活槽位，应用内副本在激活期间冻结，切换时再回写以防 refresh token 互挤。
 - **应用内隔离登录（[loginManager.ts](../src/main/accounts/loginManager.ts)）**：
   - 「添加账号 → 提供方」采用自绘深色 `ProviderSelect` 下拉组件，选项与触发器均展示对应 `<ProviderMark />` 品牌图标（按 `Esc` 仅收起下拉而不关闭「账号管理」弹窗）；「浏览器登录」仅返回授权链接、**绝不自动拉起系统浏览器**，前端经主进程 `clipboard.writeText` 自动复制链接并在弹窗内展示只读可点击复制输入框（2 秒 `已复制链接` 提示）与显式 `打开` 按钮。
-  - `Antigravity`：调用本机 `agy acp --login`（强制 `SSH_CONNECTION` 与独立 `GEMINI_HOME`），经授权码回填后由 `safeStorage` 加密写入 `accounts/<id>/`；
+  - `Antigravity`：调用本机 `agy acp --login`（独立 `GEMINI_HOME`），经授权码回填后由 `safeStorage` 加密写入 `accounts/<id>/`；已移除孤立的手工单文件 `mode: 'credential'` 导入；
   - `Codex`：调用 `codex -c cli_auth_credentials_store="file" app-server` 在隔离 `profiles/<id>/`（`CODEX_HOME`）完成 ChatGPT OAuth；
-  - `Claude Code`：保留宿主浏览器及用户临时目录环境变量、注入 `BROWSER: '__USAGE_DASHBOARD_NO_BROWSER__'` 抑制 CLI 自动打开浏览器并放行 `claude.ai` / `claude.com` / `platform.claude.com` / `console.anthropic.com`，通过 `CLAUDE_CONFIG_DIR` 隔离完成 `claude auth login --claudeai`；
+  - `Claude Code`：已移除应用内 OAuth 登录，仅保留本机原生 `~/.claude` / `$CLAUDE_CONFIG_DIR` 发现与手动添加本地目录，并通过 [claudeStatusLine.ts](../src/main/accounts/claudeStatusLine.ts) 官方 `statusLine` 桥接脚本无损包装现有 HUD 被动采集本地额度快照；
   - `OpenCode`：应用内输入 Go API Key 并经 `safeStorage` 加密存储。
 - **模型归一化与计价**：OpenCode 与使用非默认 `model_provider`（非 `openai`）的 Codex 会话按小写渠道前缀 `<provider>/<model>`（经 [modelNormalize.ts](../src/shared/modelNormalize.ts) `qualifyModelId` 防重前缀）拆分聚合桶、明细展示与自定义价格；`normalizeModelId` 仅对 `/` 右侧剥离思考强度后缀（[scanCache.ts](../src/main/usage/scanCache.ts) 缓存版本 `v4`，并记录 `opencode.db` 各消息表已扫最大 `rowid` 做增量合并）。[opencodePricing.ts](../src/main/usage/opencodePricing.ts) 仅通过脱敏投影解析器只读热加载本机 `opencode.json` / `opencode.jsonc` 中用户手写的私有渠道 `cost` 覆写（`userRates`，按 `(mtimeMs, size)` 指纹失效），彻底不读 OpenCode `models.json` 或 `opencode.db` 目录缓存。全应用唯一官方定价源为 `models.dev`：[modelsDev.ts](../src/main/usage/modelsDev.ts) 随包内置精简快照 `resources/models-dev-snapshot.json`（`pnpm update:models` 生成），运行时优先读取未满 24h 的 `userData/models-dev-cache.json`，否则立即用旧缓存/内置快照秒回并经主进程 `electron.net.fetch` 在后台去重拉取（`ETag` / `304` / 实验路径 404·5xx 自动降级稳定地址）；[pricing.ts](../src/main/usage/pricing.ts)、[pricePresets.ts](../src/main/usage/pricePresets.ts) 与 [rateModel.ts](../src/main/usage/rateModel.ts) 共享同一快照格式与费率解析器；按 `canonical_id` 建立同厂索引，仅对 `openai-codex/`、`openai-chatgpt/`、`claude-code/`、`dashscope/`、`bedrock/` 做同义渠道转发，未知/私有中转前缀不配自定义单价时一律 `unpriced`，快照日期后缀（`-YYYYMMDD` / `-YYYY-MM-DD`）在同一渠道内回退基础型号。[pricingMultipliers.ts](../src/shared/pricingMultipliers.ts) 按 `UsageRecord.timestampMs` 求值 `utc_days`、`utc_hours`、`date`、`service_tier` 及 `all / any / not`，`fast` 同时匹配 `fast` / `priority` 层级，仅忽略 `not: { holiday }`；含 `region` 等未知条件键的分支一律视为不可满足，绝不把地区加价摊给所有用户。优先级为 `UsageBoard priceOverrides > OpenCode 用户配置单价 > models.dev 快照`（前两项用户显式单价覆盖日志旧 `reportedCostUsd`）；`UsageSummary.modelPrices` 随附当前窗口内已出现模型的生效单价摘要（已生效的纯 `date` 调价同步折算进展示单价）；[aggregation.ts](../src/main/usage/aggregation.ts) 保持模型渠道隔离，**凡查不到单价的模型（除明确上报 `$0` 的免费模型外）一律标记为 `unpriced`（`未定价`）**；美元统一输出 `US$`。
 - **价格预设与自定义峰谷计价**：[pricePresets.ts](../src/main/usage/pricePresets.ts) 与计价器共用同一 `models.dev` 精简快照（`version: 7`，含全库 `adoption` 接入计数；`catalog` 仅保留 32 家 Tier A/Tier B 渠道的 ID、`canonical_id`、`release_date`、输出模态，`rates` 覆盖全部已定价渠道），不读取本机 OpenCode 文件，也不使用 LiteLLM；按固定热门顺位收录 Tier A 16 家原厂直营站与 Tier B 16 家主流国内云站/头部网关（过滤其余杂牌中转及各类 `*-coding-plan` / `*-token-plan` / `*-step-plan`），以 `canonical_id` 判定原厂归属并保证每个底层模型仅有唯一 `primary: true` 原厂代表项（国际站优先于 `-cn` 站，跨厂转售仅作非原厂渠道保留）；同 Provider 内区域前缀与 `/routers/` 副本折叠为 `aliases`，同站点不同价子型号独立保留并标记 `derived: true`；热门度按 `release_date` 新鲜度 × 全库 `adoption` 接入广度取 `log2(adoption + 2)` 做对数压缩后按厂内相对计分（子变体权重 `0.25`，`flash` / `lite` / `mini` / `nano` / `haiku` 轻量档权重 `0.85`），剔除纯生图/纯音频/纯视频与向量/重排模型，图文音多模态输出降权 `0.05`；预设直接以 `provider/model` 作为展示名。已删除旧版行下时间编辑子行与草稿代码；[PriceOverridesDialog.tsx](../src/renderer/components/PriceOverridesDialog.tsx) 保持 7 列单行结构：带时段峰谷的预设项在 `入 $...` 左侧显示 `Clock` 小图标，悬停以 `position: fixed` 气泡按 `高峰期（2x）` / `低谷期（0.5x）` → 折算单价 → 本地时段三行展示；点选后在「模型 ID」单元格同行右侧出现紧凑 `role="switch"` 「峰谷」胶囊（整行 `align-items: center` 严格居中），悬停按当前输入框实时基础单价 × `factor` 动态展示峰/谷单价并支持 `Escape` 仅收起气泡，`multipliersEnabled = false` 时胶囊置灰且保存后下次仍保留关闭态。
@@ -66,11 +66,11 @@
 - **Antigravity 额度顺序、窗口命名与自动续期**：
   - Codex 会话窗口标签统一为 `5-Hour`（搭配 `Weekly` / `Monthly`）；[usageLimits.ts](../src/shared/usageLimits.ts) 对 Antigravity 窗口按模型家族优先分组再按时长排序：`Gemini · 5-hour` → `Gemini · Weekly` → `Claude & GPT (shared) · 5-hour` → `Claude & GPT (shared) · Weekly`（其他提供方相对顺序不变）。
   - Antigravity 周额度耗尽时，保留被停用的同家族 5 小时窗口并按 `0%` 剩余计入主面板池均值和托盘。与 Codex / Claude 采用相同的恢复规则：无独立计时器且 5 小时额度未耗尽时，按周重置时刻显示倒计时及回血量，不显示 5 小时匀速刻度；不同模型家族互不影响。
-  - Antigravity 过期 token 通过隔离临时目录调用 `agy` CLI 串行静默续期，新 token 加密缓存在应用私有 `userData`，绝不修改本机外部或 `~/.t3` 目录文件。
+  - Antigravity 额度探测全面由本机官方 `agy usage --json` 完成（已移除未公开内部接口与 `agyRenewal.ts`）；非活跃账号不参与 5 分钟后台轮询，仅在「账号」页或托盘手动刷新以及开启自动唤醒的窗口到期时经隔离临时沙盒执行并回写轮转 token 至 `userData` 加密缓存，绝不修改本机外部或 `~/.t3` 目录文件。
   - `limits-cache.json` 持久化最近一次有效读数，冷启动立即恢复旧值后再刷新；已移除页面底部全局黄色警告栏，改为异常账号始终保留在提供方邮箱胶囊栏（即使无缓存窗口读数），通过胶囊常驻警告图标与悬浮诊断浮层分级展示「凭证过期 / 缺少 `agy` CLI / 刷新失败」恢复引导；限额详情浮层不再展示「来源」行。
 - **Codex 重置券兑换**：
   - 单行 `32px` 额度条左侧显示同池多账号 `↻ +XX%` 回血预期，白色 `2px` 匀速刻度线使用 `--limit-tick-at` 同时驱动轨道镂空，悬停或键盘打开统一详情 `popover="auto"` 展示各账号余量与重置券。
-  - 「使用重置」仅先收起浮层并打开独立的 `使用重置券？` 二次确认弹窗，**默认聚焦「取消」防回车误触**；服务端具备 HTTP 直连优先 + CLI 回退、跨账号别名串行互斥锁、粘性 `idempotencyKey` 防重放及兑换后退避重查。
+  - 「使用重置」仅先收起浮层并打开独立的 `使用重置券？` 二次确认弹窗，**默认聚焦「取消」防回车误触**；额度探测与重置券兑换全面切换为官方 `codex app-server`（[codexSandbox.ts](../src/main/limits/probes/codexSandbox.ts) 统一支持全部账号形态并做 `auth.json` CAS 安全写回），服务端保留跨账号别名串行互斥锁、粘性 `idempotencyKey` 防重放及兑换后退避重查。
 - **托盘额度小面板（[tray.ts](../src/main/tray.ts)、[trayPanel.ts](../src/main/trayPanel.ts)、[TrayPanel.tsx](../src/renderer/components/TrayPanel.tsx)）**：
   - 左键单击托盘图标（`400ms` 去抖防双击闪跳）贴近任务栏四向边缘弹出 `360px` 宽（高度自适应、上限 `520px`）独立无边框面板（双击不额外切换主窗），采用四列固定槽位对齐（窗口短标签 + 进度条与匀速刻度 + 右对齐百分比 + 右对齐本地绝对重置时刻 `HH:mm` / `周XHH:mm` / `M/D HH:mm`，其中 `1 <= days <= 7`（含同星期几相差 7 天）统一走 `周XHH:mm`，无重置时间保留空占位槽），`current` 账号组内第 1 位显示，移除行内原生 `title` 与整行焦点捕获，改为面板顶层自绘暗色微提示按目标单元格独立命中（额度条撑满行高热区并支持满血无计时反馈、百分比精确 1 位小数、`周XHH:MM` 悬浮显示 `MM月DD日 周XHH:MM`、窗口简称/超长邮箱与重置券独立提示）、Codex 重置券只读徽章（不在小面板直接兑换）及行内二次确认切号（默认聚焦 `取消`、支持 `Esc` 分级取消与切号期 `blur` 保护），底部提供「刷新」与「打开主面板」。
   - 右键只提供「显示主面板」、分隔线和「退出」。仍可经左键面板的「打开主面板」、右键「显示主面板」或再次启动应用唤起并聚焦主面板。
@@ -87,8 +87,8 @@
 
 ### 2.5 后台自动化与提醒小窗
 - 「设置 → 自动化」下所有开关默认关闭，开启后全天生效，可选择参与账号；设置即时写入 `config.json`。冷却、重置券状态和最近 20 条执行记录单独保存在 `automation-state.json`。
-- Antigravity、Codex、Claude Code 仅在本次运行中观测到短期额度由已耗用恢复为满额、且未开启新计时后，才在临时隔离目录发送简短消息。重置时间后 15 秒主动补检；同家族周额度耗尽则跳过，成功冷却 4 小时，失败后有界重试。OpenCode 不参与。
-- Codex 重置券到提醒时刻先实时复检。仍有已耗用额度才显示右下角不抢焦点的提醒，通常到期前 5 分钟自动使用；临期首次提醒留取消缓冲，时间不足则跳过。右上角 `×` 仅隐藏提醒，「取消本次」才永久取消该张券的排期。实际核销前再次复查券 ID、有效期及额度，并复用既有核销通道；后台核销回退至 CLI 时也使用临时凭据副本。
+- Antigravity 与 Codex 仅在本次运行中观测到短期额度由已耗用恢复为满额、且未开启新计时后，才触发简短唤醒消息（活跃 Antigravity 原生执行，非活跃 Antigravity 与 Codex 均在隔离临时目录执行并安全回写轮转凭据）。重置时间后 15 秒定点补检到期批次；同家族周额度耗尽则跳过，成功冷却 4 小时，失败后有界重试。Claude Code 与 OpenCode 不参与自动唤醒（旧配置中的 Claude 自动唤醒设置与历史记录仍向后兼容读取）。
+- Codex 重置券到提醒时刻先实时复检。仍有已耗用额度才显示右下角不抢焦点的提醒，通常到期前 5 分钟自动使用；临期首次提醒留取消缓冲，时间不足则跳过。右上角 `×` 仅隐藏提醒，「取消本次」才永久取消该张券的排期。实际核销前再次复查券 ID、有效期及额度，并复用官方 `codex app-server` 沙盒通道。
 - 「提前提醒」选「无」时，新发现的券不弹窗、不进入待撤销列表；到期前 5 分钟实时复检，仍有已耗用额度且未进入安全余量时写入防重复标记再核销。已提醒的券保留原排期与取消入口。
 
 ## 3. 硬性安全红线（所有改动与验收必须遵守）
@@ -119,5 +119,7 @@
 | 014 | `v0.7.0` | [014-v0.7.0-automation.md](specs/014-v0.7.0-automation.md) | 自动化设置、额度重置后自动发消息、Codex 重置券到期提醒与自动使用 |
 | 015 | `v0.7.0` | [015-v0.7.0-settings-ia.md](specs/015-v0.7.0-settings-ia.md) | 统一设置窗口、自动化分为三页、价格草稿离开保护 |
 | 016 | `v0.7.0` | [016-v0.7.0-preferences-and-currency.md](specs/016-v0.7.0-preferences-and-currency.md) | 顶栏 USD/CNY 切换、偏好设置、启动到托盘与精简托盘右键菜单 |
+| 017 | `v0.7.1` | [017-v0.7.1-antigravity-compliance-and-official-cli.md](specs/017-v0.7.1-antigravity-compliance-and-official-cli.md) | Antigravity 迁移官方 `agy usage --json`、非活跃号仅手动刷新与清理客户端伪装 |
+| 018 | `v0.7.1` | [018-v0.7.1-codex-claude-compliance-and-agy-wakeup.md](specs/018-v0.7.1-codex-claude-compliance-and-agy-wakeup.md) | Codex 切换官方 `codex app-server` + CAS 回写、Claude Code `statusLine` 被动采集与移除唤醒/登录、Antigravity 非活跃号定点自动唤醒 |
 
 > 后续每轮新需求在 `docs/specs/` 下按 `NNN-vX.Y.Z-<slug>.md` 递增新建；合入并完成版本发布后，如改变了全局默认行为，同步更新本页对应条目。
