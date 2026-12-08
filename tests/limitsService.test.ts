@@ -757,6 +757,83 @@ test('the probe limiter releases a slot even when a task throws synchronously', 
   await expect(limiter.run(async () => 'next')).resolves.toBe('next')
 })
 
+test('a retained cleanup keeps its slot so the next admission waits', async () => {
+  const limiter = createProbeLimiter(2)
+  let releaseCleanup!: () => void
+  const cleanupGate = new Promise<void>(resolve => { releaseCleanup = resolve })
+  let releaseRunning!: () => void
+  const runningGate = new Promise<void>(resolve => { releaseRunning = resolve })
+  const started: string[] = []
+  const holder = limiter.run(async retain => {
+    started.push('holder')
+    retain(cleanupGate)
+    return 'holder'
+  })
+  const running = limiter.run(async () => {
+    started.push('running')
+    await runningGate
+    return 'running'
+  })
+  await expect(holder).resolves.toBe('holder')
+  await vi.waitFor(() => expect(started).toEqual(['holder', 'running']))
+  const next = limiter.run(async () => { started.push('next'); return 'next' })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  // The holder already returned, but its retained cleanup still leases one of the two slots.
+  expect(started).toEqual(['holder', 'running'])
+  expect(limiter.active()).toBe(2)
+  expect(limiter.queued()).toBe(1)
+  releaseCleanup()
+  await vi.waitFor(() => expect(started).toEqual(['holder', 'running', 'next']))
+  await expect(next).resolves.toBe('next')
+  releaseRunning()
+  await expect(running).resolves.toBe('running')
+  await vi.waitFor(() => expect(limiter.active()).toBe(0))
+})
+
+test('a retained Antigravity slot blocks the fourth probe until its cleanup completes', async () => {
+  const holder: DiscoveredAccount = { ...activeAgy, id: 'agy-holder', displayName: 'Holder' }
+  const rest = [0, 1, 2].map(index => ({
+    ...managedAgy, id: `agy-rest-${index}`, displayName: `Rest ${index}`
+  }))
+  let releaseCleanup!: () => void
+  const cleanupGate = new Promise<void>(resolve => { releaseCleanup = resolve })
+  let releaseProbes!: () => void
+  const probesGate = new Promise<void>(resolve => { releaseProbes = resolve })
+  const started: string[] = []
+  let retain: ((cleanup: Promise<unknown>) => void) | undefined
+  const probe = vi.fn(async (account: DiscoveredAccount, ctx: LimitsProbeContext): Promise<LimitsProbeResult> => {
+    started.push(account.id)
+    if (account.id === holder.id) {
+      retain = ctx.retainSlot
+      // Report the failure now, but hand the scheduler the scrub that must finish first.
+      ctx.retainSlot!(cleanupGate)
+      return { kind: 'failed' }
+    }
+    await probesGate
+    return {
+      kind: 'ok', fingerprint: account.id,
+      windows: [{ id: 'weekly', kind: 'weekly', label: 'Weekly', usedPercent: 10 }]
+    }
+  })
+  const service = createLimitsService({
+    discover: async () => [holder, ...rest],
+    probes: { antigravity: probe, codex: unsupported, claude: unsupported, opencode: unsupported },
+    readCredential: async () => undefined, getManualApiKey: async () => undefined, onUpdate: () => undefined
+  })
+  const refresh = service.refresh({ includeInactiveAntigravity: true })
+  await vi.waitFor(() => expect(started).toEqual([holder.id, rest[0].id, rest[1].id]))
+  await new Promise(resolve => setTimeout(resolve, 30))
+  // Three slots are live: the retained scrub plus two running probes. The fourth account waits.
+  expect(typeof retain).toBe('function')
+  expect(started).toHaveLength(3)
+  expect(service.get().refreshing).toBe(true)
+  releaseCleanup()
+  await vi.waitFor(() => expect(started).toEqual([holder.id, rest[0].id, rest[1].id, rest[2].id]))
+  releaseProbes()
+  await refresh
+  service.stop()
+})
+
 test('the probe limiter drops a queued task as soon as its signal aborts', async () => {
   const limiter = createProbeLimiter(1)
   let release!: () => void
@@ -774,7 +851,7 @@ test('the probe limiter drops a queued task as soon as its signal aborts', async
   expect(never).not.toHaveBeenCalled()
 })
 
-test('runs at most two agy probes at once and schedules the active account first', async () => {
+test('runs at most three agy probes at once and schedules the active account first', async () => {
   const inactive = Array.from({ length: 4 }, (_, index): DiscoveredAccount => ({
     id: `agy-${index}`, provider: 'antigravity', displayName: `Inactive ${index}`,
     enabled: true, origin: 'manual'
@@ -804,14 +881,14 @@ test('runs at most two agy probes at once and schedules the active account first
     readCredential: async () => undefined, getManualApiKey: async () => undefined, onUpdate: () => undefined
   })
   const refresh = service.refresh({ includeInactiveAntigravity: true })
-  await vi.waitFor(() => expect(started).toHaveLength(2))
+  await vi.waitFor(() => expect(started).toHaveLength(3))
   // Discovery order puts the active account last, but batched admission gives it the first slot.
-  expect(started).toEqual([activeAgy.id, 'agy-0'])
-  expect(peak).toBe(2)
+  expect(started).toEqual([activeAgy.id, 'agy-0', 'agy-1'])
+  expect(peak).toBe(3)
 
   gates.get(activeAgy.id)!()
-  await vi.waitFor(() => expect(started).toEqual([activeAgy.id, 'agy-0', 'agy-1']))
-  expect(peak).toBe(2)
+  await vi.waitFor(() => expect(started).toEqual([activeAgy.id, 'agy-0', 'agy-1', 'agy-2']))
+  expect(peak).toBe(3)
 
   // Drain in waves: the remaining queued probes never push concurrency above the cap.
   const released = new Set<string>([activeAgy.id])
@@ -824,7 +901,7 @@ test('runs at most two agy probes at once and schedules the active account first
     }
     await vi.waitFor(() => expect(started.length).toBeGreaterThan(before))
   }
-  expect(peak).toBeLessThanOrEqual(2)
+  expect(peak).toBeLessThanOrEqual(3)
   for (const [id, resolve] of [...gates]) if (!released.has(id)) { released.add(id); resolve() }
   const report = await refresh
   expect(report.accounts.map(account => account.id).sort()).toEqual([...inactive.map(a => a.id), activeAgy.id].sort())

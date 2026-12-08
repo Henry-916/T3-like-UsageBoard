@@ -1,7 +1,7 @@
 import type { LimitsProbeContext, LimitsProbeResult, LimitWindow } from '../../../shared/limitsTypes'
 import type { DiscoveredAccount } from '../../../shared/types'
 import { APP_VERSION } from '../../../shared/version'
-import { clamp, cliEnvironment, exchangeCli, fingerprint, iso, number, record, resolveCli, safeCliHome, text } from './cli'
+import { clamp, cliEnvironment, exchangeCli, fingerprint, iso, number, record, resolveProbeCli, safeCliHome, text } from './cli'
 import { codexAppServerArgs } from './codexLaunch'
 import { CODEX_APP_SERVER_ARGS, readCodexOAuthSource, withCodexAuthSandbox } from './codexSandbox'
 
@@ -120,7 +120,7 @@ export async function probeCodex(account: DiscoveredAccount, ctx: LimitsProbeCon
     if (!source && (apiKeyOnly || ctx.manualApiKey)) return { kind: 'unsupported' }
     if (ctx.signal.aborted) return { kind: 'failed' }
     const unavailable: LimitsProbeResult = source ? { kind: 'failed' } : { kind: 'unsupported' }
-    const executable = await resolveCli('codex')
+    const executable = await resolveProbeCli('codex')
     if (!executable) return unavailable
     if (source) {
       // Every local OAuth shape (native, profiles, manual directory, encrypted snapshot) runs in

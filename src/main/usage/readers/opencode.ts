@@ -4,6 +4,7 @@ import { basename } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { qualifyModelId } from "../../../shared/modelNormalize";
 import { tokenCount, totalTokens, type UsageRecord } from "../../../shared/types";
+import { OPENCODE_READER_VERSION, type OpenCodeIncrementalRead } from "../readerContract";
 
 type Row = Record<string, unknown>;
 
@@ -16,6 +17,8 @@ function object(value: unknown): Record<string, unknown> {
 const text = (value: unknown) => typeof value === "string" ? value : "";
 const OPENCODE_GATEWAYS = new Set(["opencode", "opencode-go"]);
 const MESSAGE_PAGE_SIZE = 64;
+/** Message tables a cursor can exist for. */
+const MESSAGE_TABLES = ["message", "session_message"] as const;
 
 function parseOpenCodeMessage(
   source: string,
@@ -80,23 +83,33 @@ export async function readOpenCodeDatabase(filePath: string, cutoffMs = -Infinit
 }
 
 /**
- * Read only rows appended after the previous cursors when the database was not
- * rebuilt, so a busy conversation stops rescanning 92 days of history.
+ * The database is a live, mutable SQLite file: messages can be rewritten in
+ * place and old rows deleted without changing the maximum rowid or timestamp.
+ * No cheap local check proves "appended only" (a content hash of the prior
+ * prefix would mean reading the whole 92-day payload every scan), so this reader
+ * always returns `mode: 'replace'`: a whole read that the caller must use as-is.
+ *
+ * The explicit `mode` contract stays so the service never has to infer a union
+ * from the presence of cursors, and a future reader that can prove safe appends
+ * can return `delta` with the same shape. `cursors` is reported for diagnostics
+ * and a future proof; it is not a continuation guarantee.
  */
 export async function readOpenCodeDatabaseIncremental(
   filePath: string,
   cutoffMs = -Infinity,
-  previous?: OpenCodeCursors,
-): Promise<{ records: UsageRecord[]; cursors: OpenCodeCursors }> {
+  _previous?: OpenCodeCursors,
+  _previousReaderVersion?: number,
+): Promise<OpenCodeIncrementalRead> {
   const db = new DatabaseSync(filePath, { readOnly: true });
   try {
+    // One read-only snapshot covers schema, candidates and projected data.
     db.exec("PRAGMA busy_timeout = 100; BEGIN");
-    const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name));
+    const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => String(r.name)));
     if (!tables.has("message") && !tables.has("session_message")) {
       throw new Error("OpenCode database has no message table");
     }
     const columnsOf = (table: "message" | "session_message" | "session_v2") =>
-      new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((r) => r.name));
+      new Set<string>(db.prepare(`PRAGMA table_info(${table})`).all().map((r) => String(r.name)));
     const maxRowId = (table: string): number => {
       const row = db.prepare(`SELECT MAX(rowid) AS max FROM ${table}`).get() as Row | undefined;
       return typeof row?.max === "number" ? row.max : 0;
@@ -142,39 +155,45 @@ export async function readOpenCodeDatabaseIncremental(
       }
       return `${session}:${seq}`;
     };
-    // A rebuilt database, an empty cursor set, or fork lineage needs a full pass.
-    let incremental = previous !== undefined && Object.keys(previous).length > 0 && forks.size === 0;
-    if (incremental) {
-      for (const [table, rowId] of Object.entries(previous!)) {
-        if (!tables.has(table) || maxRowId(table) < rowId) { incremental = false; break; }
-      }
-    }
+    const messageTables = MESSAGE_TABLES.filter((table) => tables.has(table));
     const cursors: OpenCodeCursors = {};
     const records: UsageRecord[] = [];
     const ids = new Set<string>();
     const originals = new Set<string>();
-    for (const table of ["message", "session_message"] as const) {
-      if (!tables.has(table)) continue;
-      const columns = columnsOf(table);
-      const hasTimestamp = columns.has("time_created");
-      const timestamp = hasTimestamp ? "time_created" : "NULL";
+    for (const table of messageTables) {
+      const tableColumns = columnsOf(table);
+      const hasTimestamp = tableColumns.has("time_created");
       const lineage = table === "session_message" && forks.size > 0 ? "seq" : "NULL";
-      const versionFilter = table === "session_message" ? "AND type IN ('assistant', 'compaction')" : "";
-      const timestampFilter = hasTimestamp ? "AND (time_created >= ? OR time_created IS NULL)" : "";
-      // Page metadata first, then project just usage fields: raw messages can be hundreds of MB.
-      const list = db.prepare(`
-        SELECT rowid AS row_id, ${timestamp} AS created, ${lineage} AS seq FROM ${table}
-        WHERE rowid > ? ${versionFilter} ${timestampFilter}
-        ORDER BY rowid LIMIT ?
-      `);
-      let after = incremental ? previous?.[table] ?? -Infinity : -Infinity;
-      // Capture the high-water mark before scanning: rows appended mid-scan stay
-      // for the next incremental pass instead of being skipped forever.
+      const typeFilter = table === "session_message" ? "type IN ('assistant', 'compaction')" : "";
+      // Candidate metadata only: the 92-day range uses the existing time_created
+      // index, the NULL branch keeps rows that never got a created time, and the
+      // combined list is sorted by rowid so the original priority order survives.
+      // A single rowid-first WHERE (or an OR over the time column) would make
+      // SQLite scan by rowid and never use the time index; two standalone
+      // queries each get the index. No index is written to the source database.
+      let candidates: Row[];
+      if (hasTimestamp) {
+        const ranged = db.prepare(`
+          SELECT rowid AS row_id, time_created AS created, ${lineage} AS seq FROM ${table}
+          WHERE time_created >= ? ${typeFilter ? `AND ${typeFilter}` : ""}
+        `).all(cutoffMs) as Row[];
+        const undated = db.prepare(`
+          SELECT rowid AS row_id, NULL AS created, ${lineage} AS seq FROM ${table}
+          WHERE time_created IS NULL ${typeFilter ? `AND ${typeFilter}` : ""}
+        `).all() as Row[];
+        candidates = [...ranged, ...undated];
+      } else {
+        candidates = db.prepare(`
+          SELECT rowid AS row_id, NULL AS created, ${lineage} AS seq FROM ${table}
+          ${typeFilter ? `WHERE ${typeFilter}` : ""}
+        `).all() as Row[];
+      }
+      candidates.sort((left, right) => Number(left.row_id) - Number(right.row_id));
       const tableMax = maxRowId(table);
-      while (true) {
-        const page = list.all(after, ...(hasTimestamp ? [cutoffMs] : []), MESSAGE_PAGE_SIZE);
-        if (page.length === 0) break;
-        const metadata = new Map(page.map((row) => [row.row_id, row]));
+      for (let start = 0; start < candidates.length; start += MESSAGE_PAGE_SIZE) {
+        const batch = candidates.slice(start, start + MESSAGE_PAGE_SIZE);
+        const metadata = new Map(batch.map((row) => [row.row_id, row]));
+        // Project just usage fields: raw messages can be hundreds of MB.
         const rows = db.prepare(`
           SELECT rowid AS row_id, id, session_id, json_object(
             'tokens', data -> '$.tokens', 'cost', data -> '$.cost',
@@ -183,11 +202,11 @@ export async function readOpenCodeDatabaseIncremental(
             'id', data -> '$.id', 'sessionID', data -> '$.sessionID'
           ) AS data
           FROM ${table}
-          WHERE rowid IN (${page.map(() => "?").join(", ")})
+          WHERE rowid IN (${batch.map(() => "?").join(", ")})
             AND CASE WHEN typeof(data) = 'text' AND json_valid(data)
               THEN json_type(data, '$.role') IS NULL OR data ->> '$.role' = 'assistant' END
           ORDER BY rowid
-        `).all(...page.map((row) => row.row_id));
+        `).all(...batch.map((row) => Number(row.row_id)));
         for (const row of rows) {
           const { created, seq } = metadata.get(row.row_id)!;
           const record = parseOpenCodeMessage(text(row.data), {
@@ -205,13 +224,15 @@ export async function readOpenCodeDatabaseIncremental(
           if (record.dedupeKey !== null) ids.add(record.dedupeKey);
           records.push(record);
         }
-        if (page.length < MESSAGE_PAGE_SIZE) break;
-        after = Number(page[page.length - 1]!.row_id);
       }
-      // Advance past filtered rows too: new messages always append at the end.
       cursors[table] = tableMax;
     }
-    return { records, cursors };
+    return {
+      mode: "replace",
+      records,
+      cursors,
+      readerVersion: OPENCODE_READER_VERSION,
+    };
   } finally {
     db.close();
   }

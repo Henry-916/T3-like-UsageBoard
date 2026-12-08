@@ -1,15 +1,19 @@
 import { EventEmitter } from 'node:events'
 import { createHash } from 'node:crypto'
-import { readFile, stat, writeFile } from 'node:fs/promises'
+import { readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import type { ChildProcess, spawn } from 'node:child_process'
 import { expect, it, vi } from 'vitest'
 import {
-  createAntigravityProbe, serializeAntigravityCredential, waitForAntigravityRenewals, type AntigravityProbeDeps
+  createAntigravityProbe, retainedAntigravityScrubs, serializeAntigravityCredential, stopAntigravityScrubs,
+  waitForAntigravityRenewals, type AntigravityProbeDeps
 } from '../src/main/limits/probes/antigravity'
 import { antigravityTokenKey, createAntigravityTokenCache } from '../src/main/limits/antigravityTokenCache'
+import {
+  removeAgyScratchRoot, unlinkAgyScratchToken, type AgyScratch
+} from '../src/main/accounts/antigravityCli'
 import type { LimitsProbeContext } from '../src/shared/limitsTypes'
 import type { DiscoveredAccount } from '../src/shared/types'
 
@@ -161,6 +165,7 @@ it('reads the active account through native agy usage in an isolated profile', a
   }
   expect(calls).toHaveLength(1)
   expect(reportEmail).not.toHaveBeenCalled()
+  await waitForAntigravityRenewals()
   await expect(stat(root)).rejects.toMatchObject({ code: 'ENOENT' })
 })
 
@@ -227,6 +232,7 @@ it('runs an inactive account through the standard CLI token path and persists th
   expect(await tokenCache.getEntry(key)).toMatchObject({
     accessToken: 'rotated-access', refreshToken: 'rotated-refresh', expiry: '2026-12-09T00:00:00Z'
   })
+  await waitForAntigravityRenewals()
   await expect(stat(root)).rejects.toMatchObject({ code: 'ENOENT' })
 })
 
@@ -336,6 +342,7 @@ it('reports a sign-in prompt as a non-expired failure and only a real OAuth reje
   expect(await createAntigravityProbe(signIn.deps())(
     account, context({ readCredential: async () => cliToken })
   )).toEqual({ kind: 'failed' })
+  await waitForAntigravityRenewals()
   await expect(stat(root)).rejects.toMatchObject({ code: 'ENOENT' })
 
   const browser = fixture((_call, child) => {
@@ -409,6 +416,7 @@ it('invalidates a rejected sandbox credential and cleans the directory', async (
     })
   )).toEqual({ kind: 'failed', reason: 'expired' })
   expect(await tokenCache.getEntry(key)).toBeUndefined()
+  await waitForAntigravityRenewals()
   await expect(stat(root)).rejects.toMatchObject({ code: 'ENOENT' })
 })
 
@@ -640,6 +648,7 @@ it('cleans the sandbox even when persisting the rotation throws', async () => {
     account, context({ readCredential: async () => cliToken })
   )).kind).toBe('ok')
   expect(tokenCache.set).toHaveBeenCalled()
+  await waitForAntigravityRenewals()
   await expect(stat(root)).rejects.toMatchObject({ code: 'ENOENT' })
 })
 
@@ -689,5 +698,165 @@ it('holds the slot and the token past the confirmation bound until the aborted C
   expect(await tokenCache.getEntry(key)).toMatchObject({
     accessToken: 'late-access', refreshToken: 'source-refresh'
   })
+  await waitForAntigravityRenewals()
   await expect(stat(root)).rejects.toMatchObject({ code: 'ENOENT' })
+})
+
+it('releases the probe once the plaintext token is gone and finishes the empty-tree removal outside the slot', async () => {
+  let root = ''
+  let scratchRef: AgyScratch | undefined
+  let releaseRoot!: () => void
+  const rootGate = new Promise<void>(resolve => { releaseRoot = resolve })
+  let removeStarted!: () => void
+  const removing = new Promise<void>(resolve => { removeStarted = resolve })
+  const unlink = vi.fn(unlinkAgyScratchToken)
+  const removeRoot = vi.fn(async (scratch: AgyScratch) => {
+    scratchRef = scratch
+    removeStarted()
+    await rootGate
+    return removeAgyScratchRoot(scratch)
+  })
+  const { deps } = fixture((call, child) => {
+    root = dirname(call.options.cwd!)
+    child.stdout.write(usage([{ id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.5 }]))
+    child.finish(0)
+  })
+  const probe = createAntigravityProbe(deps({
+    unlinkScratchToken: unlink, removeScratchRoot: removeRoot
+  }))(account, context({ readCredential: async () => cliToken }))
+  await removing
+  // The result and its slot are free while the now-empty tree is still being reclaimed.
+  expect(await probe).toMatchObject({ kind: 'ok' })
+  expect(unlink).toHaveBeenCalledTimes(1)
+  expect(scratchRef?.tokenPath).toBeDefined()
+  await expect(stat(scratchRef!.tokenPath!)).rejects.toMatchObject({ code: 'ENOENT' })
+  await expect(stat(root)).resolves.toBeDefined()
+  releaseRoot()
+  await waitForAntigravityRenewals()
+  await expect(stat(root)).rejects.toMatchObject({ code: 'ENOENT' })
+})
+
+it('keeps the full scrub inside the slot when the plaintext token cannot be unlinked', async () => {
+  let root = ''
+  let releaseRoot!: () => void
+  const rootGate = new Promise<void>(resolve => { releaseRoot = resolve })
+  // The first unlink fails (locked file); the confirmation after the in-slot scrub succeeds.
+  const unlink = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true)
+  const removeRoot = vi.fn(async (scratch: AgyScratch) => {
+    await rootGate
+    return removeAgyScratchRoot(scratch)
+  })
+  const { deps } = fixture((call, child) => {
+    root = dirname(call.options.cwd!)
+    child.stdout.write(usage([{ id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.5 }]))
+    child.finish(0)
+  })
+  const probe = createAntigravityProbe(deps({
+    unlinkScratchToken: unlink, removeScratchRoot: removeRoot
+  }))(account, context({ readCredential: async () => cliToken }))
+  let settled = false
+  void probe.then(() => { settled = true })
+  await vi.waitFor(() => expect(removeRoot).toHaveBeenCalledTimes(1))
+  await new Promise(resolve => setTimeout(resolve, 20))
+  // The token is still on disk, so the probe (and its slot) must not report completion.
+  expect(settled).toBe(false)
+  expect(unlink).toHaveBeenCalledTimes(1)
+  releaseRoot()
+  expect(await probe).toMatchObject({ kind: 'ok' })
+  // Plaintext removal was confirmed only after the in-slot scrub finished.
+  expect(unlink).toHaveBeenCalledTimes(2)
+  await waitForAntigravityRenewals()
+  await expect(stat(root)).rejects.toMatchObject({ code: 'ENOENT' })
+})
+
+it('fails the probe when plaintext removal cannot be confirmed after the bounded scrub', async () => {
+  let root = ''
+  const unlink = vi.fn(async () => false)
+  const removeRoot = vi.fn(async () => false)
+  const { deps } = fixture((call, child) => {
+    root = dirname(call.options.cwd!)
+    child.stdout.write(usage([{ id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.5 }]))
+    child.finish(0)
+  })
+  try {
+    // The CLI reported a valid reading, but the sandbox token could not be removed: fail closed.
+    expect(await createAntigravityProbe(deps({ unlinkScratchToken: unlink, removeScratchRoot: removeRoot }))(
+      account, context({ readCredential: async () => cliToken })
+    )).toEqual({ kind: 'failed' })
+    expect(unlink).toHaveBeenCalledTimes(2)
+    expect(removeRoot).toHaveBeenCalledTimes(1)
+    // Without a scheduler lease (direct probe call) no retry loop is left behind.
+    expect(retainedAntigravityScrubs()).toBe(0)
+    // The leftover sandbox is real; the probe must not pretend the scrub succeeded.
+    await expect(stat(join(root, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'))).resolves.toBeDefined()
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('leases the slot for a failed scrub and releases it only when a later retry succeeds', async () => {
+  let root = ''
+  let releaseRetry!: () => void
+  const retryGate = new Promise<boolean>(resolve => { releaseRetry = () => resolve(true) })
+  // Initial unlink and its confirmation fail; the first retained retry is held until released.
+  const unlink = vi.fn()
+    .mockResolvedValueOnce(false)
+    .mockResolvedValueOnce(false)
+    .mockImplementation(() => retryGate)
+  const removeRoot = vi.fn(async () => false)
+  const retentions: Promise<unknown>[] = []
+  const { deps } = fixture((call, child) => {
+    root = dirname(call.options.cwd!)
+    child.stdout.write(usage([{ id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.5 }]))
+    child.finish(0)
+  })
+  try {
+    const probe = createAntigravityProbe(deps({
+      unlinkScratchToken: unlink, removeScratchRoot: removeRoot, scrubRetryDelayMs: 1
+    }))(account, context({
+      readCredential: async () => cliToken,
+      retainSlot: cleanup => { retentions.push(cleanup) }
+    }))
+    // The caller settles failed at once; the retained scrub is what keeps the slot alive.
+    expect(await probe).toEqual({ kind: 'failed' })
+    expect(retentions).toHaveLength(1)
+    expect(retainedAntigravityScrubs()).toBe(1)
+    releaseRetry()
+    await retentions[0]
+    await vi.waitFor(() => expect(retainedAntigravityScrubs()).toBe(0))
+    // The retry confirmed the plaintext is gone, so the lease can end.
+    expect(unlink).toHaveBeenCalledTimes(3)
+  } finally {
+    if (root) await rm(root, { recursive: true, force: true })
+  }
+})
+
+// Must stay last: it aborts the module-wide retry controller, exactly as app quit does.
+it('gives up on an unconfirmed scrub at shutdown after one bounded attempt', async () => {
+  let root = ''
+  const unlink = vi.fn(async () => false)
+  const removeRoot = vi.fn(async () => false)
+  const retentions: Promise<unknown>[] = []
+  const { deps } = fixture((call, child) => {
+    root = dirname(call.options.cwd!)
+    child.stdout.write(usage([{ id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.5 }]))
+    child.finish(0)
+  })
+  try {
+    const probe = createAntigravityProbe(deps({
+      unlinkScratchToken: unlink, removeScratchRoot: removeRoot, scrubRetryDelayMs: 60_000
+    }))(account, context({
+      readCredential: async () => cliToken,
+      retainSlot: cleanup => { retentions.push(cleanup) }
+    }))
+    expect(await probe).toEqual({ kind: 'failed' })
+    expect(retentions).toHaveLength(1)
+    expect(retainedAntigravityScrubs()).toBe(1)
+    // Shutdown must not wait out the 60s retry cycle: one final bounded attempt, then release.
+    await stopAntigravityScrubs()
+    expect(retainedAntigravityScrubs()).toBe(0)
+    expect(unlink.mock.calls.length).toBeGreaterThanOrEqual(3)
+  } finally {
+    if (root) await rm(root, { recursive: true, force: true })
+  }
 })

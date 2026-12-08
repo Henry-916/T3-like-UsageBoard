@@ -251,7 +251,7 @@ describe('createWakeupExecutor', () => {
     }
 
     const result = await createWakeupExecutor(deps())(request('antigravity', [credentialPath], 'gemini-argon-5h'))
-    expect(result).toEqual({ ok: true })
+    expect(result).toEqual({ ok: true, model: 'gemini-4-argon' })
     expect(calls.map(call => call.args[0])).toEqual(['models', '-p'])
     for (const call of calls) {
       expect(call.executable).toBe(join(bin, 'agy.exe'))
@@ -297,7 +297,7 @@ describe('createWakeupExecutor', () => {
       child.finish(0)
     }
     const result = await createWakeupExecutor(deps())(request('antigravity', [credentialPath], windowId))
-    expect(result).toEqual({ ok: true })
+    expect(result).toEqual({ ok: true, model: expected })
     const wakeup = calls.find(call => call.args[0] === '-p')
     expect(wakeup?.args[wakeup.args.indexOf('--model') + 1]).toBe(expected)
   })
@@ -308,7 +308,7 @@ describe('createWakeupExecutor', () => {
     const result = await createWakeupExecutor(deps())(
       request('antigravity', [credentialPath], 'gemini-5h', false)
     )
-    expect(result).toEqual({ ok: false, reason: 'credential_missing' })
+    expect(result).toEqual({ ok: false, reason: 'no_account' })
     expect(calls).toHaveLength(0)
   })
 
@@ -346,7 +346,7 @@ describe('createWakeupExecutor', () => {
       request('antigravity', [credentialPath], 'gemini-argon-5h', false)
     )
 
-    expect(result).toEqual({ ok: true })
+    expect(result).toEqual({ ok: true, model: 'gemini-4-argon' })
     expect(calls.map(call => call.args[0])).toEqual(['models', '-p'])
     for (const call of calls) {
       expect(call.executable).toBe(join(bin, 'agy.exe'))
@@ -381,7 +381,7 @@ describe('createWakeupExecutor', () => {
   it.each([
     ['codex', 'codex'],
     ['antigravity', 'agy']
-  ] as const)('reports cli_missing for %s without touching the credential/process', async (provider, command) => {
+  ] as const)('reports cli_not_found for %s without touching the credential/process', async (provider, command) => {
     const credentialPath = join(tmpdir(), 'wakeup-fixture-credentials', `${provider}.json`)
     credentials.set(credentialPath, provider === 'codex'
       ? { tokens: { access_token: 'fixture' } }
@@ -390,7 +390,7 @@ describe('createWakeupExecutor', () => {
       ? { resolveAgyCli: vi.fn(async () => undefined) }
       : { resolveCli: vi.fn(async name => name === command ? undefined : join(bin, `${name}.exe`)) }
     const result = await createWakeupExecutor(deps(overrides))(request(provider, [credentialPath], 'gemini-5h'))
-    expect(result).toEqual({ ok: false, reason: 'cli_missing' })
+    expect(result).toEqual({ ok: false, reason: 'cli_not_found' })
     expect(calls).toHaveLength(0)
   })
 
@@ -400,8 +400,99 @@ describe('createWakeupExecutor', () => {
     let createdRoot = ''
     behavior = call => { createdRoot = call.root! }
     const result = await createWakeupExecutor(deps({ timeoutMs: 10 }))(request('codex', [credentialPath]))
-    expect(result).toEqual({ ok: false, reason: 'timeout' })
+    expect(result).toEqual({ ok: false, reason: 'send_timeout' })
     await expect(stat(createdRoot)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('reports models_timeout when the model-list stage consumes the deadline', async () => {
+    const credentialPath = join(tmpdir(), 'wakeup-fixture-credentials', 'antigravity-models-timeout.json')
+    credentials.set(credentialPath, {
+      auth_method: 'consumer',
+      token: { access_token: 'fixture-access', refresh_token: 'fixture-refresh', expiry: FUTURE }
+    })
+    // The injected clock keeps `remaining()` fixed through real fs setup, and the fake deadline is
+    // advanced only after the `models` child is actually observed. No wall-clock margin is used.
+    let observedSpawn!: () => void
+    const spawned = new Promise<void>(resolve => { observedSpawn = resolve })
+    behavior = () => { observedSpawn() }
+    const terminate = vi.fn(async (child: unknown) => { (child as FakeChild).finish(0) })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const running = createWakeupExecutor(deps({ timeoutMs: 50, terminate }))(
+        request('antigravity', [credentialPath], 'gemini-5h')
+      )
+      await spawned
+      await vi.advanceTimersByTimeAsync(60)
+      const result = await running
+      expect(result).toEqual({ ok: false, reason: 'models_timeout' })
+      expect(calls.map(call => call.args[0])).toEqual(['models'])
+      // The phase timeout closes the listing child and never reaches the message stage.
+      expect(terminate).toHaveBeenCalledOnce()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('reports send_timeout when the message stage consumes the deadline', async () => {
+    const credentialPath = join(tmpdir(), 'wakeup-fixture-credentials', 'antigravity-send-timeout.json')
+    credentials.set(credentialPath, {
+      auth_method: 'consumer',
+      token: { access_token: 'fixture-access', refresh_token: 'fixture-refresh', expiry: FUTURE }
+    })
+    let observedSend!: () => void
+    const sendSpawned = new Promise<void>(resolve => { observedSend = resolve })
+    behavior = (call, child) => {
+      if (call.args[0] === 'models') {
+        child.print(MODELS)
+        child.finish(0)
+        return
+      }
+      // The send command never returns; the listing already succeeded.
+      observedSend()
+    }
+    const terminate = vi.fn(async (child: unknown) => { (child as FakeChild).finish(0) })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const running = createWakeupExecutor(deps({ timeoutMs: 50, terminate }))(
+        request('antigravity', [credentialPath], 'gemini-5h')
+      )
+      await sendSpawned
+      await vi.advanceTimersByTimeAsync(60)
+      const result = await running
+      expect(result).toEqual({ ok: false, reason: 'send_timeout', model: 'gemini-3.6-flash-low' })
+      expect(calls.map(call => call.args[0])).toEqual(['models', '-p'])
+      expect(terminate).toHaveBeenCalledOnce()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('maps recognized auth-exhaustion failures to auth_expired without persisting raw output', async () => {
+    const credentialPath = join(tmpdir(), 'wakeup-fixture-credentials', 'antigravity-auth.json')
+    credentials.set(credentialPath, {
+      auth_method: 'consumer',
+      token: { access_token: 'fixture-access', refresh_token: 'fixture-refresh', expiry: FUTURE }
+    })
+    const result = await createWakeupExecutor(deps({
+      resolveAgyCli: vi.fn(async () => { throw new Error('401 unauthorized: token expired sk-secretvalue') })
+    }))(request('antigravity', [credentialPath], 'gemini-5h'))
+    expect(result).toEqual({ ok: false, reason: 'auth_expired' })
+    expect(JSON.stringify(result)).not.toContain('sk-secretvalue')
+    expect(calls).toHaveLength(0)
+  })
+
+  it('reports an asynchronous child error as spawn_error and cleans the sandbox', async () => {
+    const credentialPath = join(tmpdir(), 'wakeup-fixture-credentials', 'codex.json')
+    credentials.set(credentialPath, { tokens: { access_token: 'fixture' } })
+    // The mock invokes behavior asynchronously after spawn returns, like Node on ENOENT.
+    behavior = (_call, child) => {
+      child.emit('error', Object.assign(new Error('spawn failed'), { code: 'ENOENT' }))
+      child.finish(1)
+    }
+    const result = await createWakeupExecutor(deps())(request('codex', [credentialPath]))
+    expect(result).toEqual({ ok: false, reason: 'spawn_error' })
+    expect(calls).toHaveLength(1)
+    await expect(stat(calls[0].root!)).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
   it('cleans the sandbox after a failed child process', async () => {
@@ -413,7 +504,7 @@ describe('createWakeupExecutor', () => {
       child.finish(1)
     }
     const result = await createWakeupExecutor(deps())(request('codex', [credentialPath]))
-    expect(result).toEqual({ ok: false, reason: 'failed' })
+    expect(result).toEqual({ ok: false, reason: 'cli_error' })
     await expect(stat(createdRoot)).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
@@ -519,7 +610,7 @@ describe('createWakeupExecutor', () => {
     }
   })
 
-  it('reports timeout when terminate closes the child while termination is pending', async () => {
+  it('reports send_timeout when terminate closes the child while termination is pending', async () => {
     const credentialPath = join(tmpdir(), 'wakeup-fixture-credentials', 'codex.json')
     credentials.set(credentialPath, { tokens: { access_token: 'fixture' } })
     const terminate = vi.fn(async (child: unknown) => {
@@ -531,7 +622,7 @@ describe('createWakeupExecutor', () => {
     const result = await createWakeupExecutor(deps({ timeoutMs: 500, terminate }))(
       request('codex', [credentialPath])
     )
-    expect(result).toEqual({ ok: false, reason: 'timeout' })
+    expect(result).toEqual({ ok: false, reason: 'send_timeout' })
     expect(terminate).toHaveBeenCalledOnce()
   })
 
@@ -557,7 +648,7 @@ describe('createWakeupExecutor', () => {
       child.finish(0)
     }
     const result = await createWakeupExecutor(deps())(request('antigravity', [credentialPath], 'gemini-5h'))
-    expect(result).toEqual({ ok: true })
+    expect(result).toEqual({ ok: true, model: 'gemini-3.6-flash-low' })
     const wakeup = calls.find(call => call.args[0] === '-p')
     expect(wakeup?.args[wakeup.args.indexOf('--model') + 1]).toBe('gemini-3.6-flash-low')
     expect(calls.some(call => call.args.includes('gemini-models'))).toBe(false)
@@ -615,7 +706,7 @@ describe('createWakeupExecutor', () => {
     const result = await createWakeupExecutor(deps({ tokenCache }))(
       request('antigravity', [credentialPath], 'gemini-5h', false)
     )
-    expect(result).toEqual({ ok: true })
+    expect(result).toEqual({ ok: true, model: 'gemini-3.6-flash-low' })
     expect(tokenCache.set).toHaveBeenCalledWith(expect.stringMatching(/^[a-f0-9]{64}$/), {
       accessToken: 'rotated-access',
       refreshToken: 'rotated-refresh',
@@ -667,7 +758,7 @@ describe('createWakeupExecutor', () => {
     }
 
     wakeupChild!.finish(0)
-    expect(await running).toEqual({ ok: false, reason: 'cancelled' })
+    expect(await running).toEqual({ ok: false, reason: 'cancelled', model: 'gemini-3.6-flash-low' })
     await expect(stat(root)).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
@@ -695,7 +786,7 @@ describe('createWakeupExecutor', () => {
     })
     await vi.waitFor(() => expect(root).not.toBe(''))
     controller.abort()
-    expect(await running).toEqual({ ok: false, reason: 'cancelled' })
+    expect(await running).toEqual({ ok: false, reason: 'cancelled', model: 'gemini-3.6-flash-low' })
     expect(terminate).toHaveBeenCalledOnce()
     await expect(stat(root)).rejects.toMatchObject({ code: 'ENOENT' })
   })

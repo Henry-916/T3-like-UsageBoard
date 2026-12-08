@@ -21,13 +21,21 @@ vi.mock('../src/main/usage/readers/claude', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/main/usage/readers/claude')>()
   return {
     ...actual,
-    async readClaudeFile(file: string, _cutoff?: number) {
+    async readClaudeFile(file: string) {
       const records = await actual.readClaudeFile(file)
       if (!claudeGate.armed) return records
       claudeGate.armed = false
       claudeGate.onReached?.()
       await claudeGate.wait?.()
       return records
+    },
+    async readClaudeFileIncremental(file: string, checkpoint?: Parameters<typeof actual.readClaudeFileIncremental>[1]) {
+      const result = await actual.readClaudeFileIncremental(file, checkpoint)
+      if (!claudeGate.armed) return result
+      claudeGate.armed = false
+      claudeGate.onReached?.()
+      await claudeGate.wait?.()
+      return result
     },
   }
 })
@@ -40,7 +48,11 @@ const cacheWrites = vi.hoisted(() => ({
   failCount: 0,
   failures: 0,
   failProviders: [] as string[],
+  records: new Map<string, number>(),
+  waiters: new Map<string, Set<(count: number) => void>>(),
 }))
+
+const shardKey = (userData: string, provider: string): string => `${userData}\0${provider}`
 
 vi.mock('../src/main/usage/scanCache', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/main/usage/scanCache')>()
@@ -58,11 +70,19 @@ vi.mock('../src/main/usage/scanCache', async (importOriginal) => {
         cacheWrites.failures++
         throw new Error('disk full')
       }
-      if (!cacheWrites.armed) return actual.writeProviderScanCache(userData, cache, provider)
-      cacheWrites.armed = false
-      cacheWrites.started?.()
-      await cacheWrites.wait?.()
-      return actual.writeProviderScanCache(userData, cache, provider)
+      if (cacheWrites.armed) {
+        cacheWrites.armed = false
+        cacheWrites.started?.()
+        await cacheWrites.wait?.()
+      }
+      let records = 0
+      for (const entry of cache.values()) {
+        if (entry.provider === provider) records += entry.records.length
+      }
+      await actual.writeProviderScanCache(userData, cache, provider)
+      const key = shardKey(userData, provider)
+      cacheWrites.records.set(key, records)
+      for (const waiter of cacheWrites.waiters.get(key) ?? []) waiter(records)
     },
   }
 })
@@ -108,17 +128,29 @@ async function shardRecords(userData: string, provider: string): Promise<unknown
   return Object.values(shard.files as Record<string, { records: unknown[] }>).flatMap(entry => entry.records)
 }
 
-async function waitForShardCount(userData: string, provider: string, expected: number): Promise<void> {
-  const deadline = Date.now() + 5_000
-  for (;;) {
-    try {
-      if ((await shardRecords(userData, provider)).length === expected) return
-    } catch { /* not written yet */ }
-    if (Date.now() > deadline) {
-      throw new Error(`timed out waiting for ${provider} shard to reach ${expected} records`)
+/** Observe a successful write without opening the destination during a rename. */
+function waitForShardCount(userData: string, provider: string, expected: number): Promise<void> {
+  const key = shardKey(userData, provider)
+  if (cacheWrites.records.get(key) === expected) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    const waiters = cacheWrites.waiters.get(key) ?? new Set<(count: number) => void>()
+    const cleanup = (): void => {
+      clearTimeout(timer)
+      waiters.delete(onWrite)
+      if (!waiters.size) cacheWrites.waiters.delete(key)
     }
-    await new Promise((done) => setTimeout(done, 10))
-  }
+    const onWrite = (count: number): void => {
+      if (count !== expected) return
+      cleanup()
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      cleanup()
+      reject(new Error(`timed out waiting for ${provider} shard to reach ${expected} records`))
+    }, 5_000)
+    waiters.add(onWrite)
+    cacheWrites.waiters.set(key, waiters)
+  })
 }
 
 const codexSession = (minute: number, input: number): string => [
@@ -153,6 +185,8 @@ beforeEach(() => {
   cacheWrites.failCount = 0
   cacheWrites.failures = 0
   cacheWrites.failProviders = []
+  cacheWrites.records.clear()
+  cacheWrites.waiters.clear()
 })
 
 afterEach(async () => {
@@ -310,6 +344,7 @@ describe('usage service drain', () => {
     await waitForShardCount(userData, 'codex', 2)
     // The failed shard itself waits for an explicit drain, not an automatic retry.
     expect(existsSync(join(userData, 'scan-cache-claude.json'))).toBe(false)
+    await service.drain()
   })
 
   it('reports a lost shard write instead of acking it, with a bounded retry', async () => {

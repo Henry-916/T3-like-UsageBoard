@@ -34,6 +34,8 @@ interface Options {
 }
 
 const rank = { native: 0, manual: 1 }
+/** Hard global cap for concurrent `agy` probe processes (SPEC 020 §2.4). */
+const MAX_ANTIGRAVITY_CONCURRENCY = 3
 type Reading = {
   data: LimitAccountReading
   identity: string
@@ -53,7 +55,15 @@ async function deadline<T>(signal: AbortSignal, run: () => Promise<T>): Promise<
 }
 
 export interface ProbeLimiter {
-  run<T>(task: () => Promise<T>, options?: { signal?: AbortSignal; priority?: boolean }): Promise<T>
+  /**
+   * `task` receives `retain`, which registers a cleanup that keeps the slot occupied after the
+   * task's own promise settles. Used when a sandbox still holds plaintext: the result may fail
+   * immediately, but no new process may take the slot until the scrub finishes.
+   */
+  run<T>(
+    task: (retain: (cleanup: Promise<unknown>) => void) => Promise<T>,
+    options?: { signal?: AbortSignal; priority?: boolean }
+  ): Promise<T>
   active(): number
   queued(): number
 }
@@ -62,6 +72,10 @@ export interface ProbeLimiter {
  * Bounded probe scheduler (SPEC 019 §2.2.3). At most `max` CLI processes run at once; higher
  * priority (the active Antigravity account) jumps ahead of waiting work. A queued task is
  * dropped as soon as its signal aborts, so a superseded refresh never occupies a slot.
+ *
+ * A task may retain its slot past its own result (SPEC 020 §2.4): the slot is only handed to
+ * the next probe once every registered cleanup has settled, so a leaked sandbox is counted as
+ * one of the `max` live units.
  */
 export function createProbeLimiter(max: number): ProbeLimiter {
   const limit = Math.max(1, Math.floor(max))
@@ -112,10 +126,26 @@ export function createProbeLimiter(max: number): ProbeLimiter {
           priority,
           ...(signal ? { signal } : {}),
           start: () => {
-            // A synchronous throw must still release the slot.
-            Promise.resolve().then(task).then(resolve, reject).finally(() => {
+            let settled = false
+            let holds = 0
+            let released = false
+            const release = (): void => {
+              if (released) return
+              released = true
               running -= 1
               schedule()
+            }
+            const retain = (cleanup: Promise<unknown>): void => {
+              holds += 1
+              void Promise.resolve(cleanup).catch(() => undefined).then(() => {
+                holds -= 1
+                if (settled && holds === 0) release()
+              })
+            }
+            // A synchronous throw must still release the slot, and a retained cleanup keeps it.
+            Promise.resolve().then(() => task(retain)).then(resolve, reject).finally(() => {
+              settled = true
+              if (holds === 0) release()
             })
           },
           fail: reject,
@@ -140,7 +170,7 @@ export function createLimitsService({
   discover, probes, readCredential, getManualApiKey, recordIdentity, onUpdate,
   fetch = globalThis.fetch, now = Date.now, timeoutMs = 60_000, intervalMs = 300_000, userData,
   consumeCodexCredit, resetRecheckDelaysMs = [0, 1000, 2000, 4000], progressThrottleMs = 120,
-  antigravityConcurrency = 2, updateCredential
+  antigravityConcurrency = MAX_ANTIGRAVITY_CONCURRENCY, updateCredential
 }: Options) {
   const readings = new Map<string, Reading>()
   const issues = new Map<string, LimitAccountIssue>()
@@ -167,7 +197,8 @@ export function createLimitsService({
   let automationTail: Promise<unknown> = Promise.resolve()
   const manualRedemptions = new Set<Promise<ConsumeResetCreditResult>>()
   // One shared scheduler: a superseding refresh queues behind the slots the old one still holds.
-  const agyLimiter = createProbeLimiter(antigravityConcurrency)
+  // The cap is global and locked to 3 even if a caller asks for more (SPEC 020 §2.4).
+  const agyLimiter = createProbeLimiter(Math.min(MAX_ANTIGRAVITY_CONCURRENCY, antigravityConcurrency))
 
   function publish(refreshing: boolean, checkedAt = report.checkedAt, source: Snapshot = { readings, issues }): LimitsReport {
     const groups = new Map<string, Reading>()
@@ -254,7 +285,10 @@ export function createLimitsService({
   const ready = hydrate()
 
   /** One provider probe under a timeout signal, tracked so switch/quit can drain it. */
-  function runProbe(account: DiscoveredAccount, timeout: AbortSignal): Promise<LimitsProbeResult> {
+  function runProbe(
+    account: DiscoveredAccount, timeout: AbortSignal,
+    retain?: (cleanup: Promise<unknown>) => void
+  ): Promise<LimitsProbeResult> {
     const source = account.credentialSource ?? account
     const job = (async () => {
       const manualApiKey = await getManualApiKey(source)
@@ -262,6 +296,7 @@ export function createLimitsService({
       return probes[account.provider](source, {
         signal: timeout, fetch, readCredential, manualApiKey,
         ...(updateCredential ? { updateCredential } : {}),
+        ...(retain ? { retainSlot: retain } : {}),
         reportEmail: recordIdentity ? async email => {
           timeout.throwIfAborted()
           await recordIdentity(account, email)
@@ -344,7 +379,8 @@ export function createLimitsService({
         try {
           result = account.provider === 'antigravity'
             // Bounded `agy` concurrency; the live account goes first when slots are contended.
-            ? await deadline(timeout, () => agyLimiter.run(() => runProbe(account, timeout), {
+            // The slot outlives a failed result when the probe retains it for a sandbox scrub.
+            ? await deadline(timeout, () => agyLimiter.run(retain => runProbe(account, timeout, retain), {
                 signal: timeout,
                 priority: account.current === true || account.currentCredential !== undefined
               }))

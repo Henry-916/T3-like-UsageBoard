@@ -39,6 +39,12 @@ export interface LimitsProbeContext {
   updateCredential?: (filePath: string, expectedRaw: string, nextRaw: string) => Promise<boolean>
   reportEmail?: (email: string) => Promise<void>
   manualApiKey?: string
+  /**
+   * Sandbox disposal only (SPEC 020 §2.4): hand the scheduler a cleanup that must keep this
+   * probe's concurrency slot occupied even though the probe already reported a failure — used
+   * when plaintext token removal could not be confirmed. The slot is released when it settles.
+   */
+  retainSlot?: (cleanup: Promise<unknown>) => void
 }
 
 export type AccountOrigin = 'native' | 'manual'

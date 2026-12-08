@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { basename } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import type { DiscoveredAccount } from '../../../shared/types'
 import type { LimitsProbeContext, LimitsProbeResult, LimitWindow } from '../../../shared/limitsTypes'
@@ -10,10 +11,11 @@ import { killWindowsTree } from '../../processTree'
 import { antigravityTokenKey, createAntigravityTokenCache, type AntigravityTokenCache, type CachedAntigravityToken } from '../antigravityTokenCache'
 import { cliToken } from '../../accounts/antigravityToken'
 import {
-  agyAuthMethod, agyTokenExpiry, createAgyScratch, readAgyScratchToken, removeAgyScratch,
+  agyAuthMethod, agyTokenExpiry, createAgyScratch, readAgyScratchToken,
+  removeAgyScratchRoot, unlinkAgyScratchToken,
   UnsupportedAgyAuthMethodError, type AgyCredential, type AgyScratch
 } from '../../accounts/antigravityCli'
-import { resolveAgyCli } from './cli'
+import { resolveProbeAgyCli } from './cli'
 
 type Spawn = typeof spawn
 type CliToken = AgyCredential
@@ -54,10 +56,15 @@ type UsageBucket = z.infer<typeof usageBucket>
 
 export interface AntigravityProbeDeps {
   tokenCache?: AntigravityTokenCache
-  resolveCli?: typeof resolveAgyCli
+  resolveCli?: () => Promise<string | undefined>
   spawn?: Spawn
   tempRoot?: string
   now?: () => number
+  /** Test seams for sandbox disposal; defaults are the real scrub primitives. */
+  unlinkScratchToken?: typeof unlinkAgyScratchToken
+  removeScratchRoot?: typeof removeAgyScratchRoot
+  /** Delay between retained-cleanup retries (default 15s); tests use a tiny value. */
+  scrubRetryDelayMs?: number
 }
 
 type CommandRun = { kind: 'ok' | 'failed' | 'aborted'; stdout: string; stderr: string }
@@ -92,6 +99,78 @@ function track<T>(promise: Promise<T>): Promise<T> {
   const forget = (): void => { jobs.delete(promise) }
   void promise.then(forget, forget)
   return promise
+}
+
+/**
+ * Secret-first sandbox disposal (SPEC 020 §2.4). Once the CLI exited and the rotation was
+ * written back, the plaintext token is unlinked while the concurrency slot is still held; the
+ * remaining empty tree is then deleted outside the slot but tracked, so an app quit still
+ * drains it. If the token cannot be unlinked, the bounded full scrub runs inside the slot and
+ * the result reports whether plaintext removal could actually be confirmed — callers fail
+ * closed on `false` instead of reporting success over leftover credential material.
+ */
+async function disposeAgyScratch(scratch: AgyScratch, deps: AntigravityProbeDeps): Promise<boolean> {
+  const unlinkToken = deps.unlinkScratchToken ?? unlinkAgyScratchToken
+  const removeRoot = deps.removeScratchRoot ?? removeAgyScratchRoot
+  if (await unlinkToken(scratch).catch(() => false)) {
+    // No plaintext left: the empty directory may be reclaimed after the slot is released.
+    void track(removeRoot(scratch).catch(() => false))
+    return true
+  }
+  // The token may still be on disk, so finish the bounded scrub before returning. `rm` carries
+  // its own retry cap, so this stays bounded rather than blocking the app indefinitely.
+  await removeRoot(scratch).catch(() => false)
+  // Confirm the plaintext itself is gone: a removed tree (ENOENT) or a successful retry passes.
+  return await unlinkToken(scratch).catch(() => false)
+}
+
+/** Low-frequency retry for a sandbox whose plaintext token removal failed (SPEC 020 §2.4). */
+const SCRUB_RETRY_MS = 15_000
+
+const scrubShutdown = new AbortController()
+const retainedScrubs = new Set<Promise<void>>()
+
+/**
+ * Retries a failed sandbox scrub while the caller keeps the concurrency slot (SPEC 020 §2.4).
+ * Each attempt is bounded (`rm` carries its own retry cap) and retries are spaced out, so a
+ * transient file lock can clear without ever reusing the slot meanwhile. When the app quits,
+ * the loop stops after one final bounded attempt instead of retrying forever.
+ */
+function retryScrub(scratch: AgyScratch, deps: AntigravityProbeDeps): Promise<void> {
+  const unlinkToken = deps.unlinkScratchToken ?? unlinkAgyScratchToken
+  const removeRoot = deps.removeScratchRoot ?? removeAgyScratchRoot
+  const job = (async () => {
+    while (!scrubShutdown.signal.aborted) {
+      if (await unlinkToken(scratch).catch(() => false)) break
+      if (await removeRoot(scratch).catch(() => false)) break
+      await delay(deps.scrubRetryDelayMs ?? SCRUB_RETRY_MS, undefined, { signal: scrubShutdown.signal })
+        .catch(() => undefined)
+    }
+    // Shutdown or a successful scrub: make sure the tree is reclaimed, bounded by `rm`'s retries.
+    if (scrubShutdown.signal.aborted) await unlinkToken(scratch).catch(() => false)
+    await removeRoot(scratch).catch(() => false)
+  })()
+  retainedScrubs.add(job)
+  const forget = (): void => { retainedScrubs.delete(job) }
+  void job.then(forget, forget)
+  return job
+}
+
+/**
+ * Stop the retained sandbox retries (app quit). Each finishes its current bounded attempt and
+ * then gives up, so quitting is never held hostage by an unrecoverable permission/handle error.
+ * A caller that awaits this waits at most one `rm` retry window per leaked sandbox.
+ */
+export function stopAntigravityScrubs(): Promise<void> {
+  scrubShutdown.abort()
+  return (async () => {
+    while (retainedScrubs.size) await Promise.allSettled([...retainedScrubs])
+  })()
+}
+
+/** How many sandboxes currently keep a probe slot alive after their result (tests/diagnostics). */
+export function retainedAntigravityScrubs(): number {
+  return retainedScrubs.size
 }
 
 /**
@@ -311,7 +390,7 @@ async function reportEmail(
 async function runActive(
   account: DiscoveredAccount, ctx: LimitsProbeContext, now: () => number, deps: AntigravityProbeDeps
 ): Promise<LimitsProbeResult> {
-  const executable = await (deps.resolveCli ?? resolveAgyCli)()
+  const executable = await (deps.resolveCli ?? resolveProbeAgyCli)()
   ctx.signal.throwIfAborted()
   if (!executable) return { kind: 'failed', reason: 'cli_missing' }
   let scratch: AgyScratch | undefined
@@ -327,7 +406,7 @@ async function runActive(
   } catch {
     return { kind: 'failed' }
   } finally {
-    if (scratch) await removeAgyScratch(scratch)
+    if (scratch) await disposeAgyScratch(scratch, deps)
   }
   if (!run) return { kind: 'failed' }
   const result = interpretUsage(run, now())
@@ -415,6 +494,7 @@ async function runSandbox(options: SandboxOptions): Promise<LimitsProbeResult> {
 
   let scratch: AgyScratch | undefined
   let persisted = false
+  let scrubbed = true
   let result: LimitsProbeResult = { kind: 'failed' }
   try {
     // File auth: the standard CLI path, not the login flow's `antigravity-acp` directory.
@@ -436,8 +516,16 @@ async function runSandbox(options: SandboxOptions): Promise<LimitsProbeResult> {
     } catch {
       persisted = false
     } finally {
-      if (scratch) await removeAgyScratch(scratch)
+      if (scratch) scrubbed = await disposeAgyScratch(scratch, options.deps)
     }
+  }
+  // Fail closed: a quota reading is not usable when plaintext removal could not be confirmed.
+  if (!scrubbed) {
+    // Strict SPEC 020 §2.4: the slot must not be reused while plaintext may remain on disk.
+    // The caller still gets its failed result now; the scheduler holds the slot until the
+    // retained cleanup settles (and a shutdown stops retrying after one bounded attempt).
+    if (scratch && ctx.retainSlot) ctx.retainSlot(retryScrub(scratch, options.deps))
+    return { kind: 'failed' }
   }
   if (result.kind === 'ok') {
     await reportEmail(options.account, original, ctx)
@@ -458,7 +546,7 @@ async function runInactive(
   account: DiscoveredAccount, ctx: LimitsProbeContext, tokenCache: AntigravityTokenCache,
   now: () => number, deps: AntigravityProbeDeps
 ): Promise<LimitsProbeResult> {
-  const executable = await (deps.resolveCli ?? resolveAgyCli)()
+  const executable = await (deps.resolveCli ?? resolveProbeAgyCli)()
   ctx.signal.throwIfAborted()
   if (!executable) return { kind: 'failed', reason: 'cli_missing' }
   const paths = (account.credentialPaths ?? []).filter(path => basename(path).toLowerCase() !== 'acp_token.json')

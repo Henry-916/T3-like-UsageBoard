@@ -369,23 +369,17 @@ export async function scanAntigravityDatabase(
       const table = step ? "steps" : "gen_metadata";
       if (!tables.has(table)) return [];
       const column = step ? "metadata" : "data";
-      // Generation rows can contain megabytes of context. Seek on rowid to bound each read.
-      const pageSize = step ? 64 : 1;
+      // Stream rows in rowid order: generation rows can carry megabytes of
+      // context, so decoding each row in place avoids holding a page of raw
+      // BLOBs in an array. Only the projected usage fields are retained.
       const query = db.prepare(`
-        SELECT rowid AS row_id, idx, ${column} AS data FROM ${table}
-        WHERE rowid > ? ORDER BY rowid LIMIT ?
+        SELECT idx, ${column} AS data FROM ${table} ORDER BY rowid
       `);
       const entries: Entry[] = [];
-      let after = -Infinity;
-      while (true) {
-        const rows = query.all(after, pageSize);
-        for (const row of rows) {
-          if (step && row.data === null) continue;
-          if (typeof row.idx !== "number") throw new Error("Invalid Antigravity metadata index");
-          entries.push({ idx: row.idx, entry: metadata(blob(row.data), step) });
-        }
-        if (rows.length < pageSize) break;
-        after = Number(rows[rows.length - 1]!.row_id);
+      for (const row of query.iterate()) {
+        if (step && row.data === null) continue;
+        if (typeof row.idx !== "number") throw new Error("Invalid Antigravity metadata index");
+        entries.push({ idx: row.idx, entry: metadata(blob(row.data), step) });
       }
       return entries.sort((a, b) => a.idx - b.idx);
     };

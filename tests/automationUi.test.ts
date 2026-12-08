@@ -1,4 +1,4 @@
-import { Ticket, Zap } from 'lucide-react'
+import { ChevronDown, Ticket, Zap } from 'lucide-react'
 import { createElement, isValidElement, type ReactElement, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -7,8 +7,11 @@ import {
 } from '../src/shared/automationTypes'
 import type { AccountView } from '../src/shared/limitsTypes'
 import {
-  AutomationHistoryView, AutomationRedeemView, AutomationSettingsPage, AutomationWakeupView,
-  type AutomationSettingsController
+  automationHistoryMatchesAction
+} from '../src/renderer/automationPresentation'
+import {
+  AutomationHistoryRow, AutomationHistoryToolbar, AutomationHistoryView, AutomationRedeemView, AutomationSettingsPage,
+  AutomationWakeupView, type AutomationSettingsController
 } from '../src/renderer/components/AutomationSettings'
 import { CreditReminderView } from '../src/renderer/components/CreditReminderPanel'
 import { ProviderMark } from '../src/renderer/components/ProviderMark'
@@ -122,6 +125,16 @@ const history: AutomationHistoryEntry[] = [{
   outcome: 'ok'
 }]
 
+/** A local wall-clock moment, so the day labels hold in every timezone. */
+const at = (year: number, month: number, day: number, hour = 9, minute = 0, second = 0) =>
+  new Date(year, month - 1, day, hour, minute, second).toISOString()
+
+const historyNow = new Date(2026, 11, 8, 20, 0).getTime()
+
+function historyEntry(patch: Partial<AutomationHistoryEntry> = {}): AutomationHistoryEntry {
+  return { ...history[0], ...patch }
+}
+
 function settingsFrom(patch: Record<string, unknown> = {}): AutomationSettings {
   return automationSettingsSchema.parse(patch)
 }
@@ -168,13 +181,45 @@ function renderHistory(overrides: Partial<HistoryProps> = {}) {
     history: [],
     pendingCredits: [],
     cancelling: '',
+    clearing: false,
+    now: historyNow,
     onCancelAutoRedeem: vi.fn(),
+    onClear: vi.fn(),
+    ...overrides
+  }
+  return { props, html: renderToStaticMarkup(createElement(AutomationHistoryView, props)) }
+}
+
+function renderToolbar(overrides: Partial<Parameters<typeof AutomationHistoryToolbar>[0]> = {}) {
+  const props: Parameters<typeof AutomationHistoryToolbar>[0] = {
+    filter: 'all',
+    action: 'all',
+    confirming: false,
+    busy: false,
+    triggerRef: { current: null },
+    cancelRef: { current: null },
+    onFilter: vi.fn(),
+    onAction: vi.fn(),
+    onClearRequest: vi.fn(),
+    onConfirmClear: vi.fn(),
+    onCancelClear: vi.fn(),
     ...overrides
   }
   return {
     props,
-    nodes: elements(AutomationHistoryView(props)),
-    html: renderToStaticMarkup(createElement(AutomationHistoryView, props))
+    nodes: elements(AutomationHistoryToolbar(props)),
+    html: renderToStaticMarkup(createElement(AutomationHistoryToolbar, props))
+  }
+}
+
+function renderRow(entry: AutomationHistoryEntry, expanded = false) {
+  const onToggle = vi.fn()
+  const props = { entry, expanded, onToggle }
+  return {
+    onToggle,
+    entry,
+    nodes: elements(AutomationHistoryRow(props)),
+    html: renderToStaticMarkup(createElement(AutomationHistoryRow, props))
   }
 }
 
@@ -188,11 +233,13 @@ function controller(overrides: Partial<AutomationSettingsController> = {}): Auto
     accountsFailed: false,
     saving: false,
     cancelling: '',
+    clearing: false,
     error: '',
     retry: vi.fn(),
     retryAccounts: vi.fn(),
     applySettings: vi.fn(),
     cancelAutoRedeem: vi.fn(),
+    clearHistory: vi.fn(),
     ...overrides
   }
 }
@@ -403,68 +450,202 @@ describe('automation settings pages', () => {
     expect(selected.map((node) => node.props.value)).toEqual([0])
   })
 
-  it('renders up to 20 history rows with action and outcome labels, or an empty state', () => {
-    const many: AutomationHistoryEntry[] = Array.from({ length: 22 }, (_, index) => ({
-      ...history[0], id: `history-${index}`, timestamp: `2026-12-03T10:${String(index).padStart(2, '0')}:00.000Z`
-    }))
-    const { nodes, html } = renderHistory({ history: many })
+  it('lists every stored run under day headers and keeps the pending strip on top', () => {
+    const many: AutomationHistoryEntry[] = Array.from({ length: 120 }, (_, index) =>
+      historyEntry({ id: `history-${index}`, timestamp: at(2026, 12, 8, 10, 0, index % 60) }))
+    const { html } = renderHistory({ history: many, pendingCredits: [pending] })
 
-    expect(html).toContain('自动重置')
-    expect(html).toContain('成功')
-    expect(html).toMatch(/\d{2}-\d{2} \d{2}:\d{2}/)
-    expect(nodes.filter((node) => node.props.className === 'automation-status')).toHaveLength(20)
-    expect(html).not.toContain('最近执行记录')
-
-    const empty = renderHistory({ history: [] }).html
-    expect(empty).toContain('暂无执行记录')
+    expect(html.match(/automation-history-row-main/g) ?? []).toHaveLength(120)
+    expect(html).toContain('今天')
+    expect(html).not.toContain('automation-history-count')
+    expect(html).toContain('automation-pending-account')
+    expect(html.indexOf('待自动使用')).toBeLessThan(html.indexOf('automation-history-row-main'))
+    expect(renderHistory({ history: [] }).html).toContain('暂无执行记录')
   })
 
-  it('renders four cells per history row with the matching provider mark and plain outcome text', () => {
+  it('heads each day newest first with icon-only toggles and no per-day count', () => {
+    const entries = [
+      historyEntry({ id: 'a', timestamp: at(2026, 12, 8, 19, 0) }),
+      historyEntry({ id: 'b', timestamp: at(2026, 12, 8, 18, 0), outcome: 'failed', detail: '登录已失效' }),
+      historyEntry({ id: 'c', timestamp: at(2026, 12, 7, 12, 0) })
+    ]
+    const { html } = renderHistory({ history: entries })
+
+    expect(html).not.toContain('automation-history-count')
+    expect(html.indexOf('今天')).toBeLessThan(html.indexOf('昨天'))
+    const toggles = html.match(/<button type="button" class="automation-history-group-toggle"[^>]*>.*?<\/button>/g) ?? []
+    expect(toggles).toHaveLength(2)
+    expect(toggles[0]).toContain('aria-label="收起今天的执行记录"')
+    expect(toggles[1]).toContain('aria-label="收起昨天的执行记录"')
+    for (const toggle of toggles) {
+      expect(toggle).toContain('aria-expanded="true"')
+      expect(toggle).toContain('lucide-chevron-down')
+      expect(toggle).toContain('aria-hidden="true"')
+      expect(toggle).toMatch(/^<button[^>]*><svg\b[^>]*>.*<\/svg><\/button>$/)
+    }
+  })
+
+  it('renders four quiet cells: window in column 3, pure status dot and chevron in column 4', () => {
     const cases = [
       ['codex', 'codex_credit_redeem', 'ok', '自动重置', 'ok', '成功'],
-      ['codex', 'codex_credit_remind', 'ok', '自动重置', 'reminded', '已提醒'],
-      ['antigravity', 'wakeup', 'failed', '自动唤醒', 'failed', '失败'],
-      ['claude', 'wakeup', 'failed', '自动唤醒', 'failed', '失败'],
-      ['codex', 'codex_credit_remind', 'skipped', '自动重置', 'skipped', '已跳过'],
+      ['codex', 'codex_credit_remind', 'ok', '到期提醒', 'reminded', '已提醒'],
+      ['antigravity', 'wakeup', 'failed', 'Gemini · Weekly', 'failed', '失败'],
+      ['claude', 'wakeup', 'skipped', 'Claude · Weekly', 'skipped', '已跳过'],
       ['codex', 'codex_credit_cancel', 'cancelled', '自动重置', 'cancelled', '已取消']
     ] as const
-    const entries = cases.map(([provider, kind, outcome], index): AutomationHistoryEntry => ({
-      ...history[0], id: `case-${index}`, provider, kind, outcome,
-      displayName: `fixture-${provider}-long-identifier@example.com`
-    }))
-    const { nodes } = renderHistory({ history: entries })
-    const rows = nodes.filter((node) => node.type === 'li')
-    expect(rows).toHaveLength(cases.length)
-    rows.forEach((row, index) => {
-      const [provider, , , action, status, label] = cases[index]
-      const cells = row.props.children
+    for (const [provider, kind, outcome, windowLabel, status, ariaLabel] of cases) {
+      const entry = historyEntry({
+        provider, kind, outcome, windowLabel, detail: '登录已失效', durationMs: 18_400,
+        displayName: `fixture-${provider}@example.com`
+      })
+      const { nodes, html, onToggle } = renderRow(entry)
+      const main = nodes.find((node) => node.props.className === 'automation-history-row-main')!
+
+      expect(main.type).toBe('button')
+      expect(main.props['aria-expanded']).toBe(false)
+      const cells = main.props.children
       expect(cells.map((cell: ReactElement) => cell.type)).toEqual(['time', 'span', 'span', 'span'])
       const [mark, name] = cells[1].props.children
       expect(mark.type).toBe(ProviderMark)
       expect(mark.props).toMatchObject({ provider, className: 'size-3.5 shrink-0' })
-      expect(name.props).toMatchObject({ className: 'automation-account-name', children: entries[index].displayName })
-      expect(cells[1].props.title).toBe(entries[index].displayName)
-      const [actionIcon, actionLabel] = cells[2].props.children
-      expect(actionIcon.type).toBe(entries[index].kind === 'wakeup' ? Zap : Ticket)
-      expect(actionIcon.props).toMatchObject({ size: 13, strokeWidth: 1.6, 'aria-hidden': 'true' })
-      expect(actionLabel.props).toMatchObject({ className: 'automation-action-label', children: action })
-      expect(cells[3].props).toMatchObject({ className: 'automation-status', 'data-outcome': status, children: label })
-    })
+      expect(cells[1].props.title).toBe(entry.displayName)
+      expect(name.props).toMatchObject({ className: 'automation-account-name', children: entry.displayName })
+      const actionLabel = cells[2].props.children
+      const [actionIcon, windowLabelSpan] = actionLabel.props.children
+      expect(actionLabel.props.className).toBe('automation-history-label')
+      expect(actionIcon.type).toBe(kind === 'wakeup' ? Zap : Ticket)
+      expect(actionIcon.props).toMatchObject({ size: 12, strokeWidth: 1.6, 'aria-hidden': 'true' })
+      expect(windowLabelSpan.props).toMatchObject({ className: 'automation-history-window', children: windowLabel })
+      expect(cells[3].props).toMatchObject({ className: 'automation-status', 'data-outcome': status, 'aria-label': ariaLabel })
+      expect(cells[3].props.children[0].props).toMatchObject({ className: 'automation-status-dot', 'aria-hidden': 'true' })
+      expect(cells[3].props.children[1].type).toBe(ChevronDown)
+      expect(html).toContain(`>${windowLabel}<`)
+      expect(html).not.toContain('automation-history-detail')
+      expect(html).not.toContain('登录已失效')
+      expect(html).not.toContain('18.4s')
+      expect(html).not.toContain('>成功<')
+      expect(html).not.toContain('>失败<')
+
+      main.props.onClick()
+      expect(onToggle).toHaveBeenCalledWith(entry.id)
+    }
   })
 
-  it('puts the pending redeem strip with a Codex mark at the top of the history page', () => {
-    const onCancelAutoRedeem = vi.fn()
-    const { nodes, html } = renderHistory({ history, pendingCredits: [pending], onCancelAutoRedeem })
+  it('keeps retry tag inline while tucking failure reason and duration into the expanded detail', () => {
+    const failed = renderRow(historyEntry({ outcome: 'failed', detail: '发送消息超时', windowLabel: 'Gemini · Weekly' })).html
+    expect(failed).toContain('automation-status-dot')
+    expect(failed).not.toContain('发送消息超时')
 
-    expect(html.indexOf('待自动使用')).toBeGreaterThan(-1)
-    expect(html.indexOf('待自动使用')).toBeLessThan(html.indexOf('automation-history-action'))
-    const account = nodes.find((node) => node.props.className === 'automation-pending-account')!
-    const [mark, name] = account.props.children
-    expect(mark.type).toBe(ProviderMark)
-    expect(mark.props).toMatchObject({ provider: 'codex', className: 'size-3.5 shrink-0' })
-    expect(name.props.children).toBe(pending.displayName)
-    buttonByText(nodes, '取消本次')!.props.onClick()
-    expect(onCancelAutoRedeem).toHaveBeenCalledWith(pending)
+    const done = renderRow(historyEntry({ outcome: 'ok', durationMs: 18_400, windowLabel: 'Gemini · Weekly' })).html
+    expect(done).toContain('automation-status-dot')
+    expect(done).not.toContain('18.4s')
+
+    expect(renderRow(historyEntry({ kind: 'wakeup', trigger: 'retry' })).html).toContain('· 重试')
+  })
+
+  it('expands in place into label/value facts and skips the fields without a value', () => {
+    const failed = historyEntry({
+      kind: 'wakeup', provider: 'antigravity', outcome: 'failed', detail: '登录已失效', windowLabel: 'Gemini · 5h',
+      trigger: 'retry', model: 'gemini-3-pro', durationMs: 18_400, failureCount: 2,
+      nextRetryAt: at(2026, 12, 8, 19, 0), timestamp: at(2026, 12, 8, 19, 4, 5)
+    })
+    const { nodes, html } = renderRow(failed, true)
+    const main = nodes.find((node) => node.props.className === 'automation-history-row-main')!
+
+    expect(main.props['aria-expanded']).toBe(true)
+    expect(html).toContain('automation-history-detail')
+    expect(html).toContain('data-failed="true"')
+    expect(html).toContain('自动唤醒 · 重试')
+    expect(html).toContain('gemini-3-pro')
+    expect(html).toContain('18.4 秒')
+    expect(html).toContain('登录已失效（连续失败 2 次，19:00 后恢复）')
+    expect(html).toContain('2026-12-08 19:04:05')
+    for (const label of ['动作', '模型', '耗时', '说明', '时间']) expect(html).toContain(`<dt>${label}</dt>`)
+    expect(html).not.toContain('<dd>无</dd>')
+
+    const bare = renderRow(historyEntry({ outcome: 'ok' }), true).html
+    expect(bare).toContain('<dt>动作</dt>')
+    expect(bare).not.toContain('<dt>模型</dt>')
+    expect(bare).not.toContain('<dt>耗时</dt>')
+    expect(bare).not.toContain('<dt>说明</dt>')
+  })
+
+  it('offers three status filters, an icon-labeled action menu, and a quiet clear action', () => {
+    const { props, nodes, html } = renderToolbar()
+    const filters = nodes.filter((node) => node.type === 'button' && node.props['aria-pressed'] !== undefined)
+    expect(filters.map((node) => node.props.children)).toEqual(['全部', '成功', '失败'])
+    expect(filters.map((node) => node.props['aria-pressed'])).toEqual([true, false, false])
+    expect(html).toContain('class="segmented"')
+    filters[2].props.onClick()
+    expect(props.onFilter).toHaveBeenCalledWith('failed')
+
+    const actionTrigger = nodes.find((node) => node.props.className === 'automation-history-action-trigger')!
+    expect(actionTrigger.props['aria-label']).toBe('按动作筛选')
+    expect(actionTrigger.props['aria-haspopup']).toBe('menu')
+    expect(actionTrigger.props.command).toBe('toggle-popover')
+    expect(html).toContain('全部动作')
+    expect(html).toContain('自动重置')
+    expect(html).toContain('Weekly')
+    expect(html).toContain('Gemini · Weekly')
+    expect(html).toContain('Claude &amp; GPT · Weekly')
+
+    const items = nodes.filter((node) => node.type === 'button' && node.props.role === 'menuitemradio')
+    expect(items).toHaveLength(5)
+    expect(items.map((node) => node.props['aria-checked'])).toEqual([true, false, false, false, false])
+    const itemProviders = items.map((item) => elements(item.props.children).find((child) => child.type === ProviderMark)?.props.provider)
+    expect(itemProviders).toEqual([undefined, 'codex', 'codex', 'antigravity', 'antigravity'])
+    items[3].props.onClick()
+    expect(props.onAction).toHaveBeenCalledWith('antigravity-gemini')
+
+    const selected = renderToolbar({ action: 'codex-weekly' })
+    const selectedTrigger = selected.nodes.find((node) => node.props.className === 'automation-history-action-trigger')!
+    expect(selectedTrigger.props['data-active']).toBe(true)
+    expect(elements(selectedTrigger.props.children).find((child) => child.type === ProviderMark)?.props.provider).toBe('codex')
+
+    const clear = nodes.find((node) => node.type === 'button' && node.props.children === '清空')!
+    clear.props.onClick()
+    expect(props.onClearRequest).toHaveBeenCalledOnce()
+    expect(html).not.toContain('确认清空')
+  })
+
+  it('matches every concrete action category cleanly', () => {
+    const redeem = historyEntry({ kind: 'codex_credit_redeem', provider: 'codex', windowLabel: '自动重置' })
+    const remind = historyEntry({ kind: 'codex_credit_remind', provider: 'codex', windowLabel: '自动重置' })
+    const codexWeekly = historyEntry({ kind: 'wakeup', provider: 'codex', windowLabel: 'Weekly' })
+    const geminiWeekly = historyEntry({ kind: 'wakeup', provider: 'antigravity', windowLabel: 'Gemini · Weekly' })
+    const claudeGptWeekly = historyEntry({ kind: 'wakeup', provider: 'antigravity', windowLabel: 'Claude & GPT · Weekly' })
+    const all = [redeem, remind, codexWeekly, geminiWeekly, claudeGptWeekly]
+
+    expect(all.filter((entry) => automationHistoryMatchesAction(entry, 'all'))).toHaveLength(5)
+    expect(all.filter((entry) => automationHistoryMatchesAction(entry, 'codex-redeem'))).toEqual([redeem, remind])
+    expect(all.filter((entry) => automationHistoryMatchesAction(entry, 'codex-weekly'))).toEqual([codexWeekly])
+    expect(all.filter((entry) => automationHistoryMatchesAction(entry, 'antigravity-gemini'))).toEqual([geminiWeekly])
+    expect(all.filter((entry) => automationHistoryMatchesAction(entry, 'antigravity-claude-gpt'))).toEqual([claudeGptWeekly])
+  })
+
+  it('swaps the clear action for a danger confirm plus cancel', () => {
+    const { props, nodes, html } = renderToolbar({ confirming: true })
+    expect(html).toContain('确认清空')
+    expect(nodes.find((node) => node.type === 'button' && node.props.children === '清空')).toBeUndefined()
+
+    const confirm = nodes.find((node) => node.type === 'button' && node.props.children === '确认清空')!
+    expect(confirm.props['data-tone']).toBe('danger')
+    confirm.props.onClick()
+    expect(props.onConfirmClear).toHaveBeenCalledOnce()
+
+    const cancel = nodes.find((node) => node.type === 'button' && node.props.children === '取消')!
+    cancel.props.onClick()
+    expect(props.onCancelClear).toHaveBeenCalledOnce()
+  })
+
+  it('keeps the history page free of save, account and clear error copy', () => {
+    const error = '无法保存自动化设置，请重试。'
+    const accountsError = '无法读取账号列表，账号排除项可能不完整。'
+    const page = renderPage('automation-history', controller({ history, error, accountsFailed: true }))
+    expect(page).not.toContain(error)
+    expect(page).not.toContain(accountsError)
+    expect(renderPage('automation-wakeup', controller({ error, accountsFailed: true }))).toContain(error)
+    expect(renderPage('automation-wakeup', controller({ error, accountsFailed: true }))).toContain(accountsError)
   })
 
   it('exposes pending credits while loading and routes every automation section', () => {

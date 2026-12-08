@@ -16,10 +16,12 @@ import type { createUpdater } from './updater'
 import type { createTrayPanel } from './trayPanel'
 
 interface AutomationIpc {
-  getSnapshot(): AutomationSnapshot
+  /** The index adapter awaits `scheduler.ready` here, so this may be async. */
+  getSnapshot(): AutomationSnapshot | Promise<AutomationSnapshot>
   saveSettings(settings: AutomationSettings): Promise<AutomationSnapshot>
   cancel(input: { accountKey: string; creditId: string }): Promise<AutomationSnapshot>
-  dismiss(): void
+  clearHistory(): Promise<AutomationSnapshot>
+  dismiss(): void | Promise<void>
   getWindow(): BrowserWindow | undefined
   resize(height: number): void
 }
@@ -97,9 +99,13 @@ export function registerIpc(
     if (!parsed.success) throw new Error('重置券参数无效。')
     return automation.cancel(parsed.data)
   })
+  ipcMain.handle(usageChannels.clearAutomationHistory, event => {
+    ownWindow(event)
+    return automation.clearHistory()
+  })
   ipcMain.handle(usageChannels.dismissCreditReminder, event => {
     reminderOnly(event)
-    automation.dismiss()
+    return automation.dismiss()
   })
   ipcMain.handle(usageChannels.reminderResize, (event, height: unknown) => {
     reminderOnly(event)

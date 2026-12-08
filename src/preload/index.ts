@@ -80,6 +80,7 @@ const usageApi: UsageApi = {
   getAutomationState: () => ipcRenderer.invoke(usageChannels.getAutomationState),
   saveAutomationSettings: settings => ipcRenderer.invoke(usageChannels.saveAutomationSettings, settings),
   cancelAutoRedeem: input => ipcRenderer.invoke(usageChannels.cancelAutoRedeem, input),
+  clearAutomationHistory: () => ipcRenderer.invoke(usageChannels.clearAutomationHistory),
   dismissCreditReminder: () => ipcRenderer.invoke(usageChannels.dismissCreditReminder),
   reminderResize: height => ipcRenderer.invoke(usageChannels.reminderResize, height),
   onAutomationUpdated(listener) {

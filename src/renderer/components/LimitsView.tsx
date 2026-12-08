@@ -12,6 +12,7 @@ import {
 import { providerInfo } from '../usagePresentation'
 import { accountSwitchErrorMessage } from '../accountSwitchErrors'
 import { accountsStore } from '../accountsCache'
+import { useVisibleNow } from '../hooks/useVisibleNow'
 import { SwitchAccountConfirmation } from './AccountsDialog'
 import { ProviderMark } from './ProviderMark'
 import { UsageDialog } from './UsageDialog'
@@ -58,11 +59,7 @@ export function LimitsView({ report, hiddenProviders, loading, refreshing, faile
   onReport: (report: LimitsReport) => void
   onOpenAccounts: () => void
 }) {
-  const [now, setNow] = useState(Date.now)
-  useEffect(() => {
-    const interval = window.setInterval(() => setNow(Date.now()), 15_000)
-    return () => window.clearInterval(interval)
-  }, [])
+  const now = useVisibleNow(15_000)
   const accounts = report?.accounts
   const pools = useMemo(() => poolUsageLimits(accounts ?? [], now), [accounts, now])
   const issues = useMemo(() => visibleLimitIssues(report?.issues, hiddenProviders), [report?.issues, hiddenProviders])

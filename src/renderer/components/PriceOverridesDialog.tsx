@@ -123,16 +123,33 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-function searchText(preset: PricePreset): { haystack: string; compactHaystack: string } {
+function indexPreset(preset: PricePreset) {
+  const providerId = presetProviderId(preset)
+  const lowerFull = preset.modelId.toLowerCase()
+  const forms = presetNameForms(preset)
   const fields = [
-    preset.modelId, presetProviderId(preset), preset.providerLabel,
+    preset.modelId, providerId, preset.providerLabel,
     preset.canonicalId, ...(preset.aliases ?? [])
   ].filter((value): value is string => typeof value === 'string' && value !== '')
     .map((value) => value.toLowerCase())
   return {
+    preset, providerId, lowerFull, lowerBare: lastSegment(lowerFull), ...forms,
+    nameText: forms.names.join(' '),
+    nameCompact: forms.names.map(compact).join(' '),
     haystack: fields.join(' '),
     compactHaystack: fields.map(compact).join(' ')
   }
+}
+
+type IndexedPreset = ReturnType<typeof indexPreset>
+const searchIndexes = new WeakMap<readonly PricePreset[], IndexedPreset[]>()
+
+function getSearchIndex(presets: readonly PricePreset[]): IndexedPreset[] {
+  const cached = searchIndexes.get(presets)
+  if (cached) return cached
+  const indexed = presets.map(indexPreset)
+  searchIndexes.set(presets, indexed)
+  return indexed
 }
 
 function tokenMatches(token: string, haystack: string, compactHaystack: string): boolean {
@@ -141,21 +158,20 @@ function tokenMatches(token: string, haystack: string, compactHaystack: string):
   return squeezed.length >= 2 && compactHaystack.includes(squeezed)
 }
 
-function matchesTokens(preset: PricePreset, tokens: readonly string[]): boolean {
-  const { haystack, compactHaystack } = searchText(preset)
+function matchesTokens({ haystack, compactHaystack }: IndexedPreset, tokens: readonly string[]): boolean {
   return tokens.every((token) => tokenMatches(token, haystack, compactHaystack))
 }
 
-function searchRelevance(preset: PricePreset, normalizedQuery: string, tokens: readonly string[]): number {
-  const full = preset.modelId.toLowerCase()
-  const bare = lastSegment(full)
-  if (full === normalizedQuery || bare === normalizedQuery) return 4
-  if (bare.startsWith(normalizedQuery) || full.startsWith(normalizedQuery)) return 3
-  if (tokens.every((token) => new RegExp(`(^|[-_./])${escapeRegExp(token)}`).test(full))) return 3
-  const { haystack, compactHaystack } = searchText(preset)
-  if (tokens.every((token) => haystack.includes(token))) return 2
-  if (tokens.every((token) => tokenMatches(token, haystack, compactHaystack))) return 1
-  return 0
+function scoreSearch(normalizedQuery: string, tokens: readonly string[]) {
+  const boundaries = tokens.map(token => new RegExp(`(^|[-_./])${escapeRegExp(token)}`))
+  return ({ lowerFull: full, lowerBare: bare, haystack, compactHaystack }: IndexedPreset): number => {
+    if (full === normalizedQuery || bare === normalizedQuery) return 4
+    if (bare.startsWith(normalizedQuery) || full.startsWith(normalizedQuery)) return 3
+    if (boundaries.every(pattern => pattern.test(full))) return 3
+    if (tokens.every((token) => haystack.includes(token))) return 2
+    if (tokens.every((token) => tokenMatches(token, haystack, compactHaystack))) return 1
+    return 0
+  }
 }
 
 function presetNameForms(preset: PricePreset): { names: string[]; bareNames: string[]; baseNames: string[] } {
@@ -170,15 +186,16 @@ const byGroupOrder = (a: PricePreset, b: PricePreset) =>
   presetPopularity(b) - presetPopularity(a) ||
   a.modelId.localeCompare(b.modelId)
 
-const bySearch = (normalizedQuery: string, tokens: readonly string[]) =>
-  (a: PricePreset, b: PricePreset) => (
+const bySearch = ({ preset: a, relevance: scoreA }: ScoredPreset, { preset: b, relevance: scoreB }: ScoredPreset) => (
     Number(b.primary !== false) - Number(a.primary !== false) ||
-    searchRelevance(b, normalizedQuery, tokens) - searchRelevance(a, normalizedQuery, tokens) ||
+    scoreB - scoreA ||
     Number(Boolean(a.derived)) - Number(Boolean(b.derived)) ||
     presetPopularity(b) - presetPopularity(a) ||
     presetRank(a) - presetRank(b) ||
     a.modelId.localeCompare(b.modelId)
   )
+
+type ScoredPreset = { preset: PricePreset; relevance: number }
 
 // Empty-row browsing: spotlight the first two non-derived flagships of each
 // headline vendor, then append the rest vendor by vendor.
@@ -217,7 +234,7 @@ function defaultBrowsePresets(presets: readonly PricePreset[], limit: number): P
 // A single `<provider>/<model>` query recalls by the model name (ignoring an
 // unknown channel prefix) and scores same-channel hits first.
 function filterQualifiedPresets(
-  presets: readonly PricePreset[],
+  presets: readonly IndexedPreset[],
   normalizedQuery: string,
   limit: number
 ): PricePreset[] {
@@ -225,17 +242,17 @@ function filterQualifiedPresets(
   const queryProvider = normalizedQuery.slice(0, slash)
   const queryBare = lastSegment(normalizedQuery)
   const queryBase = stripVariantSuffix(queryBare)
-  const scored: { preset: PricePreset; score: number }[] = []
-  for (const preset of presets) {
-    const { names, bareNames, baseNames } = presetNameForms(preset)
-    const nameText = names.join(' ')
-    const nameCompact = names.map(compact).join(' ')
-    const wholeHit = matchesTokens(preset, [normalizedQuery])
+  const relevance = scoreSearch(queryBare, [queryBare])
+  const wholeTokens = [normalizedQuery]
+  const scored: (ScoredPreset & { score: number })[] = []
+  for (const entry of presets) {
+    const { preset, providerId, names, bareNames, baseNames, nameText, nameCompact } = entry
+    const wholeHit = matchesTokens(entry, wholeTokens)
     const bareHit = queryBare.length >= 2 && tokenMatches(queryBare, nameText, nameCompact)
     const baseHit = queryBase !== queryBare && queryBase.length >= 2 &&
       tokenMatches(queryBase, nameText, nameCompact)
     if (!wholeHit && !bareHit && !baseHit) continue
-    const sameProvider = presetProviderId(preset) === queryProvider
+    const sameProvider = providerId === queryProvider
     const exact = names.includes(normalizedQuery) ||
       (queryBare !== '' && (names.includes(queryBare) || bareNames.includes(queryBare)))
     const baseExact = queryBase.length >= 2 && baseNames.includes(queryBase)
@@ -245,13 +262,13 @@ function filterQualifiedPresets(
           : exact ? 3
             : baseExact ? 2
               : 1
-    scored.push({ preset, score })
+    scored.push({ preset, score, relevance: relevance(entry) })
   }
   return scored
     .sort((a, b) =>
       b.score - a.score ||
       Number(b.preset.primary !== false) - Number(a.preset.primary !== false) ||
-      searchRelevance(b.preset, queryBare, [queryBare]) - searchRelevance(a.preset, queryBare, [queryBare]) ||
+      b.relevance - a.relevance ||
       Number(Boolean(a.preset.derived)) - Number(Boolean(b.preset.derived)) ||
       presetRank(a.preset) - presetRank(b.preset) ||
       presetPopularity(b.preset) - presetPopularity(a.preset) ||
@@ -269,12 +286,15 @@ export function filterPricePresets(
   const tokens = normalizedQuery.split(/\s+/).filter(Boolean)
 
   if (tokens.length === 0) return defaultBrowsePresets(presets, limit)
+  const indexed = getSearchIndex(presets)
   if (tokens.length === 1 && normalizedQuery.includes('/')) {
-    return filterQualifiedPresets(presets, normalizedQuery, limit)
+    return filterQualifiedPresets(indexed, normalizedQuery, limit)
   }
 
-  const matched = presets.filter((preset) => matchesTokens(preset, tokens))
-  return matched.sort(bySearch(normalizedQuery, tokens)).slice(0, limit)
+  const relevance = scoreSearch(normalizedQuery, tokens)
+  return indexed.filter(entry => matchesTokens(entry, tokens))
+    .map(entry => ({ preset: entry.preset, relevance: relevance(entry) }))
+    .sort(bySearch).slice(0, limit).map(({ preset }) => preset)
 }
 
 // Model-id autocomplete shares the preset matcher, so "opus 5.5", "opus55" and

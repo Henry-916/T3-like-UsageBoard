@@ -24,25 +24,31 @@ export type WakeupProvider = 'antigravity' | 'codex'
 /** Deliberately fixed, credential-free failure reasons. Never surface CLI output or tokens. */
 /** Explicit failure so an unknown/missing auth method is never reported as a missing credential. */
 export type WakeupFailureReason =
-  | 'cli_missing'
-  | 'credential_missing'
-  | 'unsupported_auth_method'
-  | 'expired'
+  | 'models_timeout'
+  | 'send_timeout'
   | 'timeout'
-  | 'cancelled'
+  | 'auth_expired'
+  | 'cli_not_found'
+  | 'no_model'
+  | 'no_account'
   | 'unsafe_path'
-  | 'failed'
+  | 'cancelled'
+  | 'spawn_error'
+  | 'cli_error'
+  | 'unsupported_auth_method'
 
 export interface WakeupRequest {
   provider: WakeupProvider
   account: DiscoveredAccount
-  /** Antigravity session bucket id (for example `gemini-argon-5h`) used to pick a family model. */
+  /** Antigravity weekly bucket id (for example `gemini-argon-weekly`) used to pick a family model. */
   windowId?: string
   /** Optional app-quit/lifetime signal; an abort drains the bounded job and reports `cancelled`. */
   signal?: AbortSignal
 }
 
-export type WakeupResult = { ok: true } | { ok: false; reason: WakeupFailureReason }
+export type WakeupResult =
+  | { ok: true; model?: string }
+  | { ok: false; reason: WakeupFailureReason; model?: string }
 
 export type WakeupExecutor = (request: WakeupRequest) => Promise<WakeupResult>
 
@@ -80,6 +86,15 @@ const AGY_FALLBACK_MODEL: Record<string, string> = {
 
 class UnsafeWakeupPathError extends Error {}
 
+/** In-memory only: recognized auth-exhaustion wording is converted to a typed reason. */
+const AUTH_EXHAUSTED = /(?:401|unauthorized|invalid_grant|invalid_token|token (?:has )?expired|authentication|login required|not authenticated|reauth)/i
+
+function authExhausted(error: unknown): boolean {
+  const message = error instanceof Error ? error.message
+    : typeof error === 'string' ? error : ''
+  return AUTH_EXHAUSTED.test(message)
+}
+
 interface ExecutorContext {
   account: DiscoveredAccount
   signal: AbortSignal
@@ -103,6 +118,7 @@ type CommandResult =
   | { kind: 'ok'; stdout: string }
   | { kind: 'timeout' }
   | { kind: 'aborted' }
+  | { kind: 'spawn_error' }
   | { kind: 'failed' }
 
 export function createWakeupExecutor(deps: WakeupExecutorDeps): WakeupExecutor {
@@ -114,7 +130,7 @@ export function createWakeupExecutor(deps: WakeupExecutorDeps): WakeupExecutor {
   const modelCache = deps.modelCache ?? processModelCache
 
   return async (request: WakeupRequest): Promise<WakeupResult> => {
-    if (request.account.provider !== request.provider) return { ok: false, reason: 'failed' }
+    if (request.account.provider !== request.provider) return { ok: false, reason: 'no_account' }
     if (request.signal?.aborted) return { ok: false, reason: 'cancelled' }
     const controller = new AbortController()
     const externalSignal = request.signal
@@ -145,14 +161,18 @@ export function createWakeupExecutor(deps: WakeupExecutorDeps): WakeupExecutor {
       await assertSafeRoot(tempRoot, home)
       await assertSafeCredentialPaths(request.account, home)
       if (request.signal?.aborted) return { ok: false, reason: 'cancelled' }
-      if (controller.signal.aborted) return { ok: false, reason: 'timeout' }
+      if (controller.signal.aborted) return { ok: false, reason: 'send_timeout' }
       if (request.provider === 'antigravity') {
         return await runAntigravity(request, context)
       }
       if (request.provider === 'codex') return await runCodex(context)
-      return { ok: false, reason: 'failed' }
+      return { ok: false, reason: 'no_account' }
     } catch (error) {
-      return { ok: false, reason: error instanceof UnsafeWakeupPathError ? 'unsafe_path' : 'failed' }
+      return {
+        ok: false,
+        reason: error instanceof UnsafeWakeupPathError ? 'unsafe_path'
+          : authExhausted(error) ? 'auth_expired' : 'cli_error'
+      }
     } finally {
       clearTimeout(timer)
     }
@@ -165,7 +185,7 @@ function agyWakeupArgs(model: string): string[] {
 
 async function runAntigravity(request: WakeupRequest, context: ExecutorContext): Promise<WakeupResult> {
   const executable = await context.resolveAgyCli()
-  if (!executable) return { ok: false, reason: 'cli_missing' }
+  if (!executable) return { ok: false, reason: 'cli_not_found' }
   await assertSafeExecutable(executable, context.home)
   const aborted = abortOutcome(context)
   if (aborted) return aborted
@@ -184,27 +204,28 @@ async function runActiveAntigravity(
   request: WakeupRequest, executable: string, context: ExecutorContext
 ): Promise<WakeupResult> {
   let scratch: AgyScratch | undefined
-  let result: WakeupResult = { ok: false, reason: 'failed' }
+  let result: WakeupResult = { ok: false, reason: 'cli_error' }
   try {
     scratch = await createAgyScratch({ mode: 'native', tempRoot: context.tempRoot })
     const family = antigravityFamilyKey(request.windowId ?? '')
-    const model = await selectAgyModel(family, executable, scratch.cwd, scratch.env, context)
-    if (model === undefined) {
-      result = abortOutcome(context) ?? { ok: false, reason: 'timeout' }
+    const selection = await selectAgyModel(family, executable, scratch.cwd, scratch.env, context)
+    if (!selection.ok) {
+      result = context.externalSignal?.aborted ? { ok: false, reason: 'cancelled' } : { ok: false, reason: 'models_timeout' }
     } else if (context.remaining() <= 0) {
-      result = abortOutcome(context) ?? { ok: false, reason: 'timeout' }
+      result = abortOutcome(context) ?? { ok: false, reason: 'send_timeout' }
     } else {
-      result = commandOutcome(await runCommand(executable, agyWakeupArgs(model), {
+      const outcome = commandOutcome(await runCommand(executable, agyWakeupArgs(selection.model), {
         cwd: scratch.cwd,
         env: scratch.env,
         timeoutMs: context.remaining(),
         capture: false,
         awaitReapOnAbort: true
-      }, context))
+      }, context), 'send_timeout')
+      result = outcome.ok ? { ok: true, model: selection.model } : { ...outcome, model: selection.model }
     }
   } finally {
     // Never report success if directory cleanup could not be completed.
-    if (!scratch || !await removeAgyScratch(scratch)) result = { ok: false, reason: 'failed' }
+    if (!scratch || !await removeAgyScratch(scratch)) result = { ok: false, reason: 'cli_error' }
   }
   return result
 }
@@ -233,20 +254,24 @@ async function runInactiveAntigravity(
     if (error instanceof UnsupportedAgyAuthMethodError) {
       return { ok: false, reason: 'unsupported_auth_method' }
     }
-    return abortOutcome(context) ?? { ok: false, reason: 'failed' }
+    return abortOutcome(context) ?? {
+      ok: false, reason: authExhausted(error) ? 'auth_expired' : 'cli_error'
+    }
   }
-  if (!credential) return { ok: false, reason: 'credential_missing' }
+  if (!credential) return { ok: false, reason: 'no_account' }
   // Same stable key as the probe: an access-only seed that rotates into its first refresh token
   // is still persisted and reused.
   const serialKey = await antigravityTokenKey(
     credential.path, credential.sourceRefreshToken ?? credential.original.token.access_token
   )
-  if (context.remaining() <= 0) return abortOutcome(context) ?? { ok: false, reason: 'timeout' }
+  if (context.remaining() <= 0) return abortOutcome(context) ?? { ok: false, reason: 'send_timeout' }
   try {
     return await trackAntigravityJob(serializeAntigravityCredential(serialKey,
       () => runAntigravitySandbox(request, executable, context, credential)))
-  } catch {
-    return abortOutcome(context) ?? { ok: false, reason: 'failed' }
+  } catch (error) {
+    return abortOutcome(context) ?? {
+      ok: false, reason: authExhausted(error) ? 'auth_expired' : 'cli_error'
+    }
   }
 }
 
@@ -269,29 +294,30 @@ async function runAntigravitySandbox(
       }
     }
   }
-  if (context.remaining() <= 0) return abortOutcome(context) ?? { ok: false, reason: 'timeout' }
+  if (context.remaining() <= 0) return abortOutcome(context) ?? { ok: false, reason: 'send_timeout' }
 
   let scratch: AgyScratch | undefined
-  let result: WakeupResult = { ok: false, reason: 'failed' }
+  let result: WakeupResult = { ok: false, reason: 'cli_error' }
   try {
     // File auth: the standard CLI token path, never the login flow's `antigravity-acp` directory.
     scratch = await createAgyScratch({
       mode: 'file', credential: { ...original, token }, tempRoot: context.tempRoot
     })
     const family = antigravityFamilyKey(request.windowId ?? '')
-    const model = await selectAgyModel(family, executable, scratch.cwd, scratch.env, context)
-    if (model === undefined) {
-      result = abortOutcome(context) ?? { ok: false, reason: 'timeout' }
+    const selection = await selectAgyModel(family, executable, scratch.cwd, scratch.env, context)
+    if (!selection.ok) {
+      result = context.externalSignal?.aborted ? { ok: false, reason: 'cancelled' } : { ok: false, reason: 'models_timeout' }
     } else if (context.remaining() <= 0) {
-      result = abortOutcome(context) ?? { ok: false, reason: 'timeout' }
+      result = abortOutcome(context) ?? { ok: false, reason: 'send_timeout' }
     } else {
-      result = commandOutcome(await runCommand(executable, agyWakeupArgs(model), {
+      const outcome = commandOutcome(await runCommand(executable, agyWakeupArgs(selection.model), {
         cwd: scratch.cwd,
         env: scratch.env,
         timeoutMs: context.remaining(),
         capture: false,
         awaitReapOnAbort: true
-      }, context))
+      }, context), 'send_timeout')
+      result = outcome.ok ? { ok: true, model: selection.model } : { ...outcome, model: selection.model }
     }
   } finally {
     // A cache persistence error must never skip the secret unlink or the scratch removal.
@@ -301,7 +327,7 @@ async function runAntigravitySandbox(
       }
     } finally {
       // Remove the secret first, then reject success if the directory could not be deleted.
-      if (!scratch || !await removeAgyScratch(scratch)) result = { ok: false, reason: 'failed' }
+      if (!scratch || !await removeAgyScratch(scratch)) result = { ok: false, reason: 'cli_error' }
     }
   }
   return result
@@ -309,13 +335,13 @@ async function runAntigravitySandbox(
 
 async function runCodex(context: ExecutorContext): Promise<WakeupResult> {
   const executable = await context.resolveCli('codex')
-  if (!executable) return { ok: false, reason: 'cli_missing' }
+  if (!executable) return { ok: false, reason: 'cli_not_found' }
   await assertSafeExecutable(executable, context.home)
   const aborted = abortOutcome(context)
   if (aborted) return aborted
   const { source } = await readCodexOAuthSource(context.account, context.readCredential)
-  if (!source) return { ok: false, reason: 'credential_missing' }
-  if (context.remaining() <= 0) return abortOutcome(context) ?? { ok: false, reason: 'timeout' }
+  if (!source) return { ok: false, reason: 'no_account' }
+  if (context.remaining() <= 0) return abortOutcome(context) ?? { ok: false, reason: 'send_timeout' }
   try {
     // The shared sandbox seeds an isolated CODEX_HOME and CAS-writes a refreshed/rotated
     // `auth.json` back to the account before it is destroyed (SPEC 018 §2.1.5).
@@ -323,27 +349,32 @@ async function runCodex(context: ExecutorContext): Promise<WakeupResult> {
       ...(context.updateCredential ? { updateCredential: context.updateCredential } : {}),
       withEmptyCwd: true
     }, async ({ cwd, env }) => {
-      if (context.remaining() <= 0) return abortOutcome(context) ?? { ok: false, reason: 'timeout' }
+      if (context.remaining() <= 0) return abortOutcome(context) ?? { ok: false, reason: 'send_timeout' }
       return commandOutcome(await runCommand(executable, CODEX_ARGS, {
         cwd,
         env,
         timeoutMs: context.remaining(),
         capture: false
-      }, context))
+      }, context), 'send_timeout')
     })
-  } catch {
-    return abortOutcome(context) ?? { ok: false, reason: 'failed' }
+  } catch (error) {
+    return abortOutcome(context) ?? {
+      ok: false, reason: authExhausted(error) ? 'auth_expired' : 'cli_error'
+    }
   }
 }
 
-function commandOutcome(result: CommandResult): WakeupResult {
+function commandOutcome(result: CommandResult, timeoutReason: WakeupFailureReason): WakeupResult {
   if (result.kind === 'ok') return { ok: true }
-  return { ok: false, reason: result.kind === 'aborted' ? 'cancelled' : result.kind }
+  if (result.kind === 'aborted') return { ok: false, reason: 'cancelled' }
+  if (result.kind === 'timeout') return { ok: false, reason: timeoutReason }
+  if (result.kind === 'spawn_error') return { ok: false, reason: 'spawn_error' }
+  return { ok: false, reason: 'cli_error' }
 }
 
 function abortOutcome(context: ExecutorContext): WakeupResult | undefined {
   if (context.externalSignal?.aborted) return { ok: false, reason: 'cancelled' }
-  if (context.signal.aborted) return { ok: false, reason: 'timeout' }
+  if (context.signal.aborted) return { ok: false, reason: 'send_timeout' }
 }
 
 async function resolveInactiveAntigravityCredential(
@@ -432,11 +463,13 @@ function decodeCredential(value: unknown): unknown {
   }
 }
 
+type AgyModelSelection = { ok: true; model: string } | { ok: false }
+
 async function selectAgyModel(
   family: string, executable: string, cwd: string, env: NodeJS.ProcessEnv, context: ExecutorContext
-): Promise<string | undefined> {
+): Promise<AgyModelSelection> {
   const cached = context.modelCache.get(family)
-  if (cached) return cached
+  if (cached) return { ok: true, model: cached }
   const remaining = context.remaining()
   if (remaining > 0) {
     const listing = await runCommand(executable, ['models'], {
@@ -450,13 +483,14 @@ async function selectAgyModel(
       const model = pickModel(parseModels(listing.stdout), family)
       if (model) {
         context.modelCache.set(family, model)
-        return model
+        return { ok: true, model }
       }
     } else if (listing.kind === 'timeout') {
-      return undefined
+      // The model-listing stage consumed the whole deadline: report it separately.
+      return { ok: false }
     }
   }
-  return AGY_FALLBACK_MODEL[family] ?? AGY_FALLBACK_MODEL.gemini
+  return { ok: true, model: AGY_FALLBACK_MODEL[family] ?? AGY_FALLBACK_MODEL.gemini }
 }
 
 const MODEL_ID = /^(?:models\/)?(?:gemini-(?:\d[\w.-]*|flash[\w.-]*|pro[\w.-]*|lite[\w.-]*|ultra[\w.-]*|nano[\w.-]*)|claude-[\w.-]*\d[\w.-]*|gpt-[\w.-]*\d[\w.-]*|openai\/[\w.-]+|anthropic\/[\w.-]+)$/i
@@ -547,7 +581,7 @@ async function runCommand(
         stdio: options.capture ? ['ignore', 'pipe', 'ignore'] : 'ignore'
       })
     } catch {
-      resolvePromise({ kind: 'failed' })
+      resolvePromise({ kind: 'spawn_error' })
       return
     }
     const stop = (): Promise<void> => {
@@ -583,7 +617,7 @@ async function runCommand(
     context.signal.addEventListener('abort', abort, { once: true })
     if (context.signal.aborted) abort()
     child.once('error', () => {
-      if (!terminal) finish({ kind: 'failed' })
+      if (!terminal) finish({ kind: 'spawn_error' })
     })
     child.once('close', code => {
       // A close/error racing our terminate must not downgrade the deterministic timeout/abort.

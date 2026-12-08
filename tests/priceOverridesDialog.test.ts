@@ -544,6 +544,20 @@ describe('PriceOverridesDialog preset picker', () => {
     ])
   })
 
+  it('reuses indexed preset fields across ordinary and qualified searches for the same array', () => {
+    const aliases = vi.fn(() => ['alias-model'])
+    const preset = choice({ modelId: 'example/example-model', providerId: 'example' })
+    Object.defineProperty(preset, 'aliases', { get: aliases })
+    const items = [preset]
+    expect(filterPricePresets(items, 'alias')).toEqual([preset])
+    const indexedReads = aliases.mock.calls.length
+    expect(indexedReads).toBeGreaterThan(0)
+    expect(filterPricePresets(items, 'example/alias-model')).toEqual([preset])
+    expect(aliases).toHaveBeenCalledTimes(indexedReads)
+    filterPricePresets([...items], 'alias')
+    expect(aliases.mock.calls.length).toBeGreaterThan(indexedReads)
+  })
+
   it('strips snapshot and -free suffixes when recalling a channel model', () => {
     const picks = [
       choice({ modelId: 'opencode/deepseek-v4.1-flash', providerId: 'opencode', providerRank: 24,

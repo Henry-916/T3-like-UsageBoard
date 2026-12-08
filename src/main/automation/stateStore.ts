@@ -1,9 +1,14 @@
 import { join } from 'node:path'
-import type { AutomationHistoryEntry, PersistedCreditState } from '../../shared/automationTypes'
+import {
+  AUTOMATION_HISTORY_DETAILS, CREDIT_FAILURE_FALLBACK, CREDIT_FAILURE_SUMMARIES,
+  LEGACY_CREDIT_DETAILS, WAKEUP_FAILURE_FALLBACK, WAKEUP_FAILURE_SUMMARIES,
+  isCreditRemainingDetail,
+  type AutomationHistoryEntry, type AutomationHistoryTrigger, type PersistedCreditState
+} from '../../shared/automationTypes'
 import type { UsageProviderKind } from '../../shared/types'
 import { readJson, writeJsonAtomic } from '../jsonFile'
 
-export const DEFAULT_HISTORY_LIMIT = 20
+export const DEFAULT_HISTORY_LIMIT = 100
 export const DEFAULT_TERMINAL_TTL_MS = 30 * 24 * 60 * 60 * 1000
 
 export interface WakeupCooldown {
@@ -42,6 +47,8 @@ export interface AutomationStateStore {
   get(): AutomationState
   commit(next?: AutomationState): Promise<AutomationState>
   update(edit: (draft: AutomationState) => AutomationState | void): Promise<AutomationState>
+  /** Drops only `history`, without a prune, so cooldowns and credit states are untouched. */
+  clearHistory(): Promise<AutomationState>
   /** Resolves once every queued atomic write has settled. */
   flush(): Promise<void>
 }
@@ -52,6 +59,7 @@ const HISTORY_KINDS = new Set<AutomationHistoryEntry['kind']>([
   'wakeup', 'codex_credit_remind', 'codex_credit_redeem', 'codex_credit_cancel'
 ])
 const HISTORY_OUTCOMES = new Set<AutomationHistoryEntry['outcome']>(['ok', 'skipped', 'cancelled', 'failed'])
+const HISTORY_TRIGGERS = new Set<AutomationHistoryTrigger>(['transition', 'retry', 'scheduled', 'user'])
 const PROVIDERS = new Set<UsageProviderKind>(['antigravity', 'opencode', 'codex', 'claude'])
 
 export function emptyAutomationState(): AutomationState {
@@ -71,10 +79,92 @@ const text = (value: unknown, max = 320): string | undefined => {
 const finite = (value: unknown): number | undefined =>
   typeof value === 'number' && Number.isFinite(value) ? value : undefined
 
+const positiveInteger = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : undefined
+
+const nonNegativeInteger = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined
+
 const timestamp = (value: unknown): string | undefined => {
   const valueText = text(value)
   if (!valueText || !Number.isFinite(Date.parse(valueText))) return undefined
   return new Date(Date.parse(valueText)).toISOString()
+}
+
+const ISO_8601 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/
+
+/** A genuine ISO 8601 instant; `Date.parse('12')` and other loose inputs are refused. */
+const strictTimestamp = (value: unknown): string | undefined => {
+  const valueText = text(value)
+  if (!valueText || !ISO_8601.test(valueText)) return undefined
+  const ms = Date.parse(valueText)
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : undefined
+}
+
+const SECRET_PATTERNS: RegExp[] = [
+  /\bsk-[A-Za-z0-9_-]{8,}\b/,
+  /\b(?:ghp|gho|ghs|github_pat)_[A-Za-z0-9_]{10,}\b/,
+  /\bBearer\s+\S{10,}/i,
+  /\beyJ[A-Za-z0-9_-]{10,}/,
+  /\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password)\b\s*[:=]/i,
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/
+]
+
+/** Anything token-, URL- or newline-shaped is never persisted as a display value. */
+const unsafeDisplayText = (value: string): boolean =>
+  /[\r\n\t]/.test(value) || /[:]\/\//.test(value) || SECRET_PATTERNS.some(pattern => pattern.test(value))
+
+/** A window label is one short human phrase: no path separators, URL, token or newline. */
+function safeWindowLabel(value: unknown): string | undefined {
+  const label = text(value, 80)
+  if (!label || unsafeDisplayText(label) || /[\\/]/.test(label)) return undefined
+  return label
+}
+
+/** A model id may be `name` or `provider/name` (never a path, URL or token). */
+function safeModelName(value: unknown): string | undefined {
+  const model = text(value, 120)
+  if (!model || unsafeDisplayText(model) || /\\/.test(model)) return undefined
+  if (/^[A-Za-z]:/.test(model) || model.startsWith('/') || model.includes('..')) return undefined
+  const segments = model.split('/')
+  if (segments.length > 3) return undefined
+  const segment = /^[A-Za-z0-9][A-Za-z0-9._:@+-]*$/
+  return segments.every(part => segment.test(part)) ? model : undefined
+}
+
+/** Legacy or current locked detail only; anything else becomes a kind-safe umbrella reason. */
+function safeHistoryDetail(
+  value: unknown, kind: AutomationHistoryEntry['kind'], outcome: AutomationHistoryEntry['outcome']
+): string | undefined {
+  const raw = text(value, 200)
+  if (!raw) return undefined
+  const legacy = LEGACY_CREDIT_DETAILS[raw]
+  const candidate = legacy ?? raw
+  if (isKnownDetailForKind(candidate, kind)) return candidate
+  if (outcome === 'failed') {
+    return kind === 'wakeup' ? WAKEUP_FAILURE_FALLBACK : CREDIT_FAILURE_FALLBACK
+  }
+  if (outcome === 'skipped') {
+    return kind === 'wakeup' ? WAKEUP_FAILURE_FALLBACK : AUTOMATION_HISTORY_DETAILS.creditSkippedUnavailable
+  }
+  if (outcome === 'cancelled' && kind === 'codex_credit_cancel') {
+    return AUTOMATION_HISTORY_DETAILS.creditCancelled
+  }
+  return undefined
+}
+
+const WAKEUP_DETAILS = new Set<string>([
+  ...Object.values(WAKEUP_FAILURE_SUMMARIES), WAKEUP_FAILURE_FALLBACK
+])
+
+const CREDIT_DETAILS = new Set<string>([
+  ...Object.values(AUTOMATION_HISTORY_DETAILS),
+  ...Object.values(CREDIT_FAILURE_SUMMARIES), CREDIT_FAILURE_FALLBACK
+])
+
+function isKnownDetailForKind(detail: string, kind: AutomationHistoryEntry['kind']): boolean {
+  if (kind === 'wakeup') return WAKEUP_DETAILS.has(detail)
+  return CREDIT_DETAILS.has(detail) || isCreditRemainingDetail(detail)
 }
 
 function normalizeCooldown(raw: unknown): WakeupCooldown | undefined {
@@ -123,8 +213,23 @@ function normalizeHistory(raw: unknown): AutomationHistoryEntry | undefined {
   const outcome = row.outcome as AutomationHistoryEntry['outcome']
   if (!id || !timestampValue || !HISTORY_KINDS.has(kind) || !PROVIDERS.has(provider)
     || !displayName || !targetLabel || !HISTORY_OUTCOMES.has(outcome)) return undefined
-  const detail = text(row.detail, 200)
-  return { id, timestamp: timestampValue, kind, provider, displayName, targetLabel, outcome, ...(detail ? { detail } : {}) }
+  const detail = safeHistoryDetail(row.detail, kind, outcome)
+  const windowLabel = safeWindowLabel(row.windowLabel)
+  const trigger = row.trigger as AutomationHistoryTrigger
+  const model = safeModelName(row.model)
+  const durationMs = nonNegativeInteger(row.durationMs)
+  const nextRetryAt = strictTimestamp(row.nextRetryAt)
+  const failureCount = positiveInteger(row.failureCount)
+  return {
+    id, timestamp: timestampValue, kind, provider, displayName, targetLabel, outcome,
+    ...(detail ? { detail } : {}),
+    ...(windowLabel ? { windowLabel } : {}),
+    ...(HISTORY_TRIGGERS.has(trigger) ? { trigger } : {}),
+    ...(model ? { model } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(nextRetryAt ? { nextRetryAt } : {}),
+    ...(failureCount !== undefined ? { failureCount } : {})
+  }
 }
 
 /** Defensive projection: unknown fields are dropped and malformed rows are ignored. */
@@ -212,7 +317,10 @@ export function createAutomationStateStore(options: AutomationStateStoreOptions 
   }
 
   function commit(next?: AutomationState): Promise<AutomationState> {
-    const snapshot = commitNow(next)
+    return persist(commitNow(next))
+  }
+
+  function persist(snapshot: AutomationState): Promise<AutomationState> {
     if (!file) return Promise.resolve(snapshot)
     const write = writes.catch(() => undefined).then(() => writeJsonAtomic(file, snapshot))
     writes = write.catch(() => undefined)
@@ -225,12 +333,19 @@ export function createAutomationStateStore(options: AutomationStateStoreOptions 
     return commit(result ?? draft)
   }
 
+  /** SPEC 020 §4.1.4: clear the activity list only; never prune running automation state. */
+  function clearHistory(): Promise<AutomationState> {
+    state = { ...state, history: [] }
+    return persist(state)
+  }
+
   return {
     file,
     load,
     get: () => state,
     commit,
     update,
+    clearHistory,
     flush: () => writes
   }
 }

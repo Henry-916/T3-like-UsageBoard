@@ -48,17 +48,26 @@ export function useAutomationSnapshot() {
   return { snapshot, failed, retry, getRevision, applyResponse }
 }
 
-/** Enabled accounts used for the per-provider exclusion chips, read from the shared cache. */
-export function useAccountsReport() {
+/**
+ * Enabled accounts used for the per-provider exclusion chips, read from the shared cache.
+ * `enabled` keeps pages that do not list accounts from fetching them at all; the cached
+ * report stays in the store, so opening a page that needs it shows the list instantly.
+ */
+export function useAccountsReport(enabled: boolean) {
   const store = accountsStore()
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
 
   useEffect(() => {
+    if (!enabled) return
     const release = store.connect()
     void store.read()
     return release
-  }, [store])
+  }, [store, enabled])
 
-  const retry = useCallback(() => { void store.read() }, [store])
-  return { report: snapshot.report, failed: snapshot.report === null && snapshot.error !== '', retry }
+  const retry = useCallback(() => {
+    if (!enabled) return
+    void store.read()
+  }, [store, enabled])
+  const report = enabled ? snapshot.report : null
+  return { report, failed: enabled && snapshot.report === null && snapshot.error !== '', retry }
 }

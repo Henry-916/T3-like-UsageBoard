@@ -15,7 +15,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('node:child_process', () => ({ spawn: mocks.spawn }))
 vi.mock('../src/main/limits/probes/cli', async importActual => ({
   ...await importActual<typeof import('../src/main/limits/probes/cli')>(),
-  resolveCli: mocks.resolveCli
+  resolveCli: mocks.resolveCli, resolveProbeCli: mocks.resolveCli
 }))
 vi.mock('node:fs/promises', async importActual => ({
   ...await importActual<typeof import('node:fs/promises')>(),

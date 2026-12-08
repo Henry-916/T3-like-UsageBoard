@@ -77,14 +77,16 @@ export function createCodexResetCreditConsumer() {
       let dataDir: string | undefined
       if (!source) {
         dataDir = await safeCliHome(account)
-        if (!dataDir) throw new Error(LOGIN)
+        if (!dataDir) throw new Error(LOGIN, { cause: 'auth_expired' })
       }
       const executable = await resolveCli('codex')
       if (!executable) throw new Error('未找到 Codex CLI。')
       let step = 1
-      const submit = (env: NodeJS.ProcessEnv, args: readonly string[], cwd?: string) =>
-        exchangeCli<ConsumeResetCreditOutcome | false>(
-          executable, args, env, signalFor(ctx),
+      let requestTimedOut = false
+      const submit = async (env: NodeJS.ProcessEnv, args: readonly string[], cwd?: string) => {
+        const requestSignal = signalFor(ctx)
+        const result = await exchangeCli<ConsumeResetCreditOutcome | false>(
+          executable, args, env, requestSignal,
           { id: 1, method: 'initialize', params: { clientInfo: { name: 't3-like-usageboard', version: APP_VERSION } } },
           (frame, send) => {
             if (frame.id !== step) return
@@ -118,12 +120,17 @@ export function createCodexResetCreditConsumer() {
           // app-server flushes a refreshed/rotated auth.json before the sandbox cleans up.
           { ...(cwd ? { cwd } : {}), gracefulCloseMs: 1500 }
         )
+        requestTimedOut = !result && requestSignal.reason?.name === 'TimeoutError'
+        return result
+      }
       const outcome = source
         ? await withCodexAuthSandbox(source, { updateCredential: ctx.updateCredential },
             ({ cwd, env }) => submit(env, CODEX_APP_SERVER_ARGS, cwd))
         : // An OS-keyring login uses its own credential store — never force the file store flag.
           await submit(cliEnvironment('CODEX_HOME', dataDir!), codexAppServerArgs({ fileTokenStore: false }))
-      if (!outcome) throw new Error(FAILED)
+      if (!outcome) throw new Error(FAILED, {
+        cause: requestTimedOut ? 'timeout' : undefined
+      })
       if (attempt) forget(attempt)
       return outcome
     })

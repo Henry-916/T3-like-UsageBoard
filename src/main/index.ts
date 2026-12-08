@@ -15,7 +15,7 @@ import { createClaudeStatusLineService } from './accounts/claudeStatusLine'
 import { validateExternalUrl } from './accounts/externalUrl'
 import { createUpdater } from './updater'
 import { createLimitsService } from './limits/service'
-import { createAntigravityProbe, waitForAntigravityRenewals } from './limits/probes/antigravity'
+import { createAntigravityProbe, stopAntigravityScrubs, waitForAntigravityRenewals } from './limits/probes/antigravity'
 import { antigravityTokenKey, createAntigravityTokenCache } from './limits/antigravityTokenCache'
 import { createClaudeProbe } from './limits/probes/claude'
 import { probeCodex } from './limits/probes/codex'
@@ -23,7 +23,7 @@ import { createCodexResetCreditConsumer } from './limits/codexResetCredit'
 import { probeOpenCode } from './limits/probes/opencode'
 import { migrateUserData } from './userDataMigration'
 import { createTrayPanel } from './trayPanel'
-import { readAntigravityCredential, writeAntigravityCredential, compareAndWriteAntigravityCredential } from './accounts/windowsCredentials'
+import { closeWindowsCredentialHelper, readAntigravityCredential, writeAntigravityCredential, compareAndWriteAntigravityCredential } from './accounts/windowsCredentials'
 import { stopAntigravityForSwitch, stopCodexForSwitch } from './accounts/windowsSwitchProcesses'
 import { assertSwitchPath, prepareAntigravitySwitch, prepareCodexSwitch, readSwitchTarget, runAccountSwitch, SwitchRollbackError } from './accounts/switchAccount'
 import { readConfig, updateConfig } from './configStore'
@@ -91,7 +91,10 @@ if (!app.requestSingleInstanceLock()) {
   app.on('activate', requestMain)
   app.on('window-all-closed', () => { /* The tray owns the app lifecycle. */ })
   app.on('before-quit', () => { quitting = true; mainPanel.stop() })
-  app.on('will-quit', () => tray?.destroy())
+  app.on('will-quit', () => {
+    void closeWindowsCredentialHelper()
+    tray?.destroy()
+  })
   void app.whenReady().then(async () => {
     const startup = await readConfig(userData)
     if (quitting) return
@@ -176,7 +179,7 @@ if (!app.requestSingleInstanceLock()) {
         automation?.observe(report)
       }
     })
-    let automationSettings = (await readConfig(userData)).automation
+    let automationSettings = startup.automation
     const stopWakeups = new AbortController()
     const wakeup = createWakeupExecutor({
       readCredential: accounts.readCredential,
@@ -192,23 +195,29 @@ if (!app.requestSingleInstanceLock()) {
       async consumeCredit(id, creditId) {
         if (quitting || !automationSettings.codexAutoRedeem.enabled ||
             automationSettings.codexAutoRedeem.excludedAccountIds.includes(id)) return 'noCredit'
-        return (await limits.consumeResetCredit(id, creditId)).outcome
+        const result = await limits.consumeResetCredit(id, creditId)
+        const reading = result.report.accounts.find(account => account.id === id)
+        const remaining = reading && !reading.stale ? reading.resetCredits : undefined
+        return result.outcome === 'reset' && !result.warning && typeof remaining === 'number' && remaining >= 0
+          ? { outcome: result.outcome, remainingCredits: remaining }
+          : result.outcome
       },
       async wakeup(target, window) {
+        if (quitting) return { ok: false, reason: 'cancelled' }
         const account = (await accounts.listInternal()).find(item => item.id === target.id && item.provider === target.provider)
-        if (!account?.enabled || account.displayName !== target.displayName || (account.current && !account.email) ||
+        if (!account) return { ok: false, reason: 'no_account' }
+        if (!account.enabled || account.displayName !== target.displayName || (account.current && !account.email) ||
             !automationSettings.resetWakeup.providers[target.provider] ||
             automationSettings.resetWakeup.excludedAccountIds.includes(target.id) || quitting) {
-          throw new Error('cancelled')
+          return { ok: false, reason: 'cancelled' }
         }
-        const result = await wakeup({
+        return wakeup({
           provider: target.provider,
           // Active Antigravity accounts run natively; inactive ones resolve their own managed
           // credential inside a temporary sandbox. Codex/Claude merged accounts keep their newest credential on credentialSource.
           account: account.credentialSource ?? account,
           windowId: window.id, signal: stopWakeups.signal
         })
-        if (!result.ok) throw new Error(result.reason)
       },
       publish(snapshot) {
         if (quitting) return
@@ -222,11 +231,21 @@ if (!app.requestSingleInstanceLock()) {
         try { new Notification({ title, body }).show() } catch { /* Notification is best effort. */ }
       }
     })
-    await scheduler.ready
+    const automationReady = scheduler.ready.catch(() => {
+      automation = undefined
+      stopWakeups.abort()
+      creditReminder.hide()
+      void scheduler.stop().catch(() => undefined)
+      console.error('T3-like UsageBoard: failed to initialize automation.')
+      return false
+    })
+    async function requireAutomation(): Promise<void> {
+      if (await automationReady === false || quitting) throw new Error('当前无法使用自动化。')
+    }
     let automationSettingsWrites: Promise<unknown> = Promise.resolve()
     function saveAutomationSettings(settings: AutomationSettings): Promise<AutomationSnapshot> {
       const write = automationSettingsWrites.catch(() => undefined).then(async () => {
-        if (quitting) throw new Error('当前无法保存自动化设置。')
+        await requireAutomation()
         await updateConfig(userData, config => ({ ...config, automation: settings }))
         automationSettings = settings
         if (!quitting) await scheduler.settingsChanged(settings)
@@ -325,7 +344,10 @@ if (!app.requestSingleInstanceLock()) {
       creditReminder.destroy()
       cleanup ??= Promise.allSettled([
         login.stop(), scheduler.stop(), automationSettingsWrites, waitForAntigravityRenewals(), activeSwitch
-      ]).then(() => {
+      ]).then(() => Promise.allSettled([
+        // Drain active probes first: one of their finalizers may register a retained scrub.
+        stopAntigravityScrubs(), closeWindowsCredentialHelper()
+      ])).then(() => {
         cleaned = true
         if (tray && !tray.isDestroyed()) tray.destroy()
         tray = undefined
@@ -352,10 +374,14 @@ if (!app.requestSingleInstanceLock()) {
     }
     registerIpc(mainPanel.getWindow, userData, usage.getSummary, accounts, limits, login, updater, openExternal, trayPanel, switchAccount,
       usage.getPricePresets, {
-        getSnapshot: scheduler.getSnapshot,
+        getSnapshot: async () => { await requireAutomation(); return scheduler.getSnapshot() },
         saveSettings: saveAutomationSettings,
-        cancel: ({ accountKey, creditId }) => scheduler.cancelAutoRedeem(accountKey, creditId),
-        dismiss: scheduler.dismissCreditReminder,
+        cancel: async ({ accountKey, creditId }) => {
+          await requireAutomation()
+          return scheduler.cancelAutoRedeem(accountKey, creditId)
+        },
+        clearHistory: async () => { await requireAutomation(); return scheduler.clearHistory() },
+        dismiss: async () => { await requireAutomation(); scheduler.dismissCreditReminder() },
         resize: creditReminder.resize,
         getWindow: creditReminder.getWindow
       }, {
@@ -381,18 +407,19 @@ if (!app.requestSingleInstanceLock()) {
           return status
         }
       }, async () => (await pickDirectory('选择 Claude Code 配置目录')) ?? null, mainPanel)
-    const unwatchSnapshots = claudeStatusLine.watchSnapshots(() => {
-      void limits.refreshClaudeSnapshots().catch(() => undefined)
-    })
-    app.on('will-quit', unwatchSnapshots)
+    let unwatchSnapshots: (() => void) | undefined
+    app.on('will-quit', () => unwatchSnapshots?.())
     tray = createTray(trayIconPath, {
       show: trayPanel.openMain,
       togglePanel: trayPanel.toggle
     })
-    scheduler.start()
+    mainPanel.initialize(startToTray)
+    unwatchSnapshots = claudeStatusLine.watchSnapshots(() => {
+      void limits.refreshClaudeSnapshots().catch(() => undefined)
+    })
+    void automationReady.then(ready => { if (ready !== false && !quitting) scheduler.start() })
     limits.start()
     updater.start()
-    mainPanel.initialize(startToTray)
   }).catch(() => {
     console.error('T3-like UsageBoard: failed to initialize.')
     app.exit(1)

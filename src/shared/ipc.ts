@@ -59,6 +59,7 @@ export const usageChannels = {
   getAutomationState: 'usage:get-automation-state',
   saveAutomationSettings: 'usage:save-automation-settings',
   cancelAutoRedeem: 'usage:cancel-auto-redeem',
+  clearAutomationHistory: 'automation:clearHistory',
   dismissCreditReminder: 'usage:dismiss-credit-reminder',
   reminderResize: 'usage:reminder-resize',
   automationUpdated: 'usage:automation-updated'
@@ -121,6 +122,7 @@ export interface UsageApi {
   getAutomationState(): Promise<AutomationSnapshot>
   saveAutomationSettings(settings: AutomationSettings): Promise<AutomationSnapshot>
   cancelAutoRedeem(input: { accountKey: string; creditId: string }): Promise<AutomationSnapshot>
+  clearAutomationHistory(): Promise<AutomationSnapshot>
   dismissCreditReminder(): Promise<void>
   reminderResize(height: number): Promise<void>
   onAutomationUpdated(listener: (snapshot: AutomationSnapshot) => void): () => void

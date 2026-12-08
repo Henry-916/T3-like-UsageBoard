@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
-import type {
-  AutomationHistoryEntry, AutomationSettings, AutomationSnapshot, PendingAutoRedeem,
-  PersistedCreditState
+import {
+  AUTOMATION_HISTORY_DETAILS, CREDIT_FAILURE_FALLBACK, CREDIT_FAILURE_SUMMARIES,
+  WAKEUP_FAILURE_FALLBACK, wakeupFailureSummary as resolveWakeupFailureSummary,
+  type AutomationHistoryEntry, type AutomationSettings, type AutomationSnapshot,
+  type PendingAutoRedeem, type PersistedCreditState
 } from '../../shared/automationTypes'
 import type {
   ConsumeResetCreditOutcome, LimitAccountReading, LimitsReport, LimitWindow
@@ -10,12 +12,16 @@ import type {
 import type { UsageProviderKind } from '../../shared/types'
 import { antigravityFamilyKey } from '../../shared/usageLimits'
 import { identityKey, normalizeEmail } from '../accounts/identities'
-import { createAutomationStateStore, type AutomationState, type WakeupCooldown } from './stateStore'
+import {
+  createAutomationStateStore, DEFAULT_HISTORY_LIMIT, type AutomationState, type WakeupCooldown
+} from './stateStore'
+import type { WakeupResult } from './wakeup'
 
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
-const SESSION_FALLBACK_MINUTES = 300
-const SESSION_REFRESH_LAG = 15_000
+/** SPEC 020 §5.1: a weekly window without a reported duration falls back to one week. */
+const WEEKLY_FALLBACK_MINUTES = 7 * 24 * 60
+const RESET_REFRESH_LAG = 15_000
 const UNTOUCHED_TOLERANCE = 90_000
 const EXPIRED_TOLERANCE = 30_000
 const WAKEUP_COOLDOWN = 4 * HOUR
@@ -30,19 +36,11 @@ const WAKEUP_REFRESH_DELAY = 3_000
 const PENDING_REDEEM_DETAIL = 'auto-redeem:submitted'
 
 /** Fixed, whitelisted summaries only; executor messages are never persisted verbatim. */
-const SAFE_FAILURE_SUMMARIES: Record<string, string> = {
-  expired: '登录已过期',
-  login_expired: '登录已过期',
-  login: '登录已过期',
-  cli_missing: '未安装所需的命令行工具',
-  not_installed: '未安装所需的命令行工具',
-  credential_missing: '未找到账号凭据',
-  no_credential: '未找到账号凭据',
-  unsupported_auth_method: '账号登录方式暂不支持',
-  timeout: '执行超时',
-  failed: '执行失败',
-  unsupported: '当前账号不支持自动发消息',
-  rate_limited: '请求受限，请稍后重试'
+const summaryForWakeupError = (value: unknown, fallback: string): string => {
+  const message = value instanceof Error ? value.message.trim()
+    : typeof value === 'string' ? value.trim() : ''
+  // Arbitrary unknown text always resolves to the locked fallback inside the shared resolver.
+  return message ? resolveWakeupFailureSummary(message) : fallback
 }
 
 const WAKEUP_PROVIDERS = ['antigravity', 'codex'] as const
@@ -67,6 +65,12 @@ export interface AutomationNotice {
   tone: 'success' | 'failure'
 }
 
+/** Optional confirmed remaining credit count after a successful reset (index-derived). */
+export interface AutomationCreditResult {
+  outcome: ConsumeResetCreditOutcome
+  remainingCredits?: number
+}
+
 export interface AutomationServiceOptions {
   userData?: string
   stateFile?: string
@@ -77,8 +81,11 @@ export interface AutomationServiceOptions {
   /** `limits.exclusiveAutomation()`: waits switches/manual redemptions without blocking refresh. */
   exclusive?: <T>(operation: () => Promise<T>) => Promise<T>
   /** `limits.consumeResetCredit(accountId, expectedCreditId)`. */
-  consumeCredit?: (accountId: string, expectedCreditId: string) => Promise<ConsumeResetCreditOutcome>
-  wakeup: (account: AutomationAccount, window: LimitWindow) => Promise<void>
+  consumeCredit?: (
+    accountId: string, expectedCreditId: string
+  ) => Promise<ConsumeResetCreditOutcome | AutomationCreditResult>
+  /** Returns the executor's typed result; a legacy rejection is still summarized safely. */
+  wakeup: (account: AutomationAccount, window: LimitWindow) => Promise<WakeupResult | void>
   publish?: (snapshot: AutomationSnapshot) => void
   showReminder?: (pending: PendingAutoRedeem[]) => void
   dismissReminder?: () => void
@@ -100,6 +107,8 @@ export interface AutomationService {
   settingsChanged(next?: AutomationSettings): Promise<void>
   getSnapshot(): AutomationSnapshot
   cancelAutoRedeem(accountKey: string, creditId: string): Promise<AutomationSnapshot>
+  /** Clears only `history`: cooldowns and pending credits keep running (SPEC 020 §4.1.4). */
+  clearHistory(): Promise<AutomationSnapshot>
   dismissCreditReminder(): void
 }
 
@@ -152,9 +161,44 @@ export function maskAccountName(value: string): string {
 
 /** Convert executor failures to a fixed whitelisted label; raw messages are never stored. */
 export function safeFailureSummary(value: unknown, fallback: string): string {
+  return summaryForWakeupError(value, fallback)
+}
+
+/** A wakeup executor result carries an already-normalized reason: map it exactly. */
+function wakeupFailureSummary(result: WakeupResult): string {
+  if (result.ok) return WAKEUP_FAILURE_FALLBACK
+  return resolveWakeupFailureSummary(result.reason)
+}
+
+/**
+ * Codex reset-credit failures are limited to three short reasons (SPEC 020 §4.1.3). A typed
+ * `cause` from the limits consumer wins over the legacy test seam's raw message.
+ */
+function creditFailureSummary(value: unknown): string {
+  const code = typeof value === 'object' && value !== null && 'cause' in value
+    ? String((value as { cause?: unknown }).cause ?? '')
+    : ''
   const message = value instanceof Error ? value.message.trim().toLowerCase()
     : typeof value === 'string' ? value.trim().toLowerCase() : ''
-  return SAFE_FAILURE_SUMMARIES[message] ?? fallback
+  const signal = `${code} ${message}`.toLowerCase()
+  if (signal.includes('auth_expired') || signal.includes('expired') || signal.includes('login')
+    || signal.includes('401') || signal.includes('unauthorized')) return CREDIT_FAILURE_SUMMARIES.auth_expired
+  if (signal.includes('timeout') || signal.includes('timed out')) return CREDIT_FAILURE_SUMMARIES.timeout
+  return CREDIT_FAILURE_FALLBACK
+}
+
+/** SPEC 020 §5.1 weekly short labels; Codex keeps `Weekly`, Antigravity names its family. */
+function wakeupWindowLabel(provider: WakeupProvider, window: LimitWindow, familyKey: string): string {
+  const label = typeof window.label === 'string' ? window.label.trim() : ''
+  if (provider === 'codex') return label || 'Weekly'
+  if (label) {
+    const cleaned = label
+      .replace(/\s*\(shared\)/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+    if (cleaned) return cleaned
+  }
+  return familyKey === '3p' ? 'Claude & GPT · Weekly' : 'Gemini · Weekly'
 }
 
 const tokenKey = (provider: string, accountKey: string, familyKey: string): string =>
@@ -181,8 +225,9 @@ function parseTokenKey(key: string): { provider: WakeupProvider; accountKey: str
 const isWakeupProvider = (provider: UsageProviderKind): provider is WakeupProvider =>
   WAKEUP_PROVIDERS.includes(provider as WakeupProvider)
 
+/** SPEC 020 §5.1: Codex has a single weekly bucket; Antigravity tracks each model family. */
 const familyKeyFor = (provider: WakeupProvider, windowId: string): string =>
-  provider === 'antigravity' ? antigravityFamilyKey(windowId) : 'session'
+  provider === 'antigravity' ? antigravityFamilyKey(windowId) : 'weekly'
 
 const isTerminal = (status: PersistedCreditState['status']): boolean =>
   status === 'cancelled' || status === 'redeemed' || status === 'skipped' || status === 'failed'
@@ -223,7 +268,7 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
   let latestSettled: LimitsReport | undefined
   let pendingKeys = new Set<string>()
   const dismissedKeys = new Set<string>()
-  /** `${provider}:${accountKey}:${window.id}` -> last live session reading. */
+  /** `${provider}:${accountKey}:${window.id}` -> last live weekly reading. */
   const observed = new Map<string, { usedPercent: number; resetsAt?: string; checkedAt: number }>()
   let liveAccounts = new Map<string, LimitAccountReading>()
   const timerHandles = new Map<string, unknown>()
@@ -300,7 +345,7 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
   ): void {
     const id = accountKey ? `${accountKey}:${randomUUID()}` : randomUUID()
     draft.history.unshift({ id, timestamp: iso(now()), ...entry })
-    if (draft.history.length > 20) draft.history.length = 20
+    if (draft.history.length > DEFAULT_HISTORY_LIMIT) draft.history.length = DEFAULT_HISTORY_LIMIT
   }
 
   const cooldownFor = (key: string): WakeupCooldown | undefined => store.get().wakeupCooldowns[key]
@@ -326,22 +371,15 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
     return settings.codexAutoRedeem.enabled === true && settings.codexAutoRedeem.leadMinutes === 0
   }
 
-  function weeklySpent(account: LimitAccountReading, familyKey: string): boolean {
-    if (account.provider === 'antigravity') {
-      return account.windows.some(window => window.kind === 'weekly'
-        && window.usedPercent >= 100 && antigravityFamilyKey(window.id) === familyKey)
-    }
-    return account.windows.some(window => window.kind === 'weekly' && window.usedPercent >= 100)
-  }
-
-  function findSessionWindow(account: LimitAccountReading, familyKey: string): LimitWindow | undefined {
+  function findWeeklyWindow(account: LimitAccountReading, familyKey: string): LimitWindow | undefined {
     if (!isWakeupProvider(account.provider)) return undefined
-    return account.windows.find(window => window.kind === 'session'
+    // SPEC 020 §5.1: only a `weekly` window is ever monitored; a 5-hour reset never wakes.
+    return account.windows.find(window => window.kind === 'weekly'
       && familyKeyFor(account.provider as WakeupProvider, window.id) === familyKey)
   }
 
   function durationMs(window: LimitWindow): number {
-    return (window.windowDurationMins ?? SESSION_FALLBACK_MINUTES) * MINUTE
+    return (window.windowDurationMins ?? WEEKLY_FALLBACK_MINUTES) * MINUTE
   }
 
   function windowKey(account: LimitAccountReading, window: LimitWindow): string {
@@ -353,12 +391,10 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
     account: LimitAccountReading,
     window: LimitWindow,
     previous: { usedPercent: number; resetsAt?: string } | undefined,
-    nowMs: number,
-    familyKey: string
+    nowMs: number
   ): boolean {
     if (!previous || previous.usedPercent <= 0) return false
     if (window.usedPercent !== 0) return false
-    if (weeklySpent(account, familyKey)) return false
     const checkedAt = Date.parse(account.checkedAt)
     const base = Number.isFinite(checkedAt) ? checkedAt : nowMs
     const duration = durationMs(window)
@@ -373,9 +409,8 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
   }
 
   /** Retry eligibility cannot rely on the previous reading, so use only the current boundary. */
-  function isWindowUnstarted(account: LimitAccountReading, window: LimitWindow, familyKey: string, nowMs: number): boolean {
+  function isWindowUnstarted(account: LimitAccountReading, window: LimitWindow, nowMs: number): boolean {
     if (window.usedPercent !== 0) return false
-    if (weeklySpent(account, familyKey)) return false
     if (!window.resetsAt) return true
     const reset = Date.parse(window.resetsAt)
     if (!Number.isFinite(reset)) return true
@@ -413,7 +448,7 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
     return {
       settings: cloneSettings(settings),
       pendingCredits: pending,
-      history: store.get().history.slice(0, 20).map(entry => {
+      history: store.get().history.slice(0, DEFAULT_HISTORY_LIMIT).map(entry => {
         // New ids carry the hashed identity so the renderer can show the live e-mail
         // after restart while the persisted record itself stays masked.
         const match = /^([a-f0-9]{64}):/.exec(entry.id)
@@ -469,12 +504,12 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
       if (account.stale || !isWakeupProvider(account.provider)) continue
       if (!report.checkedAt) continue
       for (const window of account.windows) {
-        if (window.kind !== 'session' || !Number.isFinite(window.usedPercent)) continue
+        if (window.kind !== 'weekly' || !Number.isFinite(window.usedPercent)) continue
         const familyKey = familyKeyFor(account.provider, window.id)
         const key = windowKey(account, window)
         const previous = observed.get(key)
         if (previous && previous.checkedAt > Date.parse(account.checkedAt)) continue
-        const transition = isResetTransition(account, window, previous, nowMs, familyKey)
+        const transition = isResetTransition(account, window, previous, nowMs)
         observed.set(key, { usedPercent: window.usedPercent, resetsAt: window.resetsAt, checkedAt: Date.parse(account.checkedAt) })
         if (transition && wakeupEnabled(account)) {
           requestWakeup(account.provider, accountKeyFor(account), familyKey, 'transition')
@@ -496,10 +531,10 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
     for (const account of report.accounts) {
       if (account.stale || !wakeupEnabled(account)) continue
       for (const window of account.windows) {
-        if (window.kind !== 'session' || window.usedPercent <= 0) continue
+        if (window.kind !== 'weekly' || window.usedPercent <= 0) continue
         const reset = Date.parse(window.resetsAt ?? '')
         if (!Number.isFinite(reset)) continue
-        const target = reset + SESSION_REFRESH_LAG
+        const target = reset + RESET_REFRESH_LAG
         // Keep the supplemental check when a periodic report lands inside [resetsAt, resetsAt+15s]
         // and the window still shows usage; do not let the re-arm drop it.
         if (target <= nowMs) continue
@@ -549,9 +584,9 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
     for (const [key, nextAllowedAt] of retryEpisodes) {
       const parsed = parseTokenKey(key)
       const account = parsed ? liveAccounts.get(parsed.accountKey) : undefined
-      const window = parsed && account ? findSessionWindow(account, parsed.familyKey) : undefined
+      const window = parsed && account ? findWeeklyWindow(account, parsed.familyKey) : undefined
       if (!parsed || !account || account.stale || !wakeupEnabled(account) || !window
-        || window.usedPercent > 0 || !isWindowUnstarted(account, window, parsed.familyKey, nowMs)) {
+        || window.usedPercent > 0 || !isWindowUnstarted(account, window, nowMs)) {
         retryEpisodes.delete(key)
         clearTimer(`wakeup-retry:${key}`)
         continue
@@ -571,8 +606,8 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
     if (mode === 'retry' && !retryEpisodes.has(key)) return
     const account = liveAccounts.get(accountKey)
     if (!account || account.stale || !wakeupEnabled(account) || account.provider !== provider) return
-    const window = findSessionWindow(account, familyKey)
-    if (!window || !isWindowUnstarted(account, window, familyKey, now())) return
+    const window = findWeeklyWindow(account, familyKey)
+    if (!window || !isWindowUnstarted(account, window, now())) return
     const cooldown = cooldownFor(key)
     if (cooldown && now() < cooldown.nextAllowedAt) return
     if (mode === 'retry' && cooldown?.consecutiveFailures !== 1) return
@@ -591,11 +626,11 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
         }
         if (stopped || !retryEpisodes.has(key)) return
         const retryAccount = liveAccounts.get(accountKey)
-        const retryWindow = retryAccount ? findSessionWindow(retryAccount, familyKey) : undefined
+        const retryWindow = retryAccount ? findWeeklyWindow(retryAccount, familyKey) : undefined
         if (!retryAccount || retryAccount.stale || retryAccount.provider !== provider
           || !wakeupEnabled(retryAccount) || !retryWindow
           || retryWindow.usedPercent > 0
-          || !isWindowUnstarted(retryAccount, retryWindow, familyKey, now())) {
+          || !isWindowUnstarted(retryAccount, retryWindow, now())) {
           retryEpisodes.delete(key)
           clearTimer(`wakeup-retry:${key}`)
           return
@@ -604,8 +639,8 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
 
       const live = liveAccounts.get(accountKey)
       if (!live || live.stale || live.provider !== provider || !wakeupEnabled(live)) return
-      const liveWindow = findSessionWindow(live, familyKey)
-      if (!liveWindow || !isWindowUnstarted(live, liveWindow, familyKey, now())) return
+      const liveWindow = findWeeklyWindow(live, familyKey)
+      if (!liveWindow || !isWindowUnstarted(live, liveWindow, now())) return
       const currentCooldown = cooldownFor(key)
       if (currentCooldown && now() < currentCooldown.nextAllowedAt) return
       if (mode === 'retry' && currentCooldown?.consecutiveFailures !== 1) return
@@ -635,14 +670,14 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
       // Settings, identity or window consumption may change while the attempt marker is written.
       if (stopped) return
       const launch = liveAccounts.get(accountKey)
-      const launchWindow = launch ? findSessionWindow(launch, familyKey) : undefined
+      const launchWindow = launch ? findWeeklyWindow(launch, familyKey) : undefined
       if (!launch || launch.stale || launch.provider !== provider || !wakeupEnabled(launch)
         || !launchWindow) {
         retryEpisodes.delete(key)
         clearTimer(`wakeup-retry:${key}`)
         return
       }
-      if (launchWindow.usedPercent > 0 || !isWindowUnstarted(launch, launchWindow, familyKey, now())) {
+      if (launchWindow.usedPercent > 0 || !isWindowUnstarted(launch, launchWindow, now())) {
         retryEpisodes.delete(key)
         clearTimer(`wakeup-retry:${key}`)
         return
@@ -650,15 +685,26 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
       const launchCooldown = cooldownFor(key)
       if (launchCooldown && now() < launchCooldown.nextAllowedAt) return
 
-      // A thrown `undefined` is still a rejection: only a resolved call counts as a success.
+      const windowLabel = wakeupWindowLabel(provider, launchWindow, familyKey)
+      // A thrown rejection is still a failure; a typed executor result names its own reason.
       let succeeded = false
-      let failure: unknown
+      let failureDetail: string | undefined
+      let usedModel: string | undefined
       try {
-        await options.wakeup(toAccountView(launch), launchWindow)
-        succeeded = true
+        const result = await options.wakeup(toAccountView(launch), launchWindow)
+        if (result === undefined) {
+          succeeded = true
+        } else if (result.ok) {
+          succeeded = true
+          usedModel = result.model
+        } else {
+          failureDetail = wakeupFailureSummary(result)
+          usedModel = result.model
+        }
       } catch (error) {
-        failure = error
+        failureDetail = safeFailureSummary(error, WAKEUP_FAILURE_FALLBACK)
       }
+      const durationMs = Math.max(0, Math.round(now() - attemptedAt))
 
       if (succeeded) {
         retryEpisodes.delete(key)
@@ -671,7 +717,8 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
           draft.wakeupCooldowns[key] = row
           addHistory(draft, {
             kind: 'wakeup', provider, displayName: maskAccountName(launch.displayName),
-            targetLabel: '额度重置自动发消息', outcome: 'ok'
+            targetLabel: '额度重置自动发消息', outcome: 'ok', windowLabel, trigger: mode,
+            durationMs, ...(usedModel ? { model: usedModel } : {})
           }, accountKey)
         })
         clearTimer(`wakeup-retry:${key}`)
@@ -684,7 +731,7 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
         return
       }
 
-      const detail = safeFailureSummary(failure, '自动发消息失败')
+      const detail = failureDetail ?? WAKEUP_FAILURE_FALLBACK
       let failures = 0
       let nextAllowedAt = 0
       await store.update(draft => {
@@ -700,7 +747,9 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
         draft.wakeupCooldowns[key] = row
         addHistory(draft, {
           kind: 'wakeup', provider, displayName: maskAccountName(launch.displayName),
-          targetLabel: '额度重置自动发消息', outcome: 'failed', detail
+          targetLabel: '额度重置自动发消息', outcome: 'failed', detail, windowLabel, trigger: mode,
+          durationMs, failureCount: failures, nextRetryAt: iso(nextAllowedAt),
+          ...(usedModel ? { model: usedModel } : {})
         }, accountKey)
       })
       emit()
@@ -794,7 +843,7 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
       }
       if (seen.has(key)) continue
       if (Date.parse(credit.expiresAt) <= nowMs) {
-        await finalizeCredit(key, 'skipped', '重置券已过期', 'skipped', 'codex_credit_redeem')
+        await finalizeCredit(key, 'skipped', AUTOMATION_HISTORY_DETAILS.creditSkippedUnavailable, 'skipped', 'codex_credit_redeem')
         continue
       }
       // Stale, absent, disabled and excluded accounts keep the persisted reminder and only
@@ -805,7 +854,7 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
         continue
       }
       if (account.nextResetCreditId && account.nextResetCreditId !== credit.creditId) {
-        await finalizeCredit(key, 'skipped', '重置券已变化', 'skipped', 'codex_credit_redeem')
+        await finalizeCredit(key, 'skipped', AUTOMATION_HISTORY_DETAILS.creditSkippedUnavailable, 'skipped', 'codex_credit_redeem')
         continue
       }
       if (account.resetCredits === undefined) {
@@ -814,7 +863,7 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
         continue
       }
       if (account.resetCredits <= 0) {
-        await finalizeCredit(key, 'skipped', '已无可用重置券', 'skipped', 'codex_credit_redeem')
+        await finalizeCredit(key, 'skipped', AUTOMATION_HISTORY_DETAILS.creditSkippedUnavailable, 'skipped', 'codex_credit_redeem')
         continue
       }
       clearTimer(`credit:${key}`)
@@ -883,7 +932,7 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
       // Never expose a reminder that cannot offer a real cancellation buffer: write a terminal
       // skip directly so no snapshot can briefly show it.
       const displayName = maskAccountName(account.displayName)
-      const detail = '剩余时间不足，已安全跳过'
+      const detail = AUTOMATION_HISTORY_DETAILS.creditSkippedNoTime
       await store.update(draft => {
         if (draft.creditStates[key]) return
         draft.creditStates[key] = {
@@ -892,7 +941,8 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
         }
         addHistory(draft, {
           kind: 'codex_credit_remind', provider: 'codex', displayName,
-          targetLabel: 'Codex 重置券', outcome: 'skipped', detail
+          targetLabel: 'Codex 重置券', outcome: 'skipped', detail,
+          windowLabel: '自动重置', trigger: 'scheduled'
         }, accountKey)
       })
       emit()
@@ -917,7 +967,8 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
       }
       addHistory(draft, {
         kind: 'codex_credit_remind', provider: 'codex', displayName,
-        targetLabel: 'Codex 重置券', outcome: 'ok'
+        targetLabel: 'Codex 重置券', outcome: 'ok', detail: AUTOMATION_HISTORY_DETAILS.reminderCreated,
+        windowLabel: '自动重置', trigger: 'scheduled'
       }, accountKey)
     })
     if (updated.creditStates[key]?.status !== 'reminded') return
@@ -969,7 +1020,7 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
         }
         // Cheap margin guard: a doomed redemption is skipped without spending a refresh.
         if (knownExpires - now() < AUTO_REDEEM_MARGIN) {
-          await finalizeCredit(key, 'skipped', '剩余时间不足，已安全跳过', 'skipped', 'codex_credit_redeem',
+          await finalizeCredit(key, 'skipped', AUTOMATION_HISTORY_DETAILS.creditSkippedNoTime, 'skipped', 'codex_credit_redeem',
             seedFor(known, knownExpires))
           return
         }
@@ -982,7 +1033,7 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
         // The plan changed while refreshing: a terminal failure here would block the new plan.
         if (silent ? !silentCreditPlan() : settings.codexAutoRedeem.leadMinutes === 0) return
         if (!silent && cancelIntents.has(key)) return
-        const detail = safeFailureSummary(error, '实时复检失败')
+        const detail = creditFailureSummary(error)
         if (silent) {
           if (!silentSeed) return
           await finalizeCredit(key, 'failed', detail, 'failed', 'codex_credit_redeem', silentSeed)
@@ -1012,16 +1063,16 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
         if (typeof account.resetCredits !== 'number' || !Number.isFinite(expiresAt)) return
         const seed = seedFor(account, expiresAt)
         if (account.resetCredits <= 0) {
-          await finalizeCredit(key, 'skipped', '已无可用重置券', 'skipped', 'codex_credit_redeem', seed)
+          await finalizeCredit(key, 'skipped', AUTOMATION_HISTORY_DETAILS.creditSkippedUnavailable, 'skipped', 'codex_credit_redeem', seed)
           return
         }
         if (expiresAt <= now()) {
-          await finalizeCredit(key, 'skipped', '重置券已过期', 'skipped', 'codex_credit_redeem', seed)
+          await finalizeCredit(key, 'skipped', AUTOMATION_HISTORY_DETAILS.creditSkippedUnavailable, 'skipped', 'codex_credit_redeem', seed)
           return
         }
         // Post-refresh margin: the refresh itself may have eaten the remaining time.
         if (expiresAt - now() < AUTO_REDEEM_MARGIN) {
-          await finalizeCredit(key, 'skipped', '剩余时间不足，已安全跳过', 'skipped', 'codex_credit_redeem', seed)
+          await finalizeCredit(key, 'skipped', AUTOMATION_HISTORY_DETAILS.creditSkippedNoTime, 'skipped', 'codex_credit_redeem', seed)
           return
         }
         if (now() < expiresAt - AUTO_REDEEM_LEAD) {
@@ -1029,23 +1080,26 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
           return
         }
         if (!hasUsage) {
-          await finalizeCredit(key, 'skipped', '实时复检未发现可重置额度', 'skipped', 'codex_credit_redeem', seed)
+          await finalizeCredit(key, 'skipped', AUTOMATION_HISTORY_DETAILS.creditSkippedEnough, 'skipped', 'codex_credit_redeem', seed)
           return
         }
         silentSeed = seed
       } else {
-        const usable = (account.resetCredits ?? 0) > 0
+        const creditUsable = (account.resetCredits ?? 0) > 0
           && account.nextResetCreditId === creditId
           && Number.isFinite(expiresAt) && expiresAt > now()
-          && hasUsage
-        if (!usable) {
-          await finalizeCredit(key, 'skipped', '实时复检未发现可重置额度', 'skipped', 'codex_credit_redeem')
+        if (!creditUsable) {
+          await finalizeCredit(key, 'skipped', AUTOMATION_HISTORY_DETAILS.creditSkippedUnavailable, 'skipped', 'codex_credit_redeem')
+          return
+        }
+        if (!hasUsage) {
+          await finalizeCredit(key, 'skipped', AUTOMATION_HISTORY_DETAILS.creditSkippedEnough, 'skipped', 'codex_credit_redeem')
           return
         }
       }
 
       if (!options.consumeCredit) {
-        await finalizeCredit(key, 'failed', '未配置重置券核销通道', 'failed', 'codex_credit_redeem',
+        await finalizeCredit(key, 'failed', '自动重置失败', 'failed', 'codex_credit_redeem',
           silent ? silentSeed : undefined)
         return
       }
@@ -1101,11 +1155,16 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
         return
       }
       const launchExpires = Date.parse(launch.resetCreditsExpiresAt ?? '')
-      if (launch.nextResetCreditId !== creditId
-        || (launch.resetCredits ?? 0) <= 0
-        || !Number.isFinite(launchExpires) || launchExpires <= now()
-        || !launch.windows.some(window => window.usedPercent > 0)) {
-        await finalizeCredit(key, 'skipped', '实时复检未发现可重置额度', 'skipped', 'codex_credit_redeem',
+      const launchCreditUsable = launch.nextResetCreditId === creditId
+        && (launch.resetCredits ?? 0) > 0
+        && Number.isFinite(launchExpires) && launchExpires > now()
+      if (!launchCreditUsable) {
+        await finalizeCredit(key, 'skipped', AUTOMATION_HISTORY_DETAILS.creditSkippedUnavailable, 'skipped', 'codex_credit_redeem',
+          silent ? silentSeed : undefined)
+        return
+      }
+      if (!launch.windows.some(window => window.usedPercent > 0)) {
+        await finalizeCredit(key, 'skipped', AUTOMATION_HISTORY_DETAILS.creditSkippedEnough, 'skipped', 'codex_credit_redeem',
           silent ? silentSeed : undefined)
         return
       }
@@ -1118,7 +1177,7 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
         }
         // …and never with less than the safety margin left (SPEC-015 §4.4: skip **and** record).
         if (launchExpires - now() < AUTO_REDEEM_MARGIN) {
-          await finalizeCredit(key, 'skipped', '剩余时间不足，已安全跳过', 'skipped', 'codex_credit_redeem',
+          await finalizeCredit(key, 'skipped', AUTOMATION_HISTORY_DETAILS.creditSkippedNoTime, 'skipped', 'codex_credit_redeem',
             silentSeed)
           return
         }
@@ -1131,9 +1190,17 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
       const displayName = maskAccountName(launch.displayName)
       dispatchedCredits.add(key)
       try {
-        const outcome = await options.consumeCredit(launch.id, creditId)
+        const consumed = await options.consumeCredit(launch.id, creditId)
+        const outcome = typeof consumed === 'string' ? consumed : consumed.outcome
+        const remainingCredits = typeof consumed === 'string' ? undefined : consumed.remainingCredits
         if (outcome === 'reset' || outcome === 'alreadyRedeemed') {
-          await finalizeCredit(key, 'redeemed', undefined, 'ok', 'codex_credit_redeem')
+          const detail = outcome === 'alreadyRedeemed'
+            ? AUTOMATION_HISTORY_DETAILS.creditAlreadyRedeemed
+            : typeof remainingCredits === 'number' && Number.isInteger(remainingCredits)
+              && remainingCredits >= 0 && remainingCredits <= 9999
+              ? `${AUTOMATION_HISTORY_DETAILS.creditRedeemed}，剩余 ${remainingCredits} 张`
+              : AUTOMATION_HISTORY_DETAILS.creditRedeemed
+          await finalizeCredit(key, 'redeemed', detail, 'ok', 'codex_credit_redeem')
           options.notify?.({
             title: '已自动使用 Codex 重置券',
             body: `${displayName} · ${outcome === 'alreadyRedeemed' ? '已确认使用' : '额度已重置'}`,
@@ -1141,10 +1208,10 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
           })
         } else {
           await finalizeCredit(key, 'skipped',
-            outcome === 'noCredit' ? '已无可用重置券' : '当前无需重置', 'skipped', 'codex_credit_redeem')
+            outcome === 'noCredit' ? AUTOMATION_HISTORY_DETAILS.creditSkippedUnavailable : AUTOMATION_HISTORY_DETAILS.creditSkippedEnough, 'skipped', 'codex_credit_redeem')
         }
       } catch (error) {
-        const detail = safeFailureSummary(error, '自动使用失败')
+        const detail = creditFailureSummary(error)
         await finalizeCredit(key, 'failed', detail, 'failed', 'codex_credit_redeem')
         options.notify?.({ title: 'Codex 重置券自动使用失败', body: `${displayName} · ${detail}`, tone: 'failure' })
       } finally {
@@ -1188,7 +1255,8 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
       }
       addHistory(draft, {
         kind, provider: 'codex', displayName,
-        targetLabel: 'Codex 重置券', outcome, ...(detail ? { detail } : {})
+        targetLabel: 'Codex 重置券', outcome, ...(detail ? { detail } : {}),
+        windowLabel: '自动重置', trigger: 'scheduled'
       }, accountKey)
     })
     emit()
@@ -1242,7 +1310,8 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
       credit.detail = '用户取消本次自动使用'
       addHistory(draft, {
         kind: 'codex_credit_cancel', provider: 'codex', displayName: credit.displayName,
-        targetLabel: 'Codex 重置券', outcome: 'cancelled'
+        targetLabel: 'Codex 重置券', outcome: 'cancelled', detail: AUTOMATION_HISTORY_DETAILS.creditCancelled,
+        windowLabel: '自动重置', trigger: 'user'
       }, accountKey)
     })
     clearTimer(`credit:${key}`)
@@ -1264,11 +1333,17 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
     // A process that died between the write-ahead marker and the result must not retry blindly.
     if (Object.values(store.get().creditStates).some(credit => credit.detail === PENDING_REDEEM_DETAIL)) {
       await store.update(draft => {
-        for (const credit of Object.values(draft.creditStates)) {
+        for (const [key, credit] of Object.entries(draft.creditStates)) {
           if (credit.detail !== PENDING_REDEEM_DETAIL) continue
           credit.status = 'failed'
           credit.detail = '上次自动使用结果未知，已停止重试'
           credit.updatedAt = now()
+          // SPEC 020 §4.1.3: the crash-truncated result also leaves one readable history row.
+          addHistory(draft, {
+            kind: 'codex_credit_redeem', provider: 'codex', displayName: credit.displayName,
+            targetLabel: 'Codex 重置券', outcome: 'failed', detail: AUTOMATION_HISTORY_DETAILS.creditInterrupted,
+            windowLabel: '自动重置', trigger: 'scheduled'
+          }, parseCreditKey(key).accountKey)
         }
       })
     }
@@ -1332,6 +1407,12 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
     },
     getSnapshot: buildSnapshot,
     cancelAutoRedeem,
+    async clearHistory(): Promise<AutomationSnapshot> {
+      // SPEC 020 §4.1.4: history only; cooldowns and credit states keep running.
+      await store.clearHistory()
+      emit()
+      return buildSnapshot()
+    },
     dismissCreditReminder(): void {
       pendingKeys = new Set(buildSnapshot().pendingCredits.map(item => `${item.accountKey}:${item.creditId}`))
       for (const key of pendingKeys) dismissedKeys.add(key)

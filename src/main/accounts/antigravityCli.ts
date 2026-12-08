@@ -156,22 +156,48 @@ export async function createAgyScratch(options: AgyScratchOptions): Promise<AgyS
 }
 
 /**
- * Scrub the secret first, then the whole root, retrying if the CLI still holds the token open.
- * Returns false when the directory could not be deleted, so a caller never reports success
- * over leftover credential material. `remove` is an injection seam for the failure path.
+ * Unlinks the seeded plaintext token. True means no token file is left behind (already absent
+ * counts), so a caller may treat the sandbox as secret-free.
  */
-export async function removeAgyScratch(
+export async function unlinkAgyScratchToken(
+  scratch: AgyScratch, unlinkToken: (path: string) => Promise<void> = path => unlink(path)
+): Promise<boolean> {
+  if (!scratch.tokenPath) return true
+  try {
+    await unlinkToken(scratch.tokenPath)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT'
+  }
+}
+
+/**
+ * Deletes the sandbox tree with retries. Only call this once the plaintext token is gone
+ * (SPEC 020 §2.4); it may still hold a locked empty directory after the CLI exited.
+ */
+export async function removeAgyScratchRoot(
   scratch: AgyScratch, remove: (root: string) => Promise<void> = root => rm(root, {
     recursive: true, force: true, maxRetries: 10, retryDelay: 200
   })
 ): Promise<boolean> {
-  if (scratch.tokenPath) await unlink(scratch.tokenPath).catch(() => undefined)
   try {
     await remove(scratch.root)
     return true
   } catch {
     return false
   }
+}
+
+/**
+ * Scrub the secret first, then the whole root, retrying if the CLI still holds the token open.
+ * Returns false when the directory could not be deleted, so a caller never reports success
+ * over leftover credential material. `remove` is an injection seam for the failure path.
+ */
+export async function removeAgyScratch(
+  scratch: AgyScratch, remove?: (root: string) => Promise<void>
+): Promise<boolean> {
+  await unlinkAgyScratchToken(scratch)
+  return removeAgyScratchRoot(scratch, remove)
 }
 
 /** Reads the credential the CLI may have rotated inside the sandbox token file. */

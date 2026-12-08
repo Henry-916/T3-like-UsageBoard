@@ -58,10 +58,8 @@ export function App() {
   const refreshActive = useCallback(() => {
     if (view === 'limits') {
       void refreshLimits({ includeInactiveAntigravity: true })
-      void refresh()
     } else {
       void refresh()
-      void refreshLimits()
     }
   }, [refresh, refreshLimits, view])
   const seenModels = useMemo(() => summary?.seenModels ?? [...new Set(summary?.buckets.map((bucket) => bucket.model))], [summary])

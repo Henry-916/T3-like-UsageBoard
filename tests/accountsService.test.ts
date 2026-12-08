@@ -335,6 +335,66 @@ test('reuses one CredMan snapshot per refresh scope and isolates read failures',
   }
 })
 
+test('starts the CredMan read alongside file discovery instead of after it', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'usage-accounts-parallel-'))
+  try {
+    const userData = join(home, 'app')
+    const slot = Buffer.from(JSON.stringify({
+      id_token_email: 'active@example.com', token: { access_token: 'fixture', refresh_token: 'fixture' }
+    }))
+    const order: string[] = []
+    const discover = vi.fn(async () => {
+      order.push('discover-start')
+      await new Promise(resolve => setTimeout(resolve, 25))
+      order.push('discover-end')
+      return [{
+        id: 'codex', provider: 'codex' as const, origin: 'native' as const, displayName: 'Codex', enabled: true,
+        currentCredential: Buffer.from(JSON.stringify({ tokens: { access_token: 'codex-token' } }))
+      }]
+    })
+    const read = vi.fn(async () => {
+      order.push('read')
+      return { blob: slot }
+    })
+    const service = createAccountService({
+      userData, pickDirectory: async () => undefined,
+      encrypt: text => Buffer.from(text), decrypt: bytes => bytes.toString(),
+      discover, readAntigravityCredential: read
+    })
+    expect((await service.list()).accounts.map(account => account.provider)).toEqual(['codex', 'antigravity'])
+    // The read starts while discovery is still running, not after it settles.
+    expect(order[0]).toBe('discover-start')
+    expect(order.indexOf('read')).toBeLessThan(order.indexOf('discover-end'))
+    expect(order.filter(step => step === 'read')).toHaveLength(1)
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('a CredMan failure in the parallel pass still returns file-discovered accounts', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'usage-accounts-parallel-fail-'))
+  try {
+    const userData = join(home, 'app')
+    const read = vi.fn(async () => { throw new Error('powershell failed') })
+    const service = createAccountService({
+      userData, pickDirectory: async () => undefined,
+      encrypt: text => Buffer.from(text), decrypt: bytes => bytes.toString(),
+      discover: async () => [{
+        id: 'codex', provider: 'codex' as const, origin: 'native' as const, displayName: 'Codex', enabled: true,
+        currentCredential: Buffer.from(JSON.stringify({ tokens: { access_token: 'codex-token' } }))
+      }],
+      readAntigravityCredential: read
+    })
+    expect((await service.list()).accounts.map(account => account.provider)).toEqual(['codex'])
+    expect(read).toHaveBeenCalledOnce()
+    // The incomplete pass is never cached: the next call reads the credential again.
+    await service.list()
+    expect(read).toHaveBeenCalledTimes(2)
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
 test('a forced switch read runs while the coalesced discovery read is still in flight', async () => {
   const home = await mkdtemp(join(tmpdir(), 'usage-accounts-credman-fresh-'))
   try {

@@ -6,7 +6,7 @@ import type { AutomationSettings } from '../src/shared/automationTypes'
 import type { ConsumeResetCreditOutcome, LimitAccountReading, LimitsReport } from '../src/shared/limitsTypes'
 import { identityKey } from '../src/main/accounts/identities'
 import { createAutomationStateStore } from '../src/main/automation/stateStore'
-import { createAutomationService, type AutomationService } from '../src/main/automation/service'
+import { createAutomationService, type AutomationCreditResult, type AutomationService } from '../src/main/automation/service'
 
 const T0 = Date.parse('2026-12-01T00:00:00.000Z')
 const MINUTE = 60_000
@@ -96,7 +96,7 @@ interface SetupOptions {
   account: LimitAccountReading
   settings?: AutomationSettings
   stateFile?: string
-  consume?: (accountId: string, creditId: string) => Promise<ConsumeResetCreditOutcome>
+  consume?: (accountId: string, creditId: string) => Promise<ConsumeResetCreditOutcome | AutomationCreditResult>
   refresh?: () => Promise<LimitsReport>
 }
 
@@ -482,6 +482,66 @@ describe('Codex reset-credit reminder and auto-redeem', () => {
     })
     expect(Object.keys(store.get().creditStates)).toEqual(['live'])
   })
+
+  it('records readable reminder context and the confirmed remaining credit count', async () => {
+    const harness = await setup({
+      account: codexAccount(),
+      consume: async () => ({ outcome: 'reset', remainingCredits: 3 })
+    })
+    await remind(harness)
+    expect(harness.service.getSnapshot().history[0]).toMatchObject({
+      kind: 'codex_credit_remind', outcome: 'ok', detail: '已发送到期提醒',
+      windowLabel: '自动重置', trigger: 'scheduled'
+    })
+
+    await harness.clock.advance(25 * MINUTE)
+    await harness.service.idle()
+    expect(harness.service.getSnapshot().history[0]).toMatchObject({
+      kind: 'codex_credit_redeem', outcome: 'ok', detail: '已重置额度，剩余 3 张',
+      windowLabel: '自动重置', trigger: 'scheduled'
+    })
+  })
+
+  it('falls back to the plain reset message when no remaining count is confirmed', async () => {
+    const harness = await setup({ account: codexAccount() })
+    await remind(harness)
+    await harness.clock.advance(25 * MINUTE)
+    await harness.service.idle()
+    expect(harness.service.getSnapshot().history[0]).toMatchObject({
+      kind: 'codex_credit_redeem', outcome: 'ok', detail: '已重置额度'
+    })
+  })
+
+  it.each([
+    ['timeout', '发送请求超时'],
+    ['auth_expired', '登录已失效']
+  ] as const)('writes the short failure reason for a typed %s cause', async (cause, detail) => {
+    const error = Object.assign(new Error('manual reset failed'), { cause })
+    const harness = await setup({
+      account: codexAccount(),
+      consume: async () => { throw error }
+    })
+    await remind(harness)
+    await harness.clock.advance(25 * MINUTE)
+    await harness.service.idle()
+    expect(harness.service.getSnapshot().history[0]).toMatchObject({
+      kind: 'codex_credit_redeem', outcome: 'failed', detail, windowLabel: '自动重置'
+    })
+  })
+
+  it('clears history without cancelling a pending credit', async () => {
+    const harness = await setup({ account: codexAccount() })
+    await remind(harness)
+    expect(harness.service.getSnapshot().pendingCredits).toHaveLength(1)
+
+    const snapshot = await harness.service.clearHistory()
+    expect(snapshot.history).toEqual([])
+    expect(snapshot.pendingCredits).toHaveLength(1)
+    const persisted = JSON.parse(await readFile(harness.stateFile, 'utf8')) as {
+      creditStates: Record<string, { status: string }>
+    }
+    expect(Object.values(persisted.creditStates)).toEqual([expect.objectContaining({ status: 'reminded' })])
+  })
 })
 
 // SPEC-015 §4.4: `leadMinutes: 0` never reminds, yet still redeems silently five minutes before
@@ -531,7 +591,7 @@ describe('Codex reset-credit silent auto-redeem (leadMinutes: 0)', () => {
     expect(harness.showReminder).not.toHaveBeenCalled()
     expect(harness.service.getSnapshot().pendingCredits).toEqual([])
     expect(harness.service.getSnapshot().history[0]).toMatchObject({
-      kind: 'codex_credit_redeem', outcome: 'skipped', detail: '剩余时间不足，已安全跳过'
+      kind: 'codex_credit_redeem', outcome: 'skipped', detail: '剩余时间不足，已跳过'
     })
   })
 
@@ -548,7 +608,7 @@ describe('Codex reset-credit silent auto-redeem (leadMinutes: 0)', () => {
     expect(harness.refresh).toHaveBeenCalledTimes(1)
     expect(harness.consume).not.toHaveBeenCalled()
     expect(harness.service.getSnapshot().history[0]).toMatchObject({
-      kind: 'codex_credit_redeem', outcome: 'skipped', detail: '剩余时间不足，已安全跳过'
+      kind: 'codex_credit_redeem', outcome: 'skipped', detail: '剩余时间不足，已跳过'
     })
   })
 
@@ -562,7 +622,7 @@ describe('Codex reset-credit silent auto-redeem (leadMinutes: 0)', () => {
     await expired.service.idle()
     expect(expired.consume).not.toHaveBeenCalled()
     expect(expired.service.getSnapshot().history[0]).toMatchObject({
-      kind: 'codex_credit_redeem', outcome: 'skipped', detail: '重置券已过期'
+      kind: 'codex_credit_redeem', outcome: 'skipped', detail: '重置券已不可用'
     })
 
     const stale = await setup({ account: codexAccount(), settings: silent() })
@@ -833,7 +893,7 @@ describe('Codex reset-credit silent auto-redeem (leadMinutes: 0)', () => {
       const snapshot = service.getSnapshot()
       expect(snapshot.pendingCredits).toEqual([])
       expect(snapshot.history[0]).toMatchObject({
-        kind: 'codex_credit_redeem', outcome: 'skipped', detail: '剩余时间不足，已安全跳过'
+        kind: 'codex_credit_redeem', outcome: 'skipped', detail: '剩余时间不足，已跳过'
       })
       const persisted = JSON.parse(await readFile(stateFile, 'utf8')) as {
         creditStates: Record<string, { status: string; detail?: string }>

@@ -113,7 +113,11 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
   const [pendingLeave, setPendingLeave] = useState<SettingsSection | null | undefined>(undefined)
   const [footerTarget, setFooterTarget] = useState<HTMLDivElement | null>(null)
   const [showNotes, setShowNotes] = useState(false)
-  const automation = useAutomationSettings()
+  const automation = useAutomationSettings({
+    // Only the pages that list exclusion chips pull the account list; the rest keep
+    // the lightweight automation snapshot (still needed for the redeem red dot).
+    withAccounts: section === 'automation-wakeup' || section === 'automation-redeem'
+  })
   const note = latestReleaseNote(APP_VERSION)
   const inPrices = section === 'prices'
   const locked = (section === 'accounts' && accountsLocked) || (inPrices && priceStatus.saving)
@@ -226,7 +230,7 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
             <div className="settings-heading">
               <h3>{sectionTitles[section]}</h3>
               {section === 'automation-wakeup' &&
-                <p className="settings-subtitle">额度重置后自动发一条短消息，开启新一轮倒计时</p>}
+                <p className="settings-subtitle">周额度重置后自动发一条短消息，开启新一轮倒计时</p>}
             </div>
             <button type="button" className="icon-button dialog-close" aria-label="关闭弹窗" title="关闭 (Esc)"
               disabled={locked} onClick={() => void requestLeave(null)}><X size={16} aria-hidden="true" /></button>

@@ -2,6 +2,7 @@ import { rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { UsageProviderKind, UsageRecord } from '../../shared/types'
 import { readJson, writeJsonAtomic } from '../jsonFile'
+import type { JsonlCheckpoint } from './readerContract'
 
 export interface ScanCacheEntry {
   provider: UsageProviderKind
@@ -10,6 +11,12 @@ export interface ScanCacheEntry {
   models?: [number, string | null][]
   // Last scanned rowid per SQLite message table, for opencode.db only.
   cursors?: Record<string, number>
+  // Contract version of the reader that produced this entry, for opencode.db only.
+  readerVersion?: number
+  // Claude continuation point; records before it are committed, the rest is `provisional`.
+  checkpoint?: JsonlCheckpoint
+  // Claude records from the unterminated last line. Never treated as committed.
+  provisional?: UsageRecord[]
   records: UsageRecord[]
 }
 
@@ -70,6 +77,14 @@ function isUsageRecord(value: unknown): value is UsageRecord {
   return true
 }
 
+function isCheckpoint(value: unknown): value is JsonlCheckpoint {
+  return isPlainObject(value) &&
+    isCount(value.version) && isCount(value.byteOffset) && isCount(value.size) &&
+    // An empty identity is a valid "unreliable identity" checkpoint: the reader
+    // then rereads whole instead of trusting the offset.
+    typeof value.identity === 'string' && typeof value.tailHash === 'string'
+}
+
 function isCacheEntry(value: unknown): value is ScanCacheEntry {
   if (!isPlainObject(value)) return false
   if (!isProvider(value.provider) || typeof value.root !== 'string' || typeof value.fingerprint !== 'string') return false
@@ -84,9 +99,17 @@ function isCacheEntry(value: unknown): value is ScanCacheEntry {
     if (!isPlainObject(value.cursors)) return false
     if (!Object.values(value.cursors).every(isCount)) return false
   }
+  if (value.readerVersion !== undefined && !isCount(value.readerVersion)) return false
+  if (value.checkpoint !== undefined && !isCheckpoint(value.checkpoint)) return false
   if (!Array.isArray(value.records)) return false
   const records: unknown[] = value.records
-  return records.every(isUsageRecord)
+  if (!records.every(isUsageRecord)) return false
+  if (value.provisional !== undefined) {
+    if (!Array.isArray(value.provisional) || !value.provisional.every(isUsageRecord)) return false
+    // A checkpoint must exist for a provisional tail to be continuable.
+    if (value.checkpoint === undefined) return false
+  }
+  return true
 }
 
 function isHeader(value: unknown): value is { version: number; files: Record<string, unknown> } {

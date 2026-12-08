@@ -64,6 +64,6 @@ it('maps a failed sandbox cleanup to a failed wakeup even when the CLI succeeded
     },
     windowId: 'gemini-5h'
   })
-  expect(result).toEqual({ ok: false, reason: 'failed' })
+  expect(result).toEqual({ ok: false, reason: 'cli_error' })
   expect(spawnMock).toHaveBeenCalled()
 })

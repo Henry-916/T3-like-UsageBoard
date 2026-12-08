@@ -103,6 +103,50 @@ async function scanFixture(name: string, ...generations: number[][]) {
   };
 }
 
+test("streams every rowid in order for large tables and still sorts by idx", async () => {
+  const path = join(dir, "large.db");
+  const writer = new DatabaseSync(path);
+  try {
+    writer.exec(`
+      CREATE TABLE gen_metadata(idx INTEGER, data BLOB);
+      CREATE TABLE steps(idx INTEGER, metadata BLOB);
+    `);
+    writer.exec("BEGIN");
+    const generation = writer.prepare("INSERT INTO gen_metadata VALUES (?, ?)");
+    // Descending idx in insertion order so the stable idx sort has to reorder.
+    for (let i = 0; i < 130; i++) {
+      generation.run(130 - i, Uint8Array.from(msg(1,
+        num(3, 5000),
+        msg(4, num(2, 1), text(12, `g${i}`)),
+      )));
+    }
+    const step = writer.prepare("INSERT INTO steps VALUES (?, ?)");
+    for (let i = 0; i < 200; i++) {
+      const idx = 200 - i;
+      // Every seventh row has no metadata and must be skipped, as before.
+      step.run(idx, i % 7 === 0 ? null : Uint8Array.from([
+        ...msg(8, num(1, 21), num(2, 250_000_000)),
+        ...msg(9, num(1, 5000), num(3, 4), num(9, 3), num(10, 2), text(11, String(idx))),
+      ]));
+    }
+    writer.exec("COMMIT");
+    const scan = await scanAntigravityDatabase(path);
+    const stepIndexes = scan.records
+      .filter((record) => record.dedupeKey?.startsWith("antigravity:11:"))
+      .map((record) => Number(record.dedupeKey!.slice("antigravity:11:".length)));
+    expect(stepIndexes).toHaveLength(200 - 29);
+    expect(stepIndexes).toEqual([...stepIndexes].sort((a, b) => a - b));
+    expect(stepIndexes[0]).toBe(1);
+    expect(stepIndexes.at(-1)).toBe(199);
+    expect(stepIndexes).not.toContain(4);
+    expect(stepIndexes).not.toContain(200);
+    expect(scan.records.filter((record) => record.dedupeKey?.startsWith("antigravity:12:")))
+      .toHaveLength(130);
+  } finally {
+    writer.close();
+  }
+});
+
 test("learns from tokenless DBs and merges transitive identifiers across cached DB scans", async () => {
   const first = await scanFixture("first", [
     ...num(3, 1071), ...msg(4, num(2, 11), text(11, "a")),

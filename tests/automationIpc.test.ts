@@ -25,6 +25,7 @@ const automation = {
   getSnapshot: vi.fn(() => snapshot),
   saveSettings: vi.fn(async () => snapshot),
   cancel: vi.fn(async () => snapshot),
+  clearHistory: vi.fn(async () => snapshot),
   dismiss: vi.fn(),
   getWindow: () => reminder.window,
   resize: vi.fn()
@@ -58,6 +59,16 @@ describe('automation IPC', () => {
     expect(automation.saveSettings).not.toHaveBeenCalled()
     expect(await invoke(usageChannels.saveAutomationSettings, main.event, {})).toBe(snapshot)
     expect(automation.saveSettings).toHaveBeenCalledWith(snapshot.settings)
+  })
+
+  it('lets only the main frame clear the execution history', async () => {
+    expect(usageChannels.clearAutomationHistory).toBe('automation:clearHistory')
+    for (const sender of [tray.event, reminder.event, stranger.event, main.child]) {
+      expect(() => invoke(usageChannels.clearAutomationHistory, sender)).toThrow(/Untrusted/)
+    }
+    expect(automation.clearHistory).not.toHaveBeenCalled()
+    expect(await invoke(usageChannels.clearAutomationHistory, main.event)).toBe(snapshot)
+    expect(automation.clearHistory).toHaveBeenCalledTimes(1)
   })
 
   it('only allows the main and reminder main frames to get state or cancel pending use', async () => {

@@ -129,6 +129,19 @@ it('rejects an unknown consume outcome', async () => {
     .rejects.toThrow('暂时无法确认')
 })
 
+it('classifies a request deadline without exposing the abort reason', async () => {
+  const controller = new AbortController()
+  mocks.exchange.mockImplementationOnce(async () => {
+    controller.abort(new DOMException('private details', 'TimeoutError'))
+    return undefined
+  })
+  const ctx = { ...context('fixture-account'), signal: controller.signal }
+  await expect(createCodexResetCreditConsumer()(account('native'), ctx, 'first')).rejects.toMatchObject({
+    message: '暂时无法确认 Codex 重置券结果，请稍后重试。',
+    cause: 'timeout'
+  })
+})
+
 it('replays an ambiguous submission with the same key and ticket', async () => {
   const consume = createCodexResetCreditConsumer()
   const first = scriptCli(undefined)

@@ -1,8 +1,11 @@
-import { mkdir, mkdtemp, readFile, realpath, rm, rmdir, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, rmdir, symlink, writeFile } from 'node:fs/promises'
+import type { Stats } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { exchangeCli, resolveWindowsAgyCli, resolveWindowsCli } from '../src/main/limits/probes/cli'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  createPeVerdictCache, createProbeCliCache, exchangeCli, resolveWindowsAgyCli, resolveWindowsCli
+} from '../src/main/limits/probes/cli'
 
 describe('Windows CLI resolution', () => {
   let root: string
@@ -104,6 +107,173 @@ describe('Windows CLI resolution', () => {
     const cli = await executable(path, 'agy.exe')
     expect(await resolveWindowsAgyCli({ home, env, arch: 'x64' })).toBe(cli)
     expect(cli).not.toBe(gui)
+  })
+})
+
+describe('probe CLI resolution cache', () => {
+  let root: string
+
+  beforeEach(async () => { root = await mkdtemp(join(tmpdir(), 'probe-cli-cache-')) })
+  afterEach(async () => { await rm(root, { recursive: true, force: true }) })
+
+  it('coalesces concurrent lookups and reuses a positive target for the TTL only', async () => {
+    let clock = 1_000
+    const locate = vi.fn(async () => join(root, 'bin', 'codex.exe'))
+    const cache = createProbeCliCache({
+      env: { PATH: join(root, 'bin') }, home: root, platform: 'win32', arch: 'x64',
+      now: () => clock, ttlMs: 30_000, locate, verify: async () => true
+    })
+    // Three accounts in one refresh round share one PATH scan.
+    expect(await Promise.all([cache.resolve('codex'), cache.resolve('codex'), cache.resolve('codex')]))
+      .toEqual(Array(3).fill(join(root, 'bin', 'codex.exe')))
+    expect(locate).toHaveBeenCalledTimes(1)
+    expect(await cache.resolve('codex')).toBe(join(root, 'bin', 'codex.exe'))
+    expect(locate).toHaveBeenCalledTimes(1)
+    clock += 30_000
+    expect(await cache.resolve('codex')).toBe(join(root, 'bin', 'codex.exe'))
+    expect(locate).toHaveBeenCalledTimes(2)
+  })
+
+  it('starts a fresh bucket when the effective PATH changes', async () => {
+    const env: NodeJS.ProcessEnv = { PATH: 'C:\\one' }
+    const locate = vi.fn(async () => 'C:\\one\\codex.exe')
+    const cache = createProbeCliCache({
+      env, home: root, platform: 'win32', arch: 'x64',
+      now: () => 0, locate, verify: async () => true
+    })
+    expect(await cache.resolve('codex')).toBe('C:\\one\\codex.exe')
+    env.PATH = 'C:\\two'
+    expect(await cache.resolve('codex')).toBe('C:\\one\\codex.exe')
+    expect(locate).toHaveBeenCalledTimes(2)
+  })
+
+  it('never caches a negative result and re-resolves after a failed verification', async () => {
+    let present = true
+    const target = join(root, 'agy.exe')
+    const locate = vi.fn(async () => target)
+    const cache = createProbeCliCache({
+      env: {}, home: root, now: () => 0, ttlMs: 60_000, locate, verify: async () => present
+    })
+    expect(await cache.resolve('agy')).toBe(target)
+    present = false
+    // The cached target is re-verified on every hit; a moved or broken target is not reused.
+    expect(await cache.resolve('agy')).toBeUndefined()
+    expect(locate).toHaveBeenCalledTimes(2)
+    expect(await cache.resolve('agy')).toBeUndefined()
+    expect(locate).toHaveBeenCalledTimes(3)
+  })
+
+  it('re-verifies the real target on a cache hit and drops it once it is removed', async () => {
+    const name = process.platform === 'win32' ? 'agy.exe' : 'agy'
+    const file = join(root, 'bin', name)
+    await mkdir(dirname(file), { recursive: true })
+    if (process.platform === 'win32') {
+      const pe = Buffer.alloc(68)
+      pe.write('MZ')
+      pe.writeUInt32LE(64, 60)
+      pe.writeUInt32LE(0x4550, 64)
+      await writeFile(file, pe)
+    } else {
+      await writeFile(file, '#!/bin/sh\n')
+      await chmod(file, 0o755)
+    }
+    const locate = vi.fn(async () => file)
+    const cache = createProbeCliCache({ env: {}, home: root, now: () => 0, ttlMs: 60_000, locate })
+    expect(await cache.resolve('agy')).toBe(file)
+    expect(await cache.resolve('agy')).toBe(file)
+    expect(locate).toHaveBeenCalledTimes(1)
+    await rm(file)
+    expect(await cache.resolve('agy')).toBeUndefined()
+    expect(locate).toHaveBeenCalledTimes(2)
+  })
+
+  it.runIf(process.platform === 'win32')('re-examines the PE header only after the target changes', async () => {
+    const file = join(root, 'bin', 'codex.exe')
+    await mkdir(dirname(file), { recursive: true })
+    const pe = Buffer.alloc(68)
+    pe.write('MZ')
+    pe.writeUInt32LE(64, 60)
+    pe.writeUInt32LE(0x4550, 64)
+    await writeFile(file, pe)
+    const locate = vi.fn(async () => file)
+    const cache = createProbeCliCache({ env: {}, home: root, now: () => 0, ttlMs: 60_000, locate })
+    expect(await cache.resolve('codex')).toBe(file)
+    expect(await cache.resolve('codex')).toBe(file)
+    expect(locate).toHaveBeenCalledTimes(1)
+    // npm can leave a text placeholder behind: once the identity changes it is re-read and rejected.
+    await writeFile(file, 'not-a-pe')
+    expect(await cache.resolve('codex')).toBeUndefined()
+    expect(locate).toHaveBeenCalledTimes(2)
+  })
+
+  it('re-resolves when the selected candidate no longer points at the cached target', async () => {
+    const first = join(root, 'install-a')
+    const second = join(root, 'install-b')
+    const install = async (dir: string) => {
+      await mkdir(dir, { recursive: true })
+      await writeFile(join(dir, 'agy.exe'), 'fixture')
+      return realpath(join(dir, 'agy.exe'))
+    }
+    const a = await install(first)
+    const b = await install(second)
+    const link = join(root, 'bin', 'install')
+    await mkdir(dirname(link), { recursive: true })
+    await symlink(first, link, 'junction')
+    const candidate = join(link, 'agy.exe')
+    const locate = vi.fn(async () => ({ candidate, target: a }))
+    const cache = createProbeCliCache({
+      env: {}, home: root, platform: process.platform, arch: process.arch,
+      now: () => 0, ttlMs: 60_000, locate, verify: async () => true
+    })
+    expect(await cache.resolve('agy')).toBe(a)
+    expect(await cache.resolve('agy')).toBe(a)
+    expect(locate).toHaveBeenCalledTimes(1)
+    // The junction/link is re-pointed at another install: the concrete target is no longer selected.
+    await rm(link, { recursive: true, force: true })
+    await symlink(second, link, 'junction')
+    expect(await cache.resolve('agy')).toBe(a)
+    expect(locate).toHaveBeenCalledTimes(2)
+    expect(b).not.toBe(a)
+  })
+})
+
+describe('PE verdict memo', () => {
+  const info = (overrides: Partial<Stats> = {}): Stats => ({
+    size: 68, mtimeMs: 10, ctimeMs: 10, ino: 42, dev: 5, ...overrides
+  }) as Stats
+
+  it('reuses the verdict only while size, timestamps and identity are unchanged', async () => {
+    const readPe = vi.fn(async () => true)
+    const verdicts = createPeVerdictCache(readPe)
+    expect(await verdicts.verify('C:\\bin\\codex.exe', info())).toBe(true)
+    expect(await verdicts.verify('C:\\bin\\codex.exe', info())).toBe(true)
+    expect(readPe).toHaveBeenCalledTimes(1)
+    // A changed mtime/ctime/size or identity is a changed target: read the header again.
+    expect(await verdicts.verify('C:\\bin\\codex.exe', info({ mtimeMs: 11 }))).toBe(true)
+    expect(await verdicts.verify('C:\\bin\\codex.exe', info({ ino: 43 }))).toBe(true)
+    expect(readPe).toHaveBeenCalledTimes(3)
+  })
+
+  it('always reads the header when the filesystem identity is unreliable', async () => {
+    const readPe = vi.fn(async () => true)
+    const verdicts = createPeVerdictCache(readPe)
+    const unstable = info({ ino: 0, dev: 0 })
+    expect(await verdicts.verify('x.exe', unstable)).toBe(true)
+    expect(await verdicts.verify('x.exe', unstable)).toBe(true)
+    expect(readPe).toHaveBeenCalledTimes(2)
+  })
+
+  it('evicts old verdicts so the memo stays bounded', async () => {
+    const readPe = vi.fn(async () => true)
+    const verdicts = createPeVerdictCache(readPe, 2)
+    const stable = (ino: number) => info({ ino })
+    expect(await verdicts.verify('a', stable(1))).toBe(true)
+    expect(await verdicts.verify('b', stable(2))).toBe(true)
+    expect(await verdicts.verify('c', stable(3))).toBe(true)
+    expect(readPe).toHaveBeenCalledTimes(3)
+    // 'a' fell out of the two-entry memo and is read again.
+    expect(await verdicts.verify('a', stable(1))).toBe(true)
+    expect(readPe).toHaveBeenCalledTimes(4)
   })
 })
 

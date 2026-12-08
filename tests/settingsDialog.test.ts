@@ -144,7 +144,7 @@ describe('SettingsDialog navigation and leave protection', () => {
     expect(heading.props.children[0].type).toBe('h3')
     expect(heading.props.children[1]).toMatchObject({
       type: 'p',
-      props: { className: 'settings-subtitle', children: '额度重置后自动发一条短消息，开启新一轮倒计时' }
+      props: { className: 'settings-subtitle', children: '周额度重置后自动发一条短消息，开启新一轮倒计时' }
     })
     render().button('自动重置').props.onClick()
     expect(render().byType('h3').props.children).toBe('自动重置')

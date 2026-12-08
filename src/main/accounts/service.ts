@@ -89,22 +89,23 @@ export function createAccountService({
     config: AppConfig, options: AccountDiscoveryOptions = {}
   ): Promise<{ accounts: DiscoveredAccount[]; complete: boolean }> {
     const providers = options.providers
-    const discovered = await discover(config)
-    const accounts = providers ? discovered.filter(account => providers.includes(account.provider)) : discovered
+    // File discovery and the CredMan read have no data dependency (SPEC 020 §2.2.1): start both,
+    // then await discovery first so a discovery failure never blocks a pending credential read.
+    const discovered = discover(config)
     // A Claude-only pass must not spawn the Antigravity CredMan read at all.
-    if (!slot || (providers && !providers.includes('antigravity'))) return { accounts, complete: true }
-    // A CredMan failure only hides the active Antigravity slot; Codex/Claude discovery continues.
-    let current: { blob: Buffer } | undefined
-    try {
-      current = await slot.read({
-        ...(options.credentialScope ? { scope: options.credentialScope } : {}),
-        ...(options.freshCredential ? { fresh: true } : {})
-      })
-    } catch {
-      // Nothing about this pass describes the real active account, so it must not be cached.
-      return { accounts, complete: false }
-    }
-    if (current && parseSlot(current.blob)) {
+    const canReadSlot = Boolean(slot) && !(providers && !providers.includes('antigravity'))
+    // The CredMan error is captured on its own: it only hides this pass's active Antigravity slot.
+    const slotRead = canReadSlot && slot ? slot.read({
+      ...(options.credentialScope ? { scope: options.credentialScope } : {}),
+      ...(options.freshCredential ? { fresh: true } : {})
+    }).then(read => ({ ok: true as const, blob: read?.blob }), () => ({ ok: false as const, blob: undefined })) : undefined
+    const found = await discovered
+    const accounts = providers ? found.filter(account => providers.includes(account.provider)) : found
+    if (!slotRead) return { accounts, complete: true }
+    const current = await slotRead
+    // Nothing about this pass describes the real active account, so it must not be cached.
+    if (!current.ok) return { accounts, complete: false }
+    if (current.blob && parseSlot(current.blob)) {
       const id = 'native:antigravity:credman'
       return {
         complete: true,

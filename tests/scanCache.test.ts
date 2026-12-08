@@ -48,6 +48,45 @@ test("reads and writes one shard per provider, excluding foreign entries", async
   }
 });
 
+test("round-trips reader versions and Claude continuation state", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "usage-scan-cache-"));
+  try {
+    const claude = entry("claude", "claude-sonnet-4-6");
+    claude.checkpoint = { version: 1, byteOffset: 12, size: 20, identity: "device:1", tailHash: "abc" };
+    claude.provisional = [record("claude", "claude-sonnet-4-6-provisional")];
+    const opencode = entry("opencode", "gpt-5");
+    opencode.readerVersion = 2;
+    // An unreliable file identity is still a valid checkpoint (the reader then
+    // rereads whole instead of trusting the offset).
+    const unreliable = {
+      ...entry("claude", "unreliable"), checkpoint: { version: 1, byteOffset: 0, size: 0, identity: "", tailHash: "abc" },
+    };
+
+    await writeProviderScanCache(dir, new Map([["claude:fixture", claude], ["claude:unreliable", unreliable]]), "claude");
+    await writeProviderScanCache(dir, new Map([["opencode:fixture", opencode]]), "opencode");
+    const cache = await readScanCache(dir);
+    expect(cache.get("claude:fixture")).toEqual(claude);
+    expect(cache.get("claude:unreliable")).toEqual(unreliable);
+    expect(cache.get("opencode:fixture")).toEqual(opencode);
+    expect(cache.get("claude:fixture")?.provisional).toHaveLength(1);
+
+    // A provisional tail without a checkpoint cannot be continued, and an
+    // invalid offset is not a checkpoint: both entries are dropped.
+    await writeFile(join(dir, shard("claude")), JSON.stringify({
+      version: 4,
+      files: {
+        orphan: { ...entry("claude", "orphan"), provisional: [record("claude", "orphan")] },
+        badOffset: { ...entry("claude", "bad-offset"), checkpoint: { ...claude.checkpoint, byteOffset: -1 } },
+      },
+    }));
+    const reread = await readScanCache(dir);
+    expect(reread.size).toBe(1);
+    expect(reread.has("opencode:fixture")).toBe(true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("drops corrupt entries, foreign-provider entries, and pre-v4 shards", async () => {
   const dir = await mkdtemp(join(tmpdir(), "usage-scan-cache-"));
   try {

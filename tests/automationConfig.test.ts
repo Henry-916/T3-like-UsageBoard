@@ -3,8 +3,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, test } from 'vitest'
 import { readConfig, readWhatsNewStatus, updateConfig } from '../src/main/configStore'
-import { createAutomationStateStore, emptyAutomationState } from '../src/main/automation/stateStore'
-import { automationSettingsSchema } from '../src/shared/automationTypes'
+import { createAutomationStateStore, DEFAULT_HISTORY_LIMIT, emptyAutomationState } from '../src/main/automation/stateStore'
+import {
+  automationSettingsSchema, WAKEUP_FAILURE_FALLBACK, wakeupFailureSummary
+} from '../src/shared/automationTypes'
 import type { AutomationHistoryEntry, PersistedCreditState } from '../src/shared/automationTypes'
 import { APP_VERSION } from '../src/shared/version'
 
@@ -134,9 +136,61 @@ test('atomically replaces automation state and prunes only old terminal entries 
   const path = join(userData, 'automation-state.json')
   const disk = JSON.parse(await readFile(path, 'utf8'))
   expect(Object.keys(disk.creditStates)).toEqual(['account-fixture:valid', 'account-fixture:pending', 'account-fixture:recent'])
-  expect(disk.history.map(({ id }: AutomationHistoryEntry) => id)).toEqual(history.slice(-20).reverse().map(row => row.id))
+  expect(disk.history.map(({ id }: AutomationHistoryEntry) => id)).toEqual(history.slice().reverse().map(row => row.id))
   expect(await createAutomationStateStore({ userData, now: () => now }).load()).toEqual(disk)
   await store.update(state => ({ ...state, history: [] }))
   expect(JSON.parse(await readFile(path, 'utf8')).history).toEqual([])
   expect(await readdir(userData)).toEqual(['automation-state.json'])
+})
+
+test('raises the history cap to 100 entries', () => {
+  expect(DEFAULT_HISTORY_LIMIT).toBe(100)
+})
+
+test('never resolves inherited object keys to a failure summary', () => {
+  for (const code of ['__proto__', 'constructor', 'toString', 'hasOwnProperty']) {
+    expect(wakeupFailureSummary(code)).toBe(WAKEUP_FAILURE_FALLBACK)
+  }
+  expect(wakeupFailureSummary('send_timeout')).toBe('发送消息超时')
+})
+
+test('whitelists the new history fields, normalizes values and drops everything else', async () => {
+  const userData = await fixture()
+  const now = Date.parse('2030-02-01T00:00:00Z')
+  await writeFile(join(userData, 'automation-state.json'), JSON.stringify({
+    wakeupCooldowns: {},
+    creditStates: {},
+    history: [{
+      id: 'typed-entry', timestamp: new Date(now).toISOString(), kind: 'wakeup', provider: 'antigravity',
+      displayName: 'u***@example.com', targetLabel: '额度重置自动发消息', outcome: 'failed',
+      detail: '发送消息超时', windowLabel: 'Claude & GPT · 5h', trigger: 'retry',
+      model: 'openrouter/anthropic/claude-3', durationMs: 1234, nextRetryAt: '2030-02-01T00:05:00Z',
+      failureCount: 2, stdout: 'raw-token sk-secret', token: 'sk-secret'
+    }, {
+      id: 'invalid-entry', timestamp: new Date(now - 1_000).toISOString(), kind: 'wakeup', provider: 'codex',
+      displayName: 'u***@example.com', targetLabel: '5-Hour', outcome: 'ok',
+      detail: 'sk-rawsecret123456', windowLabel: 'C:\\Users\\me\\.t3', trigger: 'manual',
+      model: 'https://evil.example/model', durationMs: 1234.6, nextRetryAt: '12', failureCount: 2.9
+    }]
+  }))
+  const state = await createAutomationStateStore({ userData, now: () => now }).load()
+
+  expect(state.history[0]).toEqual({
+    id: 'typed-entry', timestamp: new Date(now).toISOString(), kind: 'wakeup', provider: 'antigravity',
+    displayName: 'u***@example.com', targetLabel: '额度重置自动发消息', outcome: 'failed',
+    detail: '发送消息超时', windowLabel: 'Claude & GPT · 5h', trigger: 'retry',
+    model: 'openrouter/anthropic/claude-3', durationMs: 1234, nextRetryAt: '2030-02-01T00:05:00.000Z',
+    failureCount: 2
+  })
+  expect(state.history[1]).toEqual({
+    id: 'invalid-entry', timestamp: new Date(now - 1_000).toISOString(), kind: 'wakeup', provider: 'codex',
+    displayName: 'u***@example.com', targetLabel: '5-Hour', outcome: 'ok'
+  })
+  const persisted = JSON.stringify(state.history)
+  expect(persisted).not.toContain('sk-secret')
+  expect(persisted).not.toContain('raw-token')
+  expect(persisted).not.toContain('sk-rawsecret')
+  expect(persisted).not.toContain('evil.example')
+  expect(persisted).not.toContain('C:\\\\Users')
+  expect(persisted).not.toContain('stdout')
 })
