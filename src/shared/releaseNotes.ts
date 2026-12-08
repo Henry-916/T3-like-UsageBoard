@@ -4,6 +4,7 @@ export interface ReleaseNote {
   version: string
   date?: string
   markdown: string
+  markdownEn?: string
 }
 
 /**
@@ -13,6 +14,32 @@ export interface ReleaseNote {
 export const releaseNote: ReleaseNote = {
   version: APP_VERSION,
   markdown: `
+### 托盘与刷新
+- 修复刷新额度时闪过黑框、托盘小面板自动收起的问题，刷新速度更快。
+
+### Antigravity
+- 修复非当前账号误报「登录已失效」及自动唤醒失败的问题；临时异常时保留上次额度。
+
+### 内存占用
+- 启动到托盘时不再预先加载隐藏主窗口，闲置后自动释放后台内存。
+`.trim(),
+  markdownEn: `
+### Tray & Refresh
+- Fixed flashing console windows and sudden tray dismissal during quota refresh, with faster refresh times.
+
+### Antigravity
+- Fixed inactive accounts falsely showing expired login and failing auto-wakeup; temporary errors now keep the last reading.
+
+### Memory Usage
+- Tray-only startup no longer preloads a hidden main window, and idle windows and background scanners release memory automatically.
+`.trim()
+}
+
+export const releaseNotes: readonly ReleaseNote[] = [
+  releaseNote,
+  {
+    version: '0.7.1', date: '2026-12-08',
+    markdown: `
 ### Antigravity
 - 额度查询改由官方 \`agy usage --json\` 完成；非活跃账号停止 5 分钟后台轮询，仅手动刷新与开启自动唤醒的窗口到期时按需更新。
 - 恢复非活跃账号的定点自动唤醒：仅在 5 小时窗口到期时通过临时沙盒执行官方 \`agy\`，令牌轮转安全回写，不触碰系统凭据。
@@ -25,10 +52,7 @@ export const releaseNote: ReleaseNote = {
 - 改用官方 \`statusLine\` 机制零请求被动同步额度，自动无损兼容已有 HUD，可一键开启与还原。
 - 移除自动唤醒与应用内登录，保留原生 \`~/.claude\` 与本地目录用量统计。
 `.trim(),
-}
-
-export const releaseNotes: readonly ReleaseNote[] = [
-  releaseNote,
+  },
   {
     version: '0.7.0', date: '2026-12-07',
     markdown: `
