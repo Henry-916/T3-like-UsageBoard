@@ -58,3 +58,30 @@ test('encryption failure retains only the in-memory entry', async () => {
     await expect(readFile(join(userData, 'antigravity-tokens.bin'))).rejects.toMatchObject({ code: 'ENOENT' })
   } finally { await rm(userData, { recursive: true, force: true }) }
 })
+
+test('keeps a rotated refresh token past the TTL and without an expiry', async () => {
+  const cache = createAntigravityTokenCache()
+  const rotatedKey = await antigravityTokenKey(undefined, 'rotated-source')
+  const staleKey = await antigravityTokenKey(undefined, 'stale-source')
+  const expiredKey = await antigravityTokenKey(undefined, 'expired-source')
+  const old = Date.now() - 31 * 86_400_000
+  // A rotation that arrived 31 days ago is still the newest credential for its account.
+  await cache.set(rotatedKey, {
+    accessToken: 'rotated-access', refreshToken: 'rotated-refresh', updatedAt: old
+  })
+  // An access-token-only leftover is reaped by the TTL as before.
+  await cache.set(staleKey, { accessToken: 'stale-access', updatedAt: old })
+  await cache.set(expiredKey, {
+    accessToken: 'expired-access', refreshToken: 'expired-refresh',
+    expiry: new Date(Date.now() - 60_000).toISOString(), updatedAt: Date.now()
+  })
+
+  expect(await cache.getEntry(rotatedKey)).toMatchObject({
+    accessToken: 'rotated-access', refreshToken: 'rotated-refresh'
+  })
+  expect(await cache.getEntry(staleKey)).toBeUndefined()
+  expect(await cache.getEntry(expiredKey)).toMatchObject({ refreshToken: 'expired-refresh' })
+  // `getValid` still refuses an entry without a usable expiry; it never guesses freshness.
+  expect(await cache.getValid(rotatedKey)).toBeUndefined()
+  expect(await cache.getValid(expiredKey)).toBeUndefined()
+})

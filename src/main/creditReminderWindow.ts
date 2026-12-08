@@ -30,6 +30,8 @@ export function createCreditReminderWindow({ iconPath, rendererUrl }: Options) {
   let preferredHeight = 236
   let ready = false
   let visible = false
+  let stopped = false
+  let eviction: ReturnType<typeof setTimeout> | undefined
 
   function applyBounds(): void {
     const window = panel
@@ -72,6 +74,18 @@ export function createCreditReminderWindow({ iconPath, rendererUrl }: Options) {
     screen.removeListener('display-removed', applyBounds)
   }
 
+  function hide(): void {
+    visible = false
+    const window = panel
+    if (!window || window.isDestroyed()) return
+    if (window.isVisible()) window.hide()
+    if (eviction !== undefined) return
+    eviction = setTimeout(() => {
+      eviction = undefined
+      if (panel === window && !visible && !window.isDestroyed() && !window.isVisible()) window.destroy()
+    }, 15_000)
+  }
+
   function createWindow(): void {
     const window = new BrowserWindow({
       title: 'Codex 重置券提醒',
@@ -84,6 +98,8 @@ export function createCreditReminderWindow({ iconPath, rendererUrl }: Options) {
       skipTaskbar: true,
       alwaysOnTop: true,
       show: false,
+      // Keep document.visibilityState hidden even if dismissed before the first show.
+      paintWhenInitiallyHidden: false,
       backgroundColor: '#111111',
       roundedCorners: true,
       webPreferences: {
@@ -100,22 +116,26 @@ export function createCreditReminderWindow({ iconPath, rendererUrl }: Options) {
     screen.on('display-added', applyBounds)
     screen.on('display-removed', applyBounds)
     // No blur handler: the card must not vanish while the user is reading it.
+    window.on('close', event => { event.preventDefault(); if (panel === window) hide() })
     window.on('closed', () => {
+      if (panel !== window) return
+      clearTimeout(eviction)
+      eviction = undefined
       stopFollowingDisplays()
       panel = undefined
       ready = false
       visible = false
-    })
-    window.once('ready-to-show', () => {
-      ready = true
-      reveal()
     })
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
     window.webContents.on('will-frame-navigate', event => event.preventDefault())
     const load = rendererUrl
       ? window.loadURL(reminderUrl(rendererUrl))
       : window.loadFile(join(__dirname, '../renderer/index.html'), { query: { view: 'reminder' } })
-    void load.catch(() => {
+    void load.then(() => {
+      if (stopped || panel !== window || window.isDestroyed()) return
+      ready = true
+      reveal()
+    }, () => {
       if (!window.isDestroyed()) window.destroy()
     })
   }
@@ -123,15 +143,14 @@ export function createCreditReminderWindow({ iconPath, rendererUrl }: Options) {
   return {
     /** Create the card if needed and show it without stealing focus. */
     show(): void {
+      if (stopped) return
+      clearTimeout(eviction)
+      eviction = undefined
       visible = true
       if (!panel) createWindow()
       else reveal()
     },
-    /** Hide the card; a later show() reuses the same renderer. */
-    hide(): void {
-      visible = false
-      if (panel && !panel.isDestroyed() && panel.isVisible()) panel.hide()
-    },
+    hide,
     isVisible(): boolean {
       return Boolean(panel && !panel.isDestroyed() && panel.isVisible())
     },
@@ -146,8 +165,9 @@ export function createCreditReminderWindow({ iconPath, rendererUrl }: Options) {
     },
     getWindow: () => panel,
     destroy(): void {
+      stopped = true
       visible = false
-      stopFollowingDisplays()
+      clearTimeout(eviction)
       if (panel && !panel.isDestroyed()) panel.destroy()
       panel = undefined
       ready = false

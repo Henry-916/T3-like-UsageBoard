@@ -62,29 +62,49 @@ describe('limit issue presentation', () => {
       message: '登录已过期，请在客户端重新登录后重试。', accountManagement: false
     })
     expect(limitIssueGuidance(missingCli, true)).toEqual({
-      message: '未装 agy CLI，无法读取该账号的 Antigravity 额度，请安装 agy CLI：',
+      message: '未检测到 agy CLI，安装后即可查看额度：',
       installUrl: agyCliInstallUrl,
       installReason: agyCliInstallReason,
       accountManagement: false
     })
     expect(limitIssueGuidance(missingCli, false)).toEqual({
-      message: '未装 agy CLI，无法读取该账号的 Antigravity 额度，请安装 agy CLI：',
+      message: '未检测到 agy CLI，安装后即可查看额度：',
       installUrl: agyCliInstallUrl,
       installReason: agyCliInstallReason,
       accountManagement: false
     })
+    expect(agyCliInstallReason.body).toBe('请先安装官方 agy CLI，安装后即可自动显示 Antigravity 额度。')
     expect(limitIssueGuidance(failed, false).message).toBe('无法读取额度，请稍后重试。')
     expect(limitIssueGuidance({ ...failed, cached: true }, false).message).toBe('刷新失败，当前显示缓存额度。')
   })
 
+  it('explains the unavailable quota with or without cached results, without claiming the sign-in expired', () => {
+    const unsupported: LimitAccountIssue = {
+      id: 'agy-3', provider: 'antigravity', displayName: 'work@example.com', origin: 'manual',
+      reason: 'unsupported_auth_method', cached: true
+    }
+    const stale = limitIssueGuidance(unsupported, false)
+    expect(stale).toEqual({
+      message: '暂时无法刷新该账号额度，当前显示上次结果；请在「账号管理」重新登录。',
+      accountManagement: false
+    })
+    expect(stale.message).not.toMatch(/过期|失效/)
+    expect(stale.installUrl).toBeUndefined()
+    expect(stale.action).toBeUndefined()
+
+    const empty = limitIssueGuidance({ ...unsupported, cached: false }, false)
+    expect(empty.message).toBe('暂时无法读取该账号额度，请在「账号管理」重新登录。')
+    expect(empty.message).not.toMatch(/过期|失效/)
+  })
+
   it('offers a one-click StatusLine fix for Claude Code issues', () => {
     expect(limitIssueGuidance(unconfiguredClaude, true)).toEqual({
-      message: '未接入 StatusLine 监听，无法读取该账号的 Claude Code 额度。一键启用即可只读同步额度，原有 HUD 会保留。',
+      message: '尚未开启额度同步，开启后会在使用 Claude Code 时自动更新，不影响原有状态栏。',
       accountManagement: false,
       action: 'enableStatusLine'
     })
     expect(limitIssueGuidance(waitingClaude, true)).toEqual({
-      message: '已接入 StatusLine，在 Claude Code 发送消息后会自动同步额度。',
+      message: '已开启同步，在 Claude Code 里发一条消息后就会显示额度。',
       accountManagement: false,
       action: 'disableStatusLine'
     })
@@ -212,12 +232,12 @@ describe('LimitIssueGuide', () => {
 
   it('renders the CLI recovery guidance, install link, help icon and retry action', () => {
     const html = renderGuide(missingCli)
-    expect(html).toContain('未装 agy CLI，无法读取该账号的 Antigravity 额度，请安装 agy CLI：')
+    expect(html).toContain('未检测到 agy CLI，安装后即可查看额度：')
     expect(html).toContain(`<span>${agyCliInstallUrl}</span>`)
     expect(html).toContain(`aria-label="${agyCliInstallReason.title}"`)
     expect(html).toContain('>重试</button>')
     expect(html).not.toContain('账号管理')
-    expect(renderGuide(missingCli, { current: true })).toContain('未装 agy CLI，无法读取该账号的 Antigravity 额度，请安装 agy CLI：')
+    expect(renderGuide(missingCli, { current: true })).toContain('未检测到 agy CLI，安装后即可查看额度：')
   })
 
   it('spins the pill and popover warning icons and marks segments refreshing during retry', () => {
@@ -255,13 +275,13 @@ describe('LimitIssueGuide', () => {
 
   it('renders the StatusLine action instead of a pointless retry while waiting', () => {
     const unconfigured = renderGuide(unconfiguredClaude)
-    expect(unconfigured).toContain('未接入 StatusLine 监听')
-    expect(unconfigured).toContain('>启用监听</button>')
+    expect(unconfigured).toContain('尚未开启额度同步，开启后会在使用 Claude Code 时自动更新，不影响原有状态栏。')
+    expect(unconfigured).toContain('>开启同步</button>')
     expect(unconfigured).toContain('>重试</button>')
 
     const waiting = renderGuide(waitingClaude)
-    expect(waiting).toContain('已接入 StatusLine，在 Claude Code 发送消息后会自动同步额度。')
-    expect(waiting).toContain('>关闭监听</button>')
+    expect(waiting).toContain('已开启同步，在 Claude Code 里发一条消息后就会显示额度。')
+    expect(waiting).toContain('>关闭同步</button>')
     expect(waiting).not.toContain('>重试</button>')
   })
 })

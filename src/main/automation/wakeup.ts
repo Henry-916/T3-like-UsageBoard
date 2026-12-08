@@ -1,25 +1,32 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises'
+import { realpath } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
 import type { DiscoveredAccount } from '../../shared/types'
 import { antigravityFamilyKey } from '../../shared/usageLimits'
-import { antigravityTokenKey, type AntigravityTokenCache } from '../limits/antigravityTokenCache'
+import { antigravityTokenKey, type AntigravityTokenCache, type CachedAntigravityToken } from '../limits/antigravityTokenCache'
 import { cliToken } from '../accounts/antigravityToken'
+import {
+  agyAuthMethod, agyTokenExpiry, createAgyScratch, readAgyScratchToken, removeAgyScratch,
+  UnsupportedAgyAuthMethodError, type AgyScratch
+} from '../accounts/antigravityCli'
 import {
   serializeAntigravityCredential, trackAntigravityJob
 } from '../limits/probes/antigravity'
-import { isolatedCliEnvironment, pathWithin, record, resolveAgyCli, resolveCli } from '../limits/probes/cli'
+import { pathWithin, record, resolveAgyCli, resolveCli } from '../limits/probes/cli'
+import { codexExecArgs } from '../limits/probes/codexLaunch'
 import { readCodexOAuthSource, withCodexAuthSandbox, type UpdateCredential } from '../limits/probes/codexSandbox'
 import { killWindowsTree } from '../processTree'
 
 export type WakeupProvider = 'antigravity' | 'codex'
 
 /** Deliberately fixed, credential-free failure reasons. Never surface CLI output or tokens. */
+/** Explicit failure so an unknown/missing auth method is never reported as a missing credential. */
 export type WakeupFailureReason =
   | 'cli_missing'
   | 'credential_missing'
+  | 'unsupported_auth_method'
   | 'expired'
   | 'timeout'
   | 'cancelled'
@@ -62,10 +69,7 @@ const MAX_OUTPUT_BYTES = 1024 * 1024
 const PROTECTED_DIRECTORIES = ['.t3', '.codex', '.claude', '.gemini'] as const
 const processModelCache = new Map<string, string>()
 
-const CODEX_ARGS = [
-  'exec', '--ephemeral', '--skip-git-repo-check', '-s', 'read-only',
-  '-c', 'model_reasoning_effort="low"', 'hi'
-]
+const CODEX_ARGS = codexExecArgs(['-c', 'model_reasoning_effort="low"'])
 
 const AGY_FALLBACK_MODEL: Record<string, string> = {
   gemini: 'gemini-3.6-flash',
@@ -75,12 +79,6 @@ const AGY_FALLBACK_MODEL: Record<string, string> = {
 }
 
 class UnsafeWakeupPathError extends Error {}
-
-interface Sandbox {
-  root: string
-  cwd: string
-  secrets: string[]
-}
 
 interface ExecutorContext {
   account: DiscoveredAccount
@@ -161,12 +159,8 @@ export function createWakeupExecutor(deps: WakeupExecutorDeps): WakeupExecutor {
   }
 }
 
-function agyEnvironment(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: '1' }
-  for (const key of Object.keys(env)) {
-    if (/^(?:GEMINI_API_KEY|GOOGLE_API_KEY)$/i.test(key)) delete env[key]
-  }
-  return env
+function agyWakeupArgs(model: string): string[] {
+  return ['-p', 'hi', '--model', model, '--effort', 'low', '--disable-slash-commands', '--print-timeout', '30s']
 }
 
 async function runAntigravity(request: WakeupRequest, context: ExecutorContext): Promise<WakeupResult> {
@@ -182,33 +176,35 @@ async function runAntigravity(request: WakeupRequest, context: ExecutorContext):
 }
 
 /**
- * Active Antigravity login (SPEC 017): native host environment, no credential sandbox and no
- * CredMan access, so the official CLI refreshes and stores the live login entirely on its own.
+ * Active Antigravity login (SPEC 017): native auth in an isolated profile (SPEC 019 §2.1.1), no
+ * credential file and no forced file storage, so the official CLI refreshes and stores the live
+ * session credential entirely on its own.
  */
 async function runActiveAntigravity(
   request: WakeupRequest, executable: string, context: ExecutorContext
 ): Promise<WakeupResult> {
-  const sandbox = await createSandbox(context)
+  let scratch: AgyScratch | undefined
   let result: WakeupResult = { ok: false, reason: 'failed' }
   try {
-    const env = agyEnvironment()
+    scratch = await createAgyScratch({ mode: 'native', tempRoot: context.tempRoot })
     const family = antigravityFamilyKey(request.windowId ?? '')
-    const model = await selectAgyModel(family, executable, sandbox.cwd, env, context)
+    const model = await selectAgyModel(family, executable, scratch.cwd, scratch.env, context)
     if (model === undefined) {
       result = abortOutcome(context) ?? { ok: false, reason: 'timeout' }
     } else if (context.remaining() <= 0) {
       result = abortOutcome(context) ?? { ok: false, reason: 'timeout' }
     } else {
       result = commandOutcome(await runCommand(executable, agyWakeupArgs(model), {
-        cwd: sandbox.cwd,
-        env,
+        cwd: scratch.cwd,
+        env: scratch.env,
         timeoutMs: context.remaining(),
-        capture: false
+        capture: false,
+        awaitReapOnAbort: true
       }, context))
     }
   } finally {
     // Never report success if directory cleanup could not be completed.
-    if (!await removeSandbox(sandbox)) result = { ok: false, reason: 'failed' }
+    if (!scratch || !await removeAgyScratch(scratch)) result = { ok: false, reason: 'failed' }
   }
   return result
 }
@@ -216,7 +212,7 @@ async function runActiveAntigravity(
 interface InactiveAntigravityCredential {
   original: cliTokenShape
   path: string
-  cacheKey?: string
+  cacheKey: string
   sourceRefreshToken?: string
 }
 
@@ -230,8 +226,18 @@ type cliTokenShape = ReturnType<typeof cliToken.parse>
 async function runInactiveAntigravity(
   request: WakeupRequest, executable: string, context: ExecutorContext
 ): Promise<WakeupResult> {
-  const credential = await resolveInactiveAntigravityCredential(context)
+  let credential: InactiveAntigravityCredential | undefined
+  try {
+    credential = await resolveInactiveAntigravityCredential(context)
+  } catch (error) {
+    if (error instanceof UnsupportedAgyAuthMethodError) {
+      return { ok: false, reason: 'unsupported_auth_method' }
+    }
+    return abortOutcome(context) ?? { ok: false, reason: 'failed' }
+  }
   if (!credential) return { ok: false, reason: 'credential_missing' }
+  // Same stable key as the probe: an access-only seed that rotates into its first refresh token
+  // is still persisted and reused.
   const serialKey = await antigravityTokenKey(
     credential.path, credential.sourceRefreshToken ?? credential.original.token.access_token
   )
@@ -249,64 +255,56 @@ async function runAntigravitySandbox(
   credential: InactiveAntigravityCredential
 ): Promise<WakeupResult> {
   const { original } = credential
-  const authMethod = original.auth_method === 'oauth-business' ? 'oauth-business' : 'oauth-personal'
   let token = original.token
-  if (credential.cacheKey && context.tokenCache) {
+  if (context.tokenCache) {
     const cached = await context.tokenCache.getEntry(credential.cacheKey)
-    const rotated = cached?.refreshToken !== undefined && cached.refreshToken !== credential.sourceRefreshToken
-    // A rotation that landed after this credential was read is still the newest usable token.
-    if (cached && (rotated || laterExpiry(cached.expiry, token.expiry))) {
+    if (cached && cachedIsNewest(cached, credential.sourceRefreshToken, token.expiry)) {
       token = {
         ...token,
         access_token: cached.accessToken,
         ...(cached.refreshToken ?? credential.sourceRefreshToken
           ? { refresh_token: cached.refreshToken ?? credential.sourceRefreshToken }
           : {}),
-        expiry: cached.expiry
+        ...(cached.expiry ? { expiry: cached.expiry } : {})
       }
     }
   }
   if (context.remaining() <= 0) return abortOutcome(context) ?? { ok: false, reason: 'timeout' }
 
-  let sandbox: Sandbox | undefined
-  let tokenPath: string | undefined
+  let scratch: AgyScratch | undefined
   let result: WakeupResult = { ok: false, reason: 'failed' }
   try {
-    sandbox = await createSandbox(context)
-    const app = join(sandbox.root, 'antigravity-acp')
-    await writeSecret(sandbox, join(app, 'settings.json'), `${JSON.stringify({ auth: { type: authMethod } })}\n`)
-    tokenPath = join(app, 'antigravity-oauth-token')
-    await writeSecret(sandbox, tokenPath, JSON.stringify({ ...original, token }))
-    const env = isolatedCliEnvironment('GEMINI_HOME', sandbox.root, {
-      AGY_ACP_FORCE_FILE_STORAGE: '1',
-      AGY_CLI_DISABLE_AUTO_UPDATE: '1',
-      SSH_CONNECTION: '127.0.0.1 0 127.0.0.1 0'
+    // File auth: the standard CLI token path, never the login flow's `antigravity-acp` directory.
+    scratch = await createAgyScratch({
+      mode: 'file', credential: { ...original, token }, tempRoot: context.tempRoot
     })
     const family = antigravityFamilyKey(request.windowId ?? '')
-    const model = await selectAgyModel(family, executable, sandbox.cwd, env, context)
+    const model = await selectAgyModel(family, executable, scratch.cwd, scratch.env, context)
     if (model === undefined) {
       result = abortOutcome(context) ?? { ok: false, reason: 'timeout' }
     } else if (context.remaining() <= 0) {
       result = abortOutcome(context) ?? { ok: false, reason: 'timeout' }
     } else {
       result = commandOutcome(await runCommand(executable, agyWakeupArgs(model), {
-        cwd: sandbox.cwd,
-        env,
+        cwd: scratch.cwd,
+        env: scratch.env,
         timeoutMs: context.remaining(),
-        capture: false
+        capture: false,
+        awaitReapOnAbort: true
       }, context))
     }
   } finally {
-    // Persist a rotation before cleanup: it stays useful for a later switch even after abort.
-    if (tokenPath) await writeBackAntigravityToken(tokenPath, token, credential, context)
-    // Remove the secret first, then reject success if the directory could not be deleted.
-    if (!sandbox || !await removeSandbox(sandbox)) result = { ok: false, reason: 'failed' }
+    // A cache persistence error must never skip the secret unlink or the scratch removal.
+    try {
+      if (scratch && context.tokenCache) {
+        await writeBackAntigravityToken(scratch, token, credential, context).catch(() => undefined)
+      }
+    } finally {
+      // Remove the secret first, then reject success if the directory could not be deleted.
+      if (!scratch || !await removeAgyScratch(scratch)) result = { ok: false, reason: 'failed' }
+    }
   }
   return result
-}
-
-function agyWakeupArgs(model: string): string[] {
-  return ['-p', 'hi', '--model', model, '--effort', 'low', '--disable-slash-commands', '--print-timeout', '30s']
 }
 
 async function runCodex(context: ExecutorContext): Promise<WakeupResult> {
@@ -361,54 +359,64 @@ async function resolveInactiveAntigravityCredential(
     const parsed = cliToken.safeParse(decodeCredential(value))
     if (!parsed.success) return undefined
     const original = parsed.data
-    const storedMethod = original.auth_method === 'consumer' ? 'oauth-personal' : original.auth_method
-    if (storedMethod != null && storedMethod !== 'oauth-personal' && storedMethod !== 'oauth-business') return undefined
+    // Unknown or missing auth methods are refused rather than guessed (SPEC 019 §2.1.1); the
+    // error carries an explicit reason instead of looking like a missing credential.
+    agyAuthMethod(original.auth_method)
     const sourceRefreshToken = original.token.refresh_token
-    const cacheKey = sourceRefreshToken
-      ? await antigravityTokenKey(path, sourceRefreshToken)
-      : undefined
+    // Stable key even for an access-only seed: its first refresh token must still be cached.
+    const cacheKey = await antigravityTokenKey(
+      path, sourceRefreshToken ?? original.token.access_token
+    )
     return {
       original,
       path,
-      ...(cacheKey ? { cacheKey } : {}),
+      cacheKey,
       ...(sourceRefreshToken ? { sourceRefreshToken } : {})
     }
   }
 }
 
-const laterExpiry = (cachedExpiry: string, current: string | undefined): boolean => {
-  const cachedAt = Date.parse(cachedExpiry)
+/**
+ * A cached entry without an expiry is accepted when it carries a refresh token, and a rotation
+ * that landed after this credential was read is still the newest usable token.
+ */
+const cachedIsNewest = (
+  cached: CachedAntigravityToken, sourceRefreshToken: string | undefined, currentExpiry: string | undefined
+): boolean => {
+  if (cached.refreshToken !== undefined && cached.refreshToken !== sourceRefreshToken) return true
+  if (cached.refreshToken !== undefined && cached.expiry === undefined) return true
+  return laterExpiry(cached.expiry, currentExpiry)
+}
+
+const laterExpiry = (cachedExpiry: string | undefined, current: string | undefined): boolean => {
+  const cachedAt = Date.parse(cachedExpiry ?? '')
   const currentAt = Date.parse(current ?? '')
   return Number.isFinite(cachedAt) && (!Number.isFinite(currentAt) || cachedAt > currentAt)
 }
 
 /** Mirror `probes/antigravity.ts` `writeBackToken`: merge a sandbox rotation into the shared cache. */
 async function writeBackAntigravityToken(
-  tokenPath: string,
+  scratch: AgyScratch,
   written: cliTokenShape['token'],
   credential: InactiveAntigravityCredential,
   context: ExecutorContext
 ): Promise<void> {
-  if (!credential.cacheKey || !context.tokenCache) return
-  const raw = await readFile(tokenPath, 'utf8').catch(() => undefined)
-  if (raw === undefined) return
-  let parsed: unknown
-  try { parsed = JSON.parse(raw) } catch { return }
-  const next = cliToken.safeParse(parsed)
-  if (!next.success) return
-  const token = next.data.token
+  if (!context.tokenCache) return
+  const token = await readAgyScratchToken(scratch)
+  if (!token) return
   const changed = token.access_token !== written.access_token
     || (token.refresh_token ?? undefined) !== (written.refresh_token ?? undefined)
     || (token.expiry ?? undefined) !== (written.expiry ?? undefined)
   if (!changed) return
-  const expiry = token.expiry ?? written.expiry
-  if (!expiry || !Number.isFinite(Date.parse(expiry))) return
+  // A malformed new expiry is omitted (or replaced by a valid seed expiry); it never discards
+  // usable access/refresh material.
+  const expiry = agyTokenExpiry(token.expiry, written.expiry)
   await context.tokenCache.set(credential.cacheKey, {
     accessToken: token.access_token,
     ...(token.refresh_token ?? written.refresh_token ?? credential.sourceRefreshToken
       ? { refreshToken: token.refresh_token ?? written.refresh_token ?? credential.sourceRefreshToken }
       : {}),
-    expiry,
+    ...(expiry ? { expiry } : {}),
     updatedAt: context.now()
   }).catch(() => undefined)
 }
@@ -435,7 +443,8 @@ async function selectAgyModel(
       cwd,
       env,
       timeoutMs: remaining,
-      capture: true
+      capture: true,
+      awaitReapOnAbort: true
     }, context)
     if (listing.kind === 'ok') {
       const model = pickModel(parseModels(listing.stdout), family)
@@ -508,7 +517,7 @@ function scoreModel(model: string, family: string): number {
 
 async function runCommand(
   executable: string, args: string[],
-  options: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number; capture: boolean },
+  options: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number; capture: boolean; awaitReapOnAbort?: boolean },
   context: ExecutorContext
 ): Promise<CommandResult> {
   if (!isAbsolute(executable)) return { kind: 'failed' }
@@ -561,7 +570,13 @@ async function runCommand(
     const terminateWith = (kind: 'timeout' | 'aborted' | 'failed'): void => {
       if (settled || terminal) return
       terminal = kind
-      void stop().finally(() => finish({ kind }))
+      // The Agy observer starts before terminate(): a synchronous exit/close must not be missed,
+      // and every Agy kill path (timeout, quit, captured-output overflow) waits for it.
+      const reaped = options.awaitReapOnAbort ? waitForExit(child) : undefined
+      void stop().finally(async () => {
+        if (reaped) await reaped
+        finish({ kind })
+      })
     }
     // The global controller (internal 30s deadline) and an external quit signal both land here.
     const abort = (): void => terminateWith(context.externalSignal?.aborted ? 'aborted' : 'timeout')
@@ -591,6 +606,33 @@ async function runCommand(
   })
 }
 
+/**
+ * Waits for a terminated child's confirmed exit. It never releases on a timer: the Agy sandbox
+ * unlinks its token right afterwards, so an unconfirmed PID must keep the slot and the secret.
+ */
+function waitForExit(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve()
+  return new Promise(resolve => {
+    let done = false
+    const finish = (): void => {
+      if (done) return
+      done = true
+      child.off('exit', onExit)
+      child.off('close', finish)
+      resolve()
+    }
+    const onExit = (): void => {
+      // The CLI exited; release its pipes so a wedged descendant cannot keep them open.
+      child.stdout?.destroy()
+      child.stderr?.destroy()
+      finish()
+    }
+    child.once('exit', onExit)
+    child.once('close', finish)
+    if (child.exitCode !== null || child.signalCode !== null) finish()
+  })
+}
+
 async function terminateProcess(child: ChildProcess): Promise<void> {
   if (process.platform === 'win32' && child.pid) {
     await killWindowsTree(child.pid, () => child.exitCode === null && child.signalCode === null)
@@ -605,71 +647,6 @@ async function terminateProcess(child: ChildProcess): Promise<void> {
     } catch { /* fall back to the direct child */ }
   }
   child.kill('SIGKILL')
-}
-
-async function createSandbox(context: ExecutorContext): Promise<Sandbox> {
-  await assertSafeRoot(context.tempRoot, context.home)
-  let root: string | undefined
-  try {
-    root = await mkdtemp(join(context.tempRoot, 'usage-wakeup-'))
-    const actual = await realpath(root)
-    await assertSafeRoot(actual, context.home)
-    const actualBase = await realpath(context.tempRoot)
-    if (!pathWithin(actualBase, actual)) throw new UnsafeWakeupPathError()
-    const cwd = join(actual, 'empty-cwd')
-    assertInside(actual, cwd)
-    await mkdir(cwd, { recursive: true, mode: 0o700 })
-    return { root: actual, cwd, secrets: [] }
-  } catch (error) {
-    if (root) await removeSandbox({ root, cwd: root, secrets: [] })
-    throw error
-  }
-}
-
-async function writeSecret(sandbox: Sandbox, path: string, data: string): Promise<void> {
-  assertInside(sandbox.root, path)
-  const parent = dirname(path)
-  if (!pathWithin(sandbox.root, parent) || hasProtectedSegment(parent)) throw new UnsafeWakeupPathError()
-  await mkdir(parent, { recursive: true, mode: 0o700 })
-  // Register before the exclusive create so a partial write is still scrubbed on failure.
-  sandbox.secrets.push(path)
-  await writeFile(path, data, { flag: 'wx', mode: 0o600 })
-}
-
-async function removeSandbox(sandbox: Sandbox): Promise<boolean> {
-  for (const secret of sandbox.secrets) {
-    if (!pathWithin(sandbox.root, secret)) continue
-    await unlinkSecret(secret)
-  }
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      await rm(sandbox.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
-      return true
-    } catch {
-      if (attempt < 2) await delay(100)
-    }
-  }
-  return false
-}
-
-async function unlinkSecret(path: string): Promise<boolean> {
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    try {
-      await unlink(path)
-      return true
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true
-      if (attempt < 4) await delay(100)
-    }
-  }
-  return false
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise(resolvePromise => {
-    const timer = setTimeout(resolvePromise, ms)
-    timer.unref()
-  })
 }
 
 async function assertSafeRoot(candidate: string, home: string): Promise<void> {
@@ -759,12 +736,6 @@ async function resolvePhysicalPath(path: string): Promise<string | undefined> {
       if (parent === current) return undefined
       current = parent
     }
-  }
-}
-
-function assertInside(root: string, path: string): void {
-  if (!pathWithin(root, path) || samePath(root, path) || hasProtectedSegment(path)) {
-    throw new UnsafeWakeupPathError()
   }
 }
 

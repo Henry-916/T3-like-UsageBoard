@@ -8,7 +8,7 @@ const handle = vi.hoisted(() => vi.fn())
 vi.mock('electron', () => ({ ipcMain: { handle }, clipboard: {} }))
 
 function windowFixture() {
-  const webContents = { mainFrame: {} }
+  const webContents = { mainFrame: {}, isDestroyed: () => false }
   return {
     window: { webContents, isDestroyed: () => false } as BrowserWindow,
     event: { sender: webContents, senderFrame: webContents.mainFrame } as IpcMainInvokeEvent,

@@ -1,7 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import { usageChannels } from '../shared/ipc'
 import type { UsageApi } from '../shared/ipc'
-import type { AccountLoginState, ClaudeStatusLineStatus, LimitsRefreshOptions, LimitsReport } from '../shared/limitsTypes'
+import type { AccountLoginState, AccountsReport, ClaudeStatusLineStatus, LimitsRefreshOptions, LimitsReport } from '../shared/limitsTypes'
 import type { UpdateState } from '../shared/updateTypes'
 import type { UiPreferences, AppPreferencesPatch, AppPreferencesSnapshot } from '../shared/types'
 import type { AutomationSnapshot } from '../shared/automationTypes'
@@ -16,6 +16,8 @@ const usageApi: UsageApi = {
     return () => ipcRenderer.removeListener(usageChannels.maximizedChanged, handler)
   },
   hide: () => ipcRenderer.invoke(usageChannels.hide),
+  setMainSafeToEvict: safe => ipcRenderer.invoke(usageChannels.mainSafeToEvict, safe),
+  reportMainLoadFailure: () => ipcRenderer.invoke(usageChannels.mainLoadFailure),
   getSummary: (query, refresh, refreshProvider) =>
     ipcRenderer.invoke(usageChannels.summary, query, refresh, refreshProvider),
   getPricingSettings: () => ipcRenderer.invoke(usageChannels.pricingSettings),
@@ -25,6 +27,11 @@ const usageApi: UsageApi = {
   refreshLimits: (options?: LimitsRefreshOptions) => ipcRenderer.invoke(usageChannels.refreshLimits, options),
   consumeResetCredit: accountId => ipcRenderer.invoke(usageChannels.consumeResetCredit, accountId),
   getAccounts: () => ipcRenderer.invoke(usageChannels.accounts),
+  onAccountsUpdated(listener) {
+    const handler = (_event: unknown, report: AccountsReport) => listener(report)
+    ipcRenderer.on(usageChannels.accountsUpdated, handler)
+    return () => ipcRenderer.removeListener(usageChannels.accountsUpdated, handler)
+  },
   addManualAccount: input => ipcRenderer.invoke(usageChannels.addAccount, input),
   switchAccount: id => ipcRenderer.invoke(usageChannels.switchAccount, id),
   updateAccount: (id, changes) => ipcRenderer.invoke(usageChannels.updateAccount, id, changes),

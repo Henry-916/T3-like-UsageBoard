@@ -15,7 +15,7 @@ export interface LimitWindow {
 }
 
 export type LimitFailureReason =
-  | 'expired' | 'cli_missing' | 'failed' | 'statusline_unconfigured' | 'statusline_waiting'
+  | 'expired' | 'cli_missing' | 'failed' | 'unsupported_auth_method' | 'statusline_unconfigured' | 'statusline_waiting'
 
 export type LimitsProbeResult = {
   kind: 'ok'

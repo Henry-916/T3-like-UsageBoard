@@ -7,8 +7,13 @@ import { createLimitsCache } from './limitsCache'
 import { waitForAntigravityRenewals } from './probes/antigravity'
 
 type Probe = (account: DiscoveredAccount, context: LimitsProbeContext) => Promise<LimitsProbeResult>
+/** Mirrors `accounts.listInternal` discovery options (SPEC 019 §2.2.2). */
+export interface LimitsDiscoveryOptions {
+  credentialScope?: object
+  freshCredential?: boolean
+}
 interface Options {
-  discover: () => Promise<DiscoveredAccount[]>
+  discover: (options?: LimitsDiscoveryOptions) => Promise<DiscoveredAccount[]>
   probes: Record<UsageProviderKind, Probe>
   readCredential: LimitsProbeContext['readCredential']
   getManualApiKey: (account: DiscoveredAccount) => Promise<string | undefined>
@@ -22,6 +27,8 @@ interface Options {
   consumeCodexCredit?: (account: DiscoveredAccount, context: LimitsProbeContext, creditId?: string, exact?: boolean) => Promise<ConsumeResetCreditOutcome>
   resetRecheckDelaysMs?: readonly number[]
   progressThrottleMs?: number
+  /** Maximum concurrent `agy` CLI probe processes; active accounts are scheduled first. */
+  antigravityConcurrency?: number
   /** Compare-and-swap write-back for sandbox-rotated provider credentials (SPEC 018 §2.1.1). */
   updateCredential?: LimitsProbeContext['updateCredential']
 }
@@ -45,11 +52,95 @@ async function deadline<T>(signal: AbortSignal, run: () => Promise<T>): Promise<
   })
 }
 
+export interface ProbeLimiter {
+  run<T>(task: () => Promise<T>, options?: { signal?: AbortSignal; priority?: boolean }): Promise<T>
+  active(): number
+  queued(): number
+}
+
+/**
+ * Bounded probe scheduler (SPEC 019 §2.2.3). At most `max` CLI processes run at once; higher
+ * priority (the active Antigravity account) jumps ahead of waiting work. A queued task is
+ * dropped as soon as its signal aborts, so a superseded refresh never occupies a slot.
+ */
+export function createProbeLimiter(max: number): ProbeLimiter {
+  const limit = Math.max(1, Math.floor(max))
+  interface Waiting {
+    priority: boolean
+    signal?: AbortSignal
+    start: () => void
+    fail: (reason: unknown) => void
+    abort: () => void
+  }
+  let running = 0
+  let scheduled = false
+  const queue: Waiting[] = []
+
+  function pump(): void {
+    while (running < limit && queue.length) {
+      const index = queue.findIndex(entry => entry.priority)
+      const [entry] = queue.splice(index === -1 ? 0 : index, 1)
+      if (entry.signal) entry.signal.removeEventListener('abort', entry.abort)
+      if (entry.signal?.aborted) {
+        entry.fail(entry.signal.reason)
+        continue
+      }
+      running += 1
+      entry.start()
+    }
+  }
+
+  /**
+   * Admission is batched on a microtask: every probe a refresh enqueues in one tick is visible
+   * together, so the active account wins a free slot instead of losing to discovery order.
+   */
+  function schedule(): void {
+    if (scheduled) return
+    scheduled = true
+    void Promise.resolve().then(() => { scheduled = false; pump() })
+  }
+
+  return {
+    run(task, options = {}) {
+      const { signal, priority = false } = options
+      return new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(signal.reason)
+          return
+        }
+        const entry: Waiting = {
+          priority,
+          ...(signal ? { signal } : {}),
+          start: () => {
+            // A synchronous throw must still release the slot.
+            Promise.resolve().then(task).then(resolve, reject).finally(() => {
+              running -= 1
+              schedule()
+            })
+          },
+          fail: reject,
+          abort: () => {
+            const index = queue.indexOf(entry)
+            if (index === -1) return
+            queue.splice(index, 1)
+            reject(signal?.reason)
+          }
+        }
+        signal?.addEventListener('abort', entry.abort, { once: true })
+        queue.push(entry)
+        schedule()
+      })
+    },
+    active: () => running,
+    queued: () => queue.length
+  }
+}
+
 export function createLimitsService({
   discover, probes, readCredential, getManualApiKey, recordIdentity, onUpdate,
   fetch = globalThis.fetch, now = Date.now, timeoutMs = 60_000, intervalMs = 300_000, userData,
   consumeCodexCredit, resetRecheckDelaysMs = [0, 1000, 2000, 4000], progressThrottleMs = 120,
-  updateCredential
+  antigravityConcurrency = 2, updateCredential
 }: Options) {
   const readings = new Map<string, Reading>()
   const issues = new Map<string, LimitAccountIssue>()
@@ -75,6 +166,8 @@ export function createLimitsService({
   let claudeSnapshots: Promise<LimitsReport> | undefined
   let automationTail: Promise<unknown> = Promise.resolve()
   const manualRedemptions = new Set<Promise<ConsumeResetCreditResult>>()
+  // One shared scheduler: a superseding refresh queues behind the slots the old one still holds.
+  const agyLimiter = createProbeLimiter(antigravityConcurrency)
 
   function publish(refreshing: boolean, checkedAt = report.checkedAt, source: Snapshot = { readings, issues }): LimitsReport {
     const groups = new Map<string, Reading>()
@@ -203,7 +296,9 @@ export function createLimitsService({
       progressTimer.unref()
     }
     try {
-      const accounts = (await discover()).filter(account => account.enabled)
+      // One snapshot scope for this cycle: the reconciliation pass reuses the first CredMan read.
+      const discovery: LimitsDiscoveryOptions = { credentialScope: {} }
+      const accounts = (await discover(discovery)).filter(account => account.enabled)
       const activeIds = new Set(accounts.map(account => account.id))
       signal.throwIfAborted()
       let pruned = false
@@ -247,7 +342,13 @@ export function createLimitsService({
         const timeout = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
         let result: LimitsProbeResult
         try {
-          result = await deadline(timeout, () => runProbe(account, timeout))
+          result = account.provider === 'antigravity'
+            // Bounded `agy` concurrency; the live account goes first when slots are contended.
+            ? await deadline(timeout, () => agyLimiter.run(() => runProbe(account, timeout), {
+                signal: timeout,
+                priority: account.current === true || account.currentCredential !== undefined
+              }))
+            : await deadline(timeout, () => runProbe(account, timeout))
         } catch {
           result = { kind: 'failed' }
         }
@@ -267,7 +368,7 @@ export function createLimitsService({
         && !skipsInactiveAntigravity(account))) {
         await Promise.all(results.filter(({ account, result }) => result !== null && !account.email && result.kind !== 'ok')
           .map(({ account }) => recordIdentity(account)))
-        reconciled = new Map((await discover()).filter(account => account.enabled).map(account => [account.id, account]))
+        reconciled = new Map((await discover(discovery)).filter(account => account.enabled).map(account => [account.id, account]))
         signal.throwIfAborted()
       }
       const checkedAt = new Date(now()).toISOString()
@@ -345,7 +446,8 @@ export function createLimitsService({
   async function redeem(accountId: string, expectedCreditId?: string): Promise<ConsumeResetCreditResult> {
     await ready
     if (!consumeCodexCredit || lifetime.signal.aborted || switching) throw new Error('无法使用重置券，请重试。')
-    const account = (await discover()).find(item => item.id === accountId && item.enabled && item.provider === 'codex')
+    const account = (await discover())
+      .find(item => item.id === accountId && item.enabled && item.provider === 'codex')
     const before = readings.get(accountId)
     if (!account || !before || switching || lifetime.signal.aborted) throw new Error('此 Codex 账号不可用。')
     if (account.current && (!account.email || before.data.displayName !== account.displayName)) {

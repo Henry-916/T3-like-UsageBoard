@@ -36,6 +36,11 @@ export interface ClaudeStatusLineIpc {
   disable(accountId: string): Promise<ClaudeStatusLineStatus>
 }
 
+interface MainWindowIpc {
+  setSafeToEvict(window: BrowserWindow, safe: boolean): void
+  reportLoadFailure(window: BrowserWindow): void
+}
+
 export function registerIpc(
   getWindow: () => BrowserWindow | undefined,
   userData: string,
@@ -51,10 +56,11 @@ export function registerIpc(
   automation: AutomationIpc,
   appPreferences: AppPreferencesIpc,
   statusLine?: ClaudeStatusLineIpc,
-  pickAccountDirectory?: () => Promise<string | null>
+  pickAccountDirectory?: () => Promise<string | null>,
+  mainWindow?: MainWindowIpc
 ): void {
   function matches(event: IpcMainInvokeEvent, window: BrowserWindow | undefined): window is BrowserWindow {
-    return !!window && !window.isDestroyed() && event.sender === window.webContents
+    return !!window && !window.isDestroyed() && !window.webContents.isDestroyed() && event.sender === window.webContents
       && event.senderFrame === window.webContents.mainFrame
   }
   function ownWindow(event: IpcMainInvokeEvent): BrowserWindow {
@@ -120,6 +126,14 @@ export function registerIpc(
     return window.isMaximized() || window.isFullScreen()
   })
   ipcMain.handle(usageChannels.hide, (event) => ownWindow(event).close())
+  ipcMain.handle(usageChannels.mainSafeToEvict, (event, safe: unknown) => {
+    const window = ownWindow(event)
+    if (typeof safe === 'boolean') mainWindow?.setSafeToEvict(window, safe)
+  })
+  ipcMain.handle(usageChannels.mainLoadFailure, event => {
+    const window = ownWindow(event)
+    mainWindow?.reportLoadFailure(window)
+  })
   ipcMain.handle(usageChannels.summary, (event, input: unknown, refresh: unknown, refreshProvider: unknown) => {
     ownWindow(event)
     const parsed = usageSummaryInputSchema.safeParse(input)

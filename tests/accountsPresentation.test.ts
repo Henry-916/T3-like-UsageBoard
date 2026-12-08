@@ -1,8 +1,9 @@
 import { createElement, type ComponentProps } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
+import { accountSwitchErrorMessage } from '../src/renderer/accountSwitchErrors'
 import {
-  AccountRow, SwitchAccountConfirmation, accountSwitchErrorMessage, settleAccountLeave
+  AccountRow, SwitchAccountConfirmation, settleAccountLeave
 } from '../src/renderer/components/AccountsDialog'
 import type { AccountLoginState, AccountView } from '../src/shared/limitsTypes'
 

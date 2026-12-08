@@ -1,13 +1,15 @@
 import { ArrowUpRight, LoaderCircle, RotateCw, Ticket } from 'lucide-react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent } from 'react'
 import type { UsageProviderKind } from '../../shared/types'
+import { accountSwitchErrorMessage } from '../accountSwitchErrors'
+import { useVisibleNow } from '../hooks/useVisibleNow'
 import { useLimitsData } from '../hooks/useLimitsData'
 import { limitTimeLeft } from '../limitsPresentation'
 import {
   trayCreditTooltip, trayGroups, trayPercentTooltip, trayQuotaTooltip, trayResetTime, trayResetTooltip, trayWindowLabel
 } from '../trayPresentation'
 import { providerInfo } from '../usagePresentation'
-import { accountSwitchErrorMessage } from './AccountsDialog'
+import { subscribeWindowHidden } from '../visibilityClock'
 import { ProviderMark } from './ProviderMark'
 import '../styles/tray-panel.css'
 
@@ -26,7 +28,7 @@ type Tooltip = {
 export function TrayPanel() {
   const { report, loading, refreshing, failed, refresh } = useLimitsData()
   const [hidden, setHidden] = useState<UsageProviderKind[] | null>(null)
-  const [now, setNow] = useState(Date.now)
+  const now = useVisibleNow()
   const [canScroll, setCanScroll] = useState(false)
   const [openFailed, setOpenFailed] = useState(false)
   const [tooltip, setTooltip] = useState<Tooltip | null>(null)
@@ -55,16 +57,6 @@ export function TrayPanel() {
     return () => { active = false; unsubscribe() }
   }, [])
 
-  useEffect(() => {
-    const updateTime = () => setNow(Date.now())
-    const interval = window.setInterval(updateTime, 15_000)
-    window.addEventListener('focus', updateTime)
-    return () => {
-      window.clearInterval(interval)
-      window.removeEventListener('focus', updateTime)
-    }
-  }, [])
-
   useEffect(() => window.usageApi.onTrayEscape(() => {
     if (switching !== null) return
     if (confirming) {
@@ -73,16 +65,14 @@ export function TrayPanel() {
     } else void window.usageApi.trayHide()
   }), [confirming, switching])
 
-  useEffect(() => {
-    function resetOnBlur() {
-      if (switching !== null) return
-      setConfirming(null)
-      setSwitchError('')
-      setTooltip(null)
-    }
-    window.addEventListener('blur', resetOnBlur)
-    return () => window.removeEventListener('blur', resetOnBlur)
-  }, [switching])
+  // A blur can be a passing focus flick: the panel is only really dismissed once
+  // the window itself becomes hidden, so confirmation and tooltips survive a flick.
+  useEffect(() => subscribeWindowHidden(document, () => {
+    if (switching !== null) return
+    setConfirming(null)
+    setSwitchError('')
+    setTooltip(null)
+  }), [switching])
 
   useLayoutEffect(() => {
     const listNode = list.current

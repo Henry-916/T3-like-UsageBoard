@@ -9,6 +9,8 @@ export const usageChannels = {
   isMaximized: 'usage:window-is-maximized',
   maximizedChanged: 'usage:window-maximized-changed',
   hide: 'usage:window-hide',
+  mainSafeToEvict: 'usage:window-safe-to-evict',
+  mainLoadFailure: 'usage:window-load-failure',
   refreshRequested: 'usage:refresh-requested',
   summary: 'usage:get-summary',
   pricingSettings: 'usage:get-pricing-settings',
@@ -19,6 +21,7 @@ export const usageChannels = {
   consumeResetCredit: 'usage:consume-reset-credit',
   limitsUpdated: 'usage:limits-updated',
   accounts: 'usage:get-accounts',
+  accountsUpdated: 'usage:accounts-updated',
   addAccount: 'usage:add-manual-account',
   switchAccount: 'usage:switch-account',
   updateAccount: 'usage:update-account',
@@ -67,6 +70,8 @@ export interface UsageApi {
   isMaximized(): Promise<boolean>
   onMaximizedChanged(listener: (maximized: boolean) => void): () => void
   hide(): Promise<void>
+  setMainSafeToEvict(safe: boolean): Promise<void>
+  reportMainLoadFailure(): Promise<void>
   getSummary(query: UsageSummaryInput, refresh?: boolean, refreshProvider?: UsageProviderKind): Promise<UsageSummary>
   getPricingSettings(): Promise<PricingSettings>
   getPricePresets(): Promise<PricePreset[]>
@@ -77,6 +82,7 @@ export interface UsageApi {
   consumeResetCredit(accountId: string): Promise<ConsumeResetCreditResult>
   onLimitsUpdated(listener: (report: LimitsReport) => void): () => void
   getAccounts(): Promise<AccountsReport>
+  onAccountsUpdated(listener: (report: AccountsReport) => void): () => void
   addManualAccount(input: AddManualAccount): Promise<AccountsReport | null>
   switchAccount(id: string): Promise<AccountsReport>
   updateAccount(id: string, changes: AccountChanges): Promise<AccountsReport>

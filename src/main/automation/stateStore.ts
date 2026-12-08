@@ -9,6 +9,8 @@ export const DEFAULT_TERMINAL_TTL_MS = 30 * 24 * 60 * 60 * 1000
 export interface WakeupCooldown {
   lastAttemptAt: number
   lastSuccessAt?: number
+  /** Timestamp of the last failed attempt; a new attempt cycle needs a full cooldown since it. */
+  lastFailureAt?: number
   consecutiveFailures: number
   nextAllowedAt: number
 }
@@ -82,9 +84,11 @@ function normalizeCooldown(raw: unknown): WakeupCooldown | undefined {
   if (lastAttemptAt === undefined || nextAllowedAt === undefined) return undefined
   const failures = finite(row.consecutiveFailures)
   const lastSuccessAt = finite(row.lastSuccessAt)
+  const lastFailureAt = finite(row.lastFailureAt)
   return {
     lastAttemptAt,
     ...(lastSuccessAt !== undefined ? { lastSuccessAt } : {}),
+    ...(lastFailureAt !== undefined ? { lastFailureAt } : {}),
     consecutiveFailures: failures === undefined ? 0 : Math.max(0, Math.trunc(failures)),
     nextAllowedAt
   }

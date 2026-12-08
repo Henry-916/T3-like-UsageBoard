@@ -22,7 +22,7 @@ vi.mock('node:fs/promises', async importActual => ({
   realpath: mocks.realpath, stat: mocks.stat
 }))
 
-const APP_SERVER = ['-c', 'cli_auth_credentials_store="file"', 'app-server']
+const APP_SERVER = ['-c', 'features.plugins=false', '-c', 'cli_auth_credentials_store="file"', 'app-server']
 const home = join(process.cwd(), 'fake-codex')
 const credentialPath = join(home, 'auth.json')
 const fakeCredential = { tokens: { access_token: 'fake-codex-token', account_id: 'fake-account' } }
@@ -166,7 +166,8 @@ describe('Codex usage probe', () => {
     expect(result.kind === 'ok' ? result.windows[0] : undefined)
       .toMatchObject({ id: 'primary', usedPercent: 32 })
     expect(ctx.readCredential).toHaveBeenCalled()
-    expect(mocks.spawn).toHaveBeenCalledWith(expect.any(String), ['app-server'],
+    // A keyring login keeps its own credential store: plugins off, no forced file store.
+    expect(mocks.spawn).toHaveBeenCalledWith(expect.any(String), ['-c', 'features.plugins=false', 'app-server'],
       expect.objectContaining({ env: expect.objectContaining({ CODEX_HOME: home }) }))
   })
 

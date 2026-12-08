@@ -18,7 +18,41 @@ setModelsDevFetcher((request: ModelsDevFetchRequest) => new Promise((resolve) =>
   port.postMessage({ kind: 'models-dev:fetch', requestId, url: request.url, etag: request.etag })
 }))
 
+/**
+ * A drained worker is about to be terminated, so a catalog answer the main
+ * process never sent must not keep a refresh (or the drain) waiting. Any later
+ * answer is dropped because its request id is no longer tracked.
+ */
+function abandonPendingFetches(): void {
+  for (const resolve of pendingFetches.values()) resolve(null)
+  pendingFetches.clear()
+}
+
 const service = createUsageService(workerData as UsageServiceOptions)
+
+/**
+ * Overlapping drain requests (a 5-minute retry that lands while the previous
+ * drain is still flushing) share one run: two `service.drain()` calls would
+ * duplicate the same disk writes and catalog flush. Every waiting request still
+ * gets its own ack once that single drain settles.
+ */
+let activeDrain: Promise<boolean> | undefined
+function drainSettled(): Promise<boolean> {
+  activeDrain ??= (async () => {
+    try {
+      // Persist everything first; the main process only terminates after this ack.
+      await service.drain()
+      abandonPendingFetches()
+      return true
+    } catch {
+      return false
+    } finally {
+      activeDrain = undefined
+    }
+  })()
+  return activeDrain
+}
+
 port.on('message', async (message: UsageWorkerRequest | UsageWorkerMessage | UsageWorkerFetchAnswer) => {
   if ('kind' in message && message.kind === 'models-dev:fetch') {
     const resolve = pendingFetches.get(message.requestId)
@@ -28,6 +62,11 @@ port.on('message', async (message: UsageWorkerRequest | UsageWorkerMessage | Usa
   }
   const request = message as UsageWorkerRequest
   let result: UsageWorkerMessage
+  if (request.type === 'drain') {
+    if (await drainSettled()) port.postMessage({ id: request.id, drained: true, generation: request.generation })
+    else port.postMessage({ id: request.id, error: 'Unable to drain usage scanner' })
+    return
+  }
   try {
     if (request.type === 'presets') {
       result = { id: request.id, presets: await service.getPricePresets() }

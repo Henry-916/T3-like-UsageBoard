@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs'
 import { Ticket, Zap } from 'lucide-react'
 import { createElement, isValidElement, type ReactElement, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
@@ -11,9 +10,6 @@ import {
   AutomationHistoryView, AutomationRedeemView, AutomationSettingsPage, AutomationWakeupView,
   type AutomationSettingsController
 } from '../src/renderer/components/AutomationSettings'
-import {
-  cancelExampleCredit, exampleAutomationFeed
-} from '../src/renderer/components/AutomationHistoryPreview'
 import { CreditReminderView } from '../src/renderer/components/CreditReminderPanel'
 import { ProviderMark } from '../src/renderer/components/ProviderMark'
 import {
@@ -479,56 +475,12 @@ describe('automation settings pages', () => {
     expect(renderPage('automation-wakeup', controller())).toContain('Antigravity')
     expect(renderPage('automation-redeem', controller())).toContain('Codex 自动重置')
     expect(renderPage('automation-history', controller())).toContain('暂无执行记录')
+    expect(renderPage('automation-history', controller())).not.toContain('预览示例')
 
     const failed = renderPage('automation-wakeup', controller({ settings: null, failed: true }))
     expect(failed).toContain('无法读取自动化设置')
     expect(failed).toContain('重试')
-  })
-})
-
-describe('automation history example preview (DEV only)', () => {
-  it('offers the toggle on the history page, including the failed snapshot state', () => {
-    expect(renderPage('automation-history', controller())).toContain('预览示例')
-    expect(renderPage('automation-history', controller({ settings: null, failed: true }))).toContain('预览示例')
-    expect(renderPage('automation-wakeup', controller())).not.toContain('预览示例')
-    expect(renderPage('automation-redeem', controller())).not.toContain('预览示例')
-  })
-
-  it('ships one pending credit and six runs covering every action and outcome', () => {
-    const feed = exampleAutomationFeed(Date.parse('2026-12-04T09:00:00.000Z'))
-
-    expect(feed.pending).toHaveLength(1)
-    expect(feed.history).toHaveLength(6)
-    expect(new Set(feed.history.map((entry) => entry.kind))).toEqual(
-      new Set(['wakeup', 'codex_credit_remind', 'codex_credit_redeem', 'codex_credit_cancel'])
-    )
-    expect(new Set(feed.history.map((entry) => entry.outcome))).toEqual(
-      new Set(['ok', 'skipped', 'cancelled', 'failed'])
-    )
-    for (const entry of [...feed.history, ...feed.pending]) expect(entry.displayName).toMatch(/@example\.com$/)
-  })
-
-  it('cancels an example credit locally without touching the original feed', () => {
-    const feed = exampleAutomationFeed(Date.parse('2026-12-04T09:00:00.000Z'))
-    const next = cancelExampleCredit(feed, feed.pending[0], Date.parse('2026-12-04T09:01:00.000Z'))
-
-    expect(next.pending).toEqual([])
-    expect(next.history).toHaveLength(7)
-    expect(next.history[0]).toMatchObject({
-      kind: 'codex_credit_cancel', outcome: 'cancelled', displayName: 'preview@example.com'
-    })
-    expect(feed.pending).toHaveLength(1)
-    expect(feed.history).toHaveLength(6)
-
-    // A second click on the same strip is a no-op rather than a duplicate row.
-    const repeated = cancelExampleCredit(next, feed.pending[0], Date.parse('2026-12-04T09:02:00.000Z'))
-    expect(repeated).toBe(next)
-    expect(repeated.history).toHaveLength(7)
-  })
-
-  it('keeps the preview module free of IPC, persistence and host writes', () => {
-    const source = readFileSync(new URL('../src/renderer/components/AutomationHistoryPreview.tsx', import.meta.url), 'utf8')
-    expect(source).not.toMatch(/usageApi|ipcRenderer|ipcMain|automation-state|writeFile/)
+    expect(failed).not.toContain('预览示例')
   })
 })
 
@@ -540,14 +492,14 @@ describe('credit reminder window', () => {
     ;(globalThis as any).__dirname = process.cwd()
   })
 
-  it('creates a sandboxed frameless card that shows without focus and never hides on blur', () => {
+  it('creates a sandboxed frameless card that shows without focus and never hides on blur', async () => {
     const controller = createCreditReminderWindow({ iconPath: 'icon.png', rendererUrl: 'http://localhost/' })
     controller.show()
     const window = mocks.windows.at(-1)!
 
     expect(window.options).toMatchObject({
       width: creditReminderWidth, frame: false, resizable: false, skipTaskbar: true, alwaysOnTop: true,
-      show: false, backgroundColor: '#111111', roundedCorners: true
+      show: false, paintWhenInitiallyHidden: false, backgroundColor: '#111111', roundedCorners: true
     })
     expect(window.options.webPreferences).toMatchObject({
       sandbox: true, contextIsolation: true, nodeIntegration: false
@@ -555,7 +507,7 @@ describe('credit reminder window', () => {
     expect(window.loadUrl).toBe('http://localhost/?view=reminder')
     expect(window.shownInactive).toBe(0)
 
-    window.fire('ready-to-show')
+    await Promise.resolve()
     expect(window.shownInactive).toBe(1)
     expect(window.handlers.has('blur')).toBe(false)
   })
@@ -570,11 +522,11 @@ describe('credit reminder window', () => {
     expect(window.loadFileArgs!.options).toEqual({ query: { view: 'reminder' } })
   })
 
-  it('anchors to the primary work area corner and follows the tray-style resize contract', () => {
+  it('anchors to the primary work area corner and follows the tray-style resize contract', async () => {
     const controller = createCreditReminderWindow({ iconPath: 'icon.png', rendererUrl: 'http://localhost/' })
     controller.show()
     const window = mocks.windows.at(-1)!
-    window.fire('ready-to-show')
+    await Promise.resolve()
 
     expect(window.bounds).toEqual({
       x: 1920 - creditReminderWidth - 12, y: 1040 - 236 - 12, width: creditReminderWidth, height: 236
@@ -594,11 +546,11 @@ describe('credit reminder window', () => {
     expect(window.bounds.y).toBe(1040 - creditReminderMaxHeight - 12)
   })
 
-  it('hides without destroying, reuses the renderer, and tears everything down on quit', () => {
+  it('hides without destroying immediately, reuses the renderer, and tears everything down on quit', async () => {
     const controller = createCreditReminderWindow({ iconPath: 'icon.png', rendererUrl: 'http://localhost/' })
     controller.show()
     const window = mocks.windows.at(-1)!
-    window.fire('ready-to-show')
+    await Promise.resolve()
 
     controller.hide()
     expect(window.hidden).toBe(1)

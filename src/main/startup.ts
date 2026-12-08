@@ -8,8 +8,3 @@ export interface StartupPreferences {
 export function resolveStartToTray(config: StartupPreferences): boolean {
   return config.preferences.startToTray ?? true
 }
-
-/** The panel only pops on ready-to-show when the user opted out of tray-only startup. */
-export function shouldShowOnReady(startToTray: boolean): boolean {
-  return !startToTray
-}

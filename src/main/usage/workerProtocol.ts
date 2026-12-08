@@ -12,6 +12,11 @@ export type UsageWorkerRequest = {
 } | {
   id: number
   type: 'warmup'
+} | {
+  id: number
+  type: 'drain'
+  /** Generation of the worker the main process wants to reclaim. */
+  generation: number
 }
 
 /** Main-process answer to a worker catalog request (electron.net.fetch bridge). */
@@ -40,6 +45,11 @@ export type UsageWorkerMessage = {
 } | {
   id: number
   warmed: true
+} | {
+  /** Nothing is left to persist, so the main process may terminate this worker. */
+  id: number
+  drained: true
+  generation: number
 } | {
   id: number
   error: string

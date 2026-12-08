@@ -95,12 +95,14 @@ interface SetupOptions {
   refresh?: (includeAccountIds?: string[]) => Promise<LimitsReport>
   wakeup?: (account: unknown, window: LimitWindow) => Promise<void>
   stateFile?: string
+  notify?: (notice: { title: string; body: string; tone: 'success' | 'failure' }) => void
 }
 
 async function setup(options: SetupOptions = {}) {
   const clock = createHarness()
   const dir = await stateDir()
   const wakeup = vi.fn(options.wakeup ?? (async () => undefined))
+  const notify = vi.fn(options.notify ?? (() => undefined))
   const refresh = vi.fn(options.refresh ?? (async () => latest))
   let latest = report([options.account ?? account()])
   let current = options.settings ?? settings()
@@ -118,7 +120,7 @@ async function setup(options: SetupOptions = {}) {
     publish: () => undefined,
     showReminder: () => undefined,
     dismissReminder: () => undefined,
-    notify: () => undefined
+    notify
   })
   services.push(service)
   await service.ready
@@ -127,6 +129,7 @@ async function setup(options: SetupOptions = {}) {
     dir,
     service,
     wakeup,
+    notify,
     refresh,
     setLatest(value: LimitsReport) { latest = value },
     getLatest: () => latest,
@@ -403,6 +406,146 @@ describe('wakeup transition state machine', () => {
     expect(wakeup).toHaveBeenCalledTimes(2)
   })
 
+  describe('wakeup failure summaries', () => {
+    const cases: { name: string; error: unknown; summary: string }[] = [
+      { name: 'an unsupported auth method', error: new Error('unsupported_auth_method'), summary: '账号登录方式暂不支持' },
+      { name: 'a timeout', error: new Error('timeout'), summary: '执行超时' },
+      { name: 'an expired login', error: new Error('expired'), summary: '登录已过期' },
+      { name: 'a raw executor message', error: new Error('fixture failure user@example.com'), summary: '自动发消息失败' },
+      // A thrown `undefined` must never look like a delivered message.
+      { name: 'a rejection with undefined', error: undefined, summary: '自动发消息失败' }
+    ]
+
+    it.each(cases)('stores only the whitelisted summary for $name', async ({ error, summary }) => {
+      const wakeup = vi.fn(async () => { throw error })
+      const harness = await setup({ wakeup })
+      harness.service.observe(report([account({ windows: [window({ usedPercent: 50 })] })]))
+      await harness.service.idle()
+
+      const reset = report([account({ windows: [window({ usedPercent: 0 })] }, T0 + 60_000)], {
+        checkedAt: new Date(T0 + 60_000).toISOString()
+      })
+      harness.clock.setNow(T0 + 60_000)
+      harness.setLatest(reset)
+      harness.service.observe(reset)
+      await harness.service.idle()
+
+      expect(wakeup).toHaveBeenCalledTimes(1)
+      expect(harness.service.getSnapshot().history[0]).toMatchObject({
+        kind: 'wakeup', outcome: 'failed', detail: summary
+      })
+      expect(harness.notify).toHaveBeenCalledWith({
+        title: '自动发消息失败',
+        body: `u***@example.com · ${summary}`,
+        tone: 'failure'
+      })
+    })
+  })
+
+  it('folds a dropped five-minute retry and the next transition failure into four hours', async () => {
+    const dir = await stateDir()
+    const stateFile = join(dir, 'automation-state.json')
+    const wakeup = vi.fn(async () => { throw new Error('failed') })
+    const harness = await setup({ stateFile, wakeup })
+    harness.service.observe(report([account({ windows: [window({ usedPercent: 50 })] })]))
+    await harness.service.idle()
+
+    const firstReset = report([account({ windows: [window({ usedPercent: 0 })] }, T0 + 60_000)], {
+      checkedAt: new Date(T0 + 60_000).toISOString()
+    })
+    harness.clock.setNow(T0 + 60_000)
+    harness.setLatest(firstReset)
+    harness.service.observe(firstReset)
+    await harness.service.idle()
+    expect(wakeup).toHaveBeenCalledTimes(1)
+
+    // The five-minute retry re-probes the account, finds the window consumed again and is dropped
+    // without a second attempt, so only the failure record remains.
+    const reconsumed = report([account({ windows: [window({ usedPercent: 50 })] }, T0 + 6 * 60_000)], {
+      checkedAt: new Date(T0 + 6 * 60_000).toISOString()
+    })
+    harness.setLatest(reconsumed)
+    await harness.clock.advance(5 * 60_000)
+    await harness.service.idle()
+    expect(wakeup).toHaveBeenCalledTimes(1)
+
+    const secondReset = report([account({ windows: [window({ usedPercent: 0 })] }, T0 + 7 * 60_000)], {
+      checkedAt: new Date(T0 + 7 * 60_000).toISOString()
+    })
+    harness.clock.setNow(T0 + 7 * 60_000)
+    harness.setLatest(secondReset)
+    harness.service.observe(secondReset)
+    await harness.service.idle()
+    // The second transition closes the same cycle instead of restarting the two-attempt budget.
+    expect(wakeup).toHaveBeenCalledTimes(2)
+
+    const stateAfterSecond = JSON.parse(await readFile(stateFile, 'utf8')) as {
+      wakeupCooldowns: Record<string, { consecutiveFailures: number; nextAllowedAt: number }>
+    }
+    const cooldownKey = Object.keys(stateAfterSecond.wakeupCooldowns)[0]
+    expect(stateAfterSecond.wakeupCooldowns[cooldownKey].consecutiveFailures).toBe(2)
+    expect(stateAfterSecond.wakeupCooldowns[cooldownKey].nextAllowedAt).toBe(T0 + 7 * 60_000 + 4 * 3_600_000)
+
+    await harness.clock.advance(15 * 60_000)
+    await harness.service.idle()
+    expect(wakeup).toHaveBeenCalledTimes(2)
+  })
+
+  it('starts a new two-attempt cycle only after a full four hours since the last failure', async () => {
+    const dir = await stateDir()
+    const stateFile = join(dir, 'automation-state.json')
+    const wakeup = vi.fn(async () => { throw new Error('failed') })
+    const harness = await setup({ stateFile, wakeup })
+    harness.service.observe(report([account({ windows: [window({ usedPercent: 50 })] })]))
+    await harness.service.idle()
+
+    const firstReset = report([account({ windows: [window({ usedPercent: 0 })] }, T0 + 60_000)], {
+      checkedAt: new Date(T0 + 60_000).toISOString()
+    })
+    harness.clock.setNow(T0 + 60_000)
+    harness.setLatest(firstReset)
+    harness.service.observe(firstReset)
+    await harness.service.idle()
+    expect(wakeup).toHaveBeenCalledTimes(1)
+
+    // The scheduled retry fails too, so the cycle ends at a four-hour cooldown.
+    await harness.clock.advance(5 * 60_000)
+    await harness.service.idle()
+    expect(wakeup).toHaveBeenCalledTimes(2)
+    const lockEnd = T0 + 60_000 + 5 * 60_000 + 4 * 3_600_000
+    const stateAfterCycle = JSON.parse(await readFile(stateFile, 'utf8')) as {
+      wakeupCooldowns: Record<string, { consecutiveFailures: number; nextAllowedAt: number }>
+    }
+    const cooldownKey = Object.keys(stateAfterCycle.wakeupCooldowns)[0]
+    expect(stateAfterCycle.wakeupCooldowns[cooldownKey].consecutiveFailures).toBe(2)
+    expect(stateAfterCycle.wakeupCooldowns[cooldownKey].nextAllowedAt).toBe(lockEnd)
+
+    const reconsumedAt = lockEnd + 60_000
+    const reconsumed = report([account({ windows: [window({ usedPercent: 50 })] }, reconsumedAt)], {
+      checkedAt: new Date(reconsumedAt).toISOString()
+    })
+    harness.clock.setNow(reconsumedAt)
+    harness.setLatest(reconsumed)
+    harness.service.observe(reconsumed)
+    await harness.service.idle()
+
+    const resetAt = lockEnd + 120_000
+    const nextReset = report([account({ windows: [window({ usedPercent: 0 })] }, resetAt)], {
+      checkedAt: new Date(resetAt).toISOString()
+    })
+    harness.clock.setNow(resetAt)
+    harness.setLatest(nextReset)
+    harness.service.observe(nextReset)
+    await harness.service.idle()
+    // The cooldown has fully elapsed: the transition gets a fresh budget and only fails once.
+    expect(wakeup).toHaveBeenCalledTimes(3)
+    const stateAfterNewCycle = JSON.parse(await readFile(stateFile, 'utf8')) as {
+      wakeupCooldowns: Record<string, { consecutiveFailures: number; nextAllowedAt: number }>
+    }
+    expect(stateAfterNewCycle.wakeupCooldowns[cooldownKey].consecutiveFailures).toBe(1)
+    expect(stateAfterNewCycle.wakeupCooldowns[cooldownKey].nextAllowedAt).toBe(resetAt + 5 * 60_000)
+  })
+
   it('arms a one-shot refresh at resetsAt + 15 seconds while usage remains', async () => {
     let refreshes = 0
     const harness = await setup({
@@ -454,7 +597,7 @@ describe('wakeup transition state machine', () => {
     expect(refreshes).toBe(1)
   })
 
-  it('does not revive a persisted retry after reboot and gives a new transition a fresh budget', async () => {
+  it('never revives a persisted retry after reboot and keeps the failure budget across a transition', async () => {
     const dir = await stateDir()
     const stateFile = join(dir, 'automation-state.json')
     const firstWakeup = vi.fn(async () => { throw new Error('failed') })
@@ -487,12 +630,20 @@ describe('wakeup transition state machine', () => {
     await second.service.idle()
     expect(secondWakeup).toHaveBeenCalledTimes(1)
 
+    // Eleven minutes after the failure is still the same cycle: the transition failure is the
+    // second one, so no five-minute retry is armed and the cooldown runs a full four hours.
     await second.clock.advance(5 * 60_000)
     await second.service.idle()
-    expect(secondWakeup).toHaveBeenCalledTimes(2)
+    expect(secondWakeup).toHaveBeenCalledTimes(1)
+    const state = JSON.parse(await readFile(stateFile, 'utf8')) as {
+      wakeupCooldowns: Record<string, { consecutiveFailures: number; nextAllowedAt: number }>
+    }
+    const cooldownKey = Object.keys(state.wakeupCooldowns)[0]
+    expect(state.wakeupCooldowns[cooldownKey].consecutiveFailures).toBe(2)
+    expect(state.wakeupCooldowns[cooldownKey].nextAllowedAt).toBe(T0 + 12 * 60_000 + 4 * 3_600_000)
 
     await second.clock.advance(15 * 60_000)
     await second.service.idle()
-    expect(secondWakeup).toHaveBeenCalledTimes(2)
+    expect(secondWakeup).toHaveBeenCalledTimes(1)
   })
 })

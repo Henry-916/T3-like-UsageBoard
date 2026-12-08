@@ -18,6 +18,9 @@ export function createTrayPanel({ iconPath, rendererUrl, showMain }: Options) {
   let requested = false
   let ready = false
   let lastBlurAt = -Infinity
+  let blurTimer: ReturnType<typeof setTimeout> | undefined
+  let eviction: ReturnType<typeof setTimeout> | undefined
+  let stopped = false
   // Switching writes credentials and restarts the provider app, which may steal focus.
   let switching = false
 
@@ -46,8 +49,16 @@ export function createTrayPanel({ iconPath, rendererUrl, showMain }: Options) {
   }
 
   function hide(): void {
+    clearTimeout(blurTimer)
     requested = false
-    if (panel?.isVisible()) panel.hide()
+    const window = panel
+    if (!window || window.isDestroyed()) return
+    if (window.isVisible()) window.hide()
+    if (eviction !== undefined) return
+    eviction = setTimeout(() => {
+      eviction = undefined
+      if (panel === window && !requested && !window.isDestroyed() && !window.isVisible()) window.destroy()
+    }, 30_000)
   }
 
   function show(): void {
@@ -69,6 +80,8 @@ export function createTrayPanel({ iconPath, rendererUrl, showMain }: Options) {
       skipTaskbar: true,
       alwaysOnTop: true,
       show: false,
+      // Keep document.visibilityState hidden even if toggled closed before the first show.
+      paintWhenInitiallyHidden: false,
       backgroundColor: '#111111',
       roundedCorners: true,
       webPreferences: {
@@ -84,21 +97,26 @@ export function createTrayPanel({ iconPath, rendererUrl, showMain }: Options) {
     screen.on('display-metrics-changed', applyBounds)
     screen.on('display-removed', applyBounds)
     window.on('blur', () => {
-      if (!switching && requested && window.isVisible()) {
+      if (switching || panel !== window || !requested || !window.isVisible()) return
+      clearTimeout(blurTimer)
+      blurTimer = setTimeout(() => {
+        if (switching || panel !== window || window.isDestroyed() || !window.isVisible() || window.isFocused()) return
         lastBlurAt = performance.now()
         hide()
-      }
+      }, 120)
     })
+    window.on('focus', () => { if (panel === window) clearTimeout(blurTimer) })
+    window.on('close', event => { event.preventDefault(); if (panel === window) hide() })
     window.on('closed', () => {
+      if (panel !== window) return
+      clearTimeout(blurTimer)
+      clearTimeout(eviction)
+      eviction = undefined
       screen.removeListener('display-metrics-changed', applyBounds)
       screen.removeListener('display-removed', applyBounds)
       panel = undefined
       ready = false
       requested = false
-    })
-    window.once('ready-to-show', () => {
-      ready = true
-      show()
     })
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
     window.webContents.on('will-frame-navigate', event => event.preventDefault())
@@ -111,13 +129,18 @@ export function createTrayPanel({ iconPath, rendererUrl, showMain }: Options) {
     const load = rendererUrl
       ? window.loadURL(new URL('#tray', rendererUrl).href)
       : window.loadFile(join(__dirname, '../renderer/index.html'), { hash: 'tray' })
-    void load.catch(() => {
+    void load.then(() => {
+      if (stopped || panel !== window || window.isDestroyed()) return
+      ready = true
+      show()
+    }, () => {
       if (!window.isDestroyed()) window.destroy()
     })
   }
 
   return {
     toggle(bounds: Rectangle): void {
+      if (stopped) return
       if (requested) {
         hide()
         return
@@ -127,10 +150,19 @@ export function createTrayPanel({ iconPath, rendererUrl, showMain }: Options) {
       anchor = bounds
       fallbackPoint = screen.getCursorScreenPoint()
       requested = true
+      clearTimeout(eviction)
+      eviction = undefined
       if (panel) show()
       else createWindow()
     },
     hide,
+    destroy(): void {
+      stopped = true
+      requested = false
+      clearTimeout(blurTimer)
+      clearTimeout(eviction)
+      if (panel && !panel.isDestroyed()) panel.destroy()
+    },
     openMain(): void {
       hide()
       showMain()

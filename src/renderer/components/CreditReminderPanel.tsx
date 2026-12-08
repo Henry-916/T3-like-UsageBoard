@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { PendingAutoRedeem } from '../../shared/automationTypes'
 import { automationClock, automationCountdown, automationPendingKey } from '../automationPresentation'
 import { useAutomationSnapshot } from '../hooks/useAutomationData'
+import { useVisibleNow } from '../hooks/useVisibleNow'
 import { ProviderMark } from './ProviderMark'
 import '../styles/credit-reminder.css'
 
@@ -60,21 +61,11 @@ export function CreditReminderView({ credits, now, loading, cancelling, dismissi
 
 export function CreditReminderPanel() {
   const { snapshot, failed, getRevision, applyResponse } = useAutomationSnapshot()
-  const [now, setNow] = useState(() => Date.now())
+  const now = useVisibleNow()
   const [cancelling, setCancelling] = useState('')
   const [dismissing, setDismissing] = useState(false)
   const [error, setError] = useState('')
   const shell = useRef<HTMLDivElement>(null)
-
-  useEffect(() => {
-    const tick = () => setNow(Date.now())
-    const timer = window.setInterval(tick, 15_000)
-    window.addEventListener('focus', tick)
-    return () => {
-      window.clearInterval(timer)
-      window.removeEventListener('focus', tick)
-    }
-  }, [])
 
   useEffect(() => {
     const node = shell.current

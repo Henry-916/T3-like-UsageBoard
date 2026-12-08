@@ -6,35 +6,16 @@ import {
 import { accountProviderOrder as providers, type AccountLoginState, type AccountView, type ClaudeStatusLineStatus } from '../../shared/limitsTypes'
 import type { UsageProviderKind } from '../../shared/types'
 import { createAccountLoginSession, loginFailureMessage, loginInProgress, missingCliMessages } from '../accountLoginSession'
+import { accountSwitchErrorMessage, rollbackFailed } from '../accountSwitchErrors'
 import { agyCliInstallUrl } from '../limitsPresentation'
-import { useAccountsData } from '../hooks/useAccountsData'
+import { accountsStore } from '../accountsCache'
+import { useAccountsData, useClaudeSyncStatus } from '../hooks/useAccountsData'
 import { useAuthorizationCopy } from '../hooks/useAuthorizationCopy'
 import { providerInfo } from '../usagePresentation'
 import { ProviderMark } from './ProviderMark'
 import { UsageDialog } from './UsageDialog'
 
 type LoginSession = ReturnType<typeof createAccountLoginSession>
-
-const rollbackFailed = '切换失败，且无法恢复原凭证或项目缓存。请停止操作并使用备份恢复。'
-const switchErrors = new Set([
-  rollbackFailed,
-  '应用未能重启，已恢复原账号。',
-  '无法写入新凭证，已恢复原账号。',
-  '无法确认或备份当前账号，未切换。',
-  '无法验证目标凭证或关闭对应应用，未切换。',
-  '目标账号或凭证不可用，请刷新后重试。',
-  '无法读取目标账号凭证。',
-  '默认凭证或项目缓存路径不安全，未切换。',
-  '当前无法切换账号。',
-  '正在切换账号，请稍候。'
-])
-
-export function accountSwitchErrorMessage(error: unknown): string {
-  const message = error instanceof Error
-    ? error.message.replace(/^Error invoking remote method 'usage:switch-account': (?:Error: )?/, '')
-    : ''
-  return switchErrors.has(message) ? message : '无法切换账号。请确认本机登录状态后再试。'
-}
 
 /** Leaves the accounts page only when pending writes and browser login are settled. */
 export type AccountsPanelGuard = { prepareLeave: () => Promise<boolean> }
@@ -276,57 +257,60 @@ export function SwitchAccountConfirmation({ account, busy, error, onCancel, onCo
 }
 
 /**
- * One-click Claude StatusLine binding for a config directory. Hidden until the main process
- * reports a state; a failed enable/disable shows as the button's title.
+ * Claude quota sync for a config directory. Hidden until the cached status is available; a failed
+ * enable/disable shows as the button's title. Copy is fixed by the review list.
  */
+export function claudeSyncCopy(
+  status: Pick<ClaudeStatusLineStatus, 'state'>, displayName: string, working: boolean, error: string
+) {
+  const active = status.state === 'active'
+  return {
+    label: working ? '处理中…' : active ? '关闭同步' : '开启同步',
+    title: error || (active
+      ? '关闭额度同步并恢复原有配置'
+      : status.state === 'overridden'
+        ? '状态栏配置有变动，点击可重新同步额度'
+        : '开启后自动同步 Claude Code 额度，不影响原有状态栏'),
+    aria: `${active ? '关闭' : '开启'} ${displayName} 的额度同步`
+  }
+}
+
 function ClaudeStatusLineControl({ accountId, displayName, busy }: {
   accountId: string
   displayName: string
   busy: boolean
 }) {
-  const [status, setStatus] = useState<ClaudeStatusLineStatus | null>(null)
+  const status = useClaudeSyncStatus(accountId)
   const [working, setWorking] = useState(false)
   const [error, setError] = useState('')
 
-  useEffect(() => {
-    let active = true
-    void (async () => {
-      try {
-        const next = await window.usageApi.getClaudeStatusLineStatus(accountId)
-        if (active) setStatus(next)
-      } catch { /* leave the action hidden while the status is unavailable */ }
-    })()
-    return () => { active = false }
-  }, [accountId])
-
   if (!status) return null
   const active = status.state === 'active'
-  const title = error || (active
-    ? '还原接入前的 Claude statusLine 配置'
-    : status.state === 'overridden'
-      ? '你已自定义 statusLine，重新接入会把当前命令作为上游原样透传'
-      : '接入 Claude Code StatusLine，只读同步额度并保留原有 HUD')
+  const copy = claudeSyncCopy(status, displayName, working, error)
 
   async function toggle() {
     if (working) return
     setWorking(true)
     setError('')
+    const store = accountsStore()
     try {
-      setStatus(active
+      const next = active
         ? await window.usageApi.disableClaudeStatusLine(accountId)
-        : await window.usageApi.enableClaudeStatusLine(accountId))
+        : await window.usageApi.enableClaudeStatusLine(accountId)
+      // Publish the new sync state and the refreshed account list to every consumer at once.
+      store.applyClaudeSync(accountId, next)
+      void store.read({ silent: true })
     } catch {
-      setError('无法更新 StatusLine 监听，请稍后重试。')
+      setError('同步开关更新失败，请稍后重试。')
     } finally {
       setWorking(false)
     }
   }
 
   return (
-    <button className="action-button" type="button" disabled={busy || working} title={title}
-      aria-label={`${active ? '还原' : '开启'} ${displayName} 的 StatusLine 监听`}
-      onClick={() => void toggle()}>
-      {working ? '处理中…' : active ? '还原配置' : '开启监听'}
+    <button className="action-button" type="button" disabled={busy || working} title={copy.title}
+      aria-label={copy.aria} onClick={() => void toggle()}>
+      {copy.label}
     </button>
   )
 }
@@ -532,7 +516,9 @@ function ProviderSelect({ value, disabled, onChange }: {
   )
 }
 
-function AddAccountForm({ busy, onCancel, login, snapshot, addKey, addDirectory }: {
+export const claudeDirectoryHint = '选择本机 Claude 配置目录（通常为 ~/.claude），开启同步后会在你使用 Claude Code 时自动更新额度。'
+
+export function AddAccountForm({ busy, onCancel, login, snapshot, addKey, addDirectory }: {
   busy: boolean
   onCancel: () => void
   login: LoginSession
@@ -615,9 +601,7 @@ function AddAccountForm({ busy, onCancel, login, snapshot, addKey, addDirectory 
         setLinkError('')
         login.clearFeedback()
       }} />
-      {provider === 'claude' && <p className="text-subtle">
-        选择本机 Claude 配置目录（通常为 ~/.claude）。额度由 Claude Code 的 StatusLine 只读同步，不会联网请求，也不再提供浏览器登录。
-      </p>}
+      {provider === 'claude' && <p className="text-subtle">{claudeDirectoryHint}</p>}
       {provider === 'opencode' && <label>Go API Key
         <input ref={keyField} className="price-field" type="password" autoComplete="off"
           spellCheck={false} maxLength={8192} required disabled={busy} />

@@ -131,3 +131,68 @@ export async function compareAndWriteAntigravityCredential(expected: Buffer, nex
   if (output === 'false') return false
   throw new Error('无法确认 Antigravity 的 Windows 凭据写入结果')
 }
+
+export interface AntigravityCredentialReadOptions {
+  /**
+   * One refresh cycle's shared scope: every discovery pass in that cycle reuses the first
+   * snapshot instead of spawning PowerShell (`Add-Type`/`csc.exe`) again.
+   */
+  scope?: object
+  /** Bypass both scope reuse and in-flight coalescing; always read the live credential. */
+  fresh?: boolean
+}
+
+/** The only invariant callers need: a credential carries a raw blob. */
+export interface AntigravityCredentialBlob {
+  blob: Buffer
+}
+
+export interface AntigravityCredentialSource<T extends AntigravityCredentialBlob = WindowsCredential> {
+  read(options?: AntigravityCredentialReadOptions): Promise<T | undefined>
+}
+
+/**
+ * Read policy for the active Antigravity credential (SPEC 019 §2.2.2).
+ *
+ * - Concurrent discovery passes share one in-flight read.
+ * - A refresh cycle passes the same `scope` object to its first probe pass and its identity
+ *   reconciliation pass, so the second pass reuses the snapshot (no long-lived plaintext cache).
+ * - `fresh` (account switch) never joins either layer and always reads the live Windows
+ *   credential.
+ *
+ * The exported `readAntigravityCredential` stays a plain direct read, so switch rollback/verify
+ * paths cannot accidentally reuse another caller's snapshot.
+ */
+export function createAntigravityCredentialSource<T extends AntigravityCredentialBlob = WindowsCredential>(
+  read: () => Promise<T | undefined> = readAntigravityCredential as unknown as () => Promise<T | undefined>
+): AntigravityCredentialSource<T> {
+  const snapshots = new WeakMap<object, Promise<T | undefined>>()
+  let pending: Promise<T | undefined> | undefined
+
+  function coalesced(): Promise<T | undefined> {
+    if (pending) return pending
+    const job = read()
+    pending = job
+    const settle = (): void => { if (pending === job) pending = undefined }
+    void job.then(settle, settle)
+    return job
+  }
+
+  return {
+    async read(options = {}) {
+      if (options.fresh) {
+        const job = read()
+        if (options.scope) snapshots.set(options.scope, job)
+        return job
+      }
+      if (options.scope) {
+        const saved = snapshots.get(options.scope)
+        if (saved) return saved
+        const job = coalesced()
+        snapshots.set(options.scope, job)
+        return job
+      }
+      return coalesced()
+    }
+  }
+}

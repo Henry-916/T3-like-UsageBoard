@@ -23,7 +23,7 @@ export interface LimitIssueReason {
 
 export const agyCliInstallReason: LimitIssueReason = {
   title: '为什么一定要安装 Antigravity CLI？',
-  body: 'Antigravity 的额度通过官方 agy CLI 安全读取；安装官方 agy CLI 后，看板才能正常获取并展示 Antigravity 额度。'
+  body: '请先安装官方 agy CLI，安装后即可自动显示 Antigravity 额度。'
 }
 
 export interface LimitIssueGuidance {
@@ -40,7 +40,7 @@ export type LimitIssueAction = 'enableStatusLine' | 'disableStatusLine'
 export function limitIssueGuidance(issue: LimitAccountIssue, current: boolean): LimitIssueGuidance {
   if (issue.reason === 'cli_missing') {
     return {
-      message: '未装 agy CLI，无法读取该账号的 Antigravity 额度，请安装 agy CLI：',
+      message: '未检测到 agy CLI，安装后即可查看额度：',
       installUrl: agyCliInstallUrl,
       installReason: agyCliInstallReason,
       accountManagement: false
@@ -48,14 +48,14 @@ export function limitIssueGuidance(issue: LimitAccountIssue, current: boolean): 
   }
   if (issue.reason === 'statusline_unconfigured') {
     return {
-      message: '未接入 StatusLine 监听，无法读取该账号的 Claude Code 额度。一键启用即可只读同步额度，原有 HUD 会保留。',
+      message: '尚未开启额度同步，开启后会在使用 Claude Code 时自动更新，不影响原有状态栏。',
       accountManagement: false,
       action: 'enableStatusLine'
     }
   }
   if (issue.reason === 'statusline_waiting') {
     return {
-      message: '已接入 StatusLine，在 Claude Code 发送消息后会自动同步额度。',
+      message: '已开启同步，在 Claude Code 里发一条消息后就会显示额度。',
       accountManagement: false,
       action: 'disableStatusLine'
     }
@@ -64,6 +64,14 @@ export function limitIssueGuidance(issue: LimitAccountIssue, current: boolean): 
     return issue.origin === 'manual' && !current
       ? { message: '登录已失效，请在「账号管理」重新登录。', accountManagement: true }
       : { message: '登录已过期，请在客户端重新登录后重试。', accountManagement: false }
+  }
+  if (issue.reason === 'unsupported_auth_method') {
+    return {
+      message: issue.cached
+        ? '暂时无法刷新该账号额度，当前显示上次结果；请在「账号管理」重新登录。'
+        : '暂时无法读取该账号额度，请在「账号管理」重新登录。',
+      accountManagement: false
+    }
   }
   return {
     message: issue.cached ? '刷新失败，当前显示缓存额度。' : '无法读取额度，请稍后重试。',

@@ -12,28 +12,10 @@ import {
 } from '../automationPresentation'
 import { useAccountsReport, useAutomationSnapshot } from '../hooks/useAutomationData'
 import { providerInfo } from '../usagePresentation'
-import { AutomationHistoryPreview, type AutomationPreviewFeed } from './AutomationHistoryPreview'
 import { ProviderMark } from './ProviderMark'
 import '../styles/automation.css'
 
 export type AutomationSettingsSection = 'automation-wakeup' | 'automation-redeem' | 'automation-history'
-
-/**
- * Dev-only history preview. `import.meta.env.DEV` folds to `false` in a
- * production build, so the branch - and the whole preview module - is dropped.
- */
-const DevHistoryPreview = import.meta.env.DEV ? AutomationHistoryPreview : null
-
-function exampleHistoryView(feed: AutomationPreviewFeed, cancel: (credit: PendingAutoRedeem) => void) {
-  return (
-    <AutomationHistoryView history={feed.history} pendingCredits={feed.pending} cancelling=""
-      onCancelAutoRedeem={cancel} />
-  )
-}
-
-function historyPreviewToggle() {
-  return DevHistoryPreview ? <DevHistoryPreview renderExample={exampleHistoryView} /> : null
-}
 
 const noPendingCredits: PendingAutoRedeem[] = []
 const noHistory: AutomationHistoryEntry[] = []
@@ -379,7 +361,6 @@ export function AutomationSettingsPage({ section, automation }: {
             <p>无法读取自动化设置。</p>
             <button type="button" className="action-button" onClick={automation.retry}>重试</button>
           </div>
-          {section === 'automation-history' && historyPreviewToggle()}
         </div>
       )
     }
@@ -411,9 +392,7 @@ export function AutomationSettingsPage({ section, automation }: {
           pendingCredits={automation.pendingCredits} saving={automation.saving} cancelling={automation.cancelling}
           onSettings={automation.applySettings} onCancelAutoRedeem={automation.cancelAutoRedeem} />
       ) : section === 'automation-history' ? (
-        DevHistoryPreview
-          ? <DevHistoryPreview renderExample={exampleHistoryView}>{history}</DevHistoryPreview>
-          : history
+        history
       ) : (
         <AutomationWakeupView settings={settings} accounts={automation.accounts}
           saving={automation.saving} onSettings={automation.applySettings} />

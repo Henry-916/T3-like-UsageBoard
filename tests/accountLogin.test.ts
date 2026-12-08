@@ -98,7 +98,7 @@ describe('mock account login', () => {
     const f = await fixture()
     const { flowId } = await f.manager.start({ provider: 'codex' })
     const [, args, cwd, env] = f.spawnProcess.mock.calls[0]
-    expect(args).toEqual(['-c', 'cli_auth_credentials_store="file"', 'app-server'])
+    expect(args).toEqual(['-c', 'features.plugins=false', '-c', 'cli_auth_credentials_store="file"', 'app-server'])
     expect(env).toMatchObject({ CODEX_HOME: cwd, USERPROFILE: cwd })
     expect(env.OPENAI_API_KEY).toBeUndefined()
     expect(await readFile(join(cwd, 'config.toml'), 'utf8')).toBe('cli_auth_credentials_store = "file"\n')

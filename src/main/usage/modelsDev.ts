@@ -266,14 +266,17 @@ async function readSnapshotFile(path: string): Promise<ModelsDevSnapshot | null>
   }
 }
 
-async function writeSnapshotFile(path: string, snapshot: ModelsDevSnapshot): Promise<void> {
+/** Resolve `true` only when the snapshot actually reached the cache path. */
+async function writeSnapshotFile(path: string, snapshot: ModelsDevSnapshot): Promise<boolean> {
   const partial = `${path}.${randomUUID()}.tmp`;
   try {
     await mkdir(dirname(path), { recursive: true });
     await writeFile(partial, JSON.stringify(snapshot), "utf8");
     await rename(partial, path);
+    return true;
   } catch {
     await rm(partial, { force: true }).catch(() => {});
+    return false;
   }
 }
 
@@ -342,10 +345,22 @@ const recent = new Map<string, ModelsDevSnapshot>();
 const fromBundle = new Set<string>();
 const pending = new Map<string, Promise<void>>();
 const retryAfter = new Map<string, number>();
+/**
+ * Snapshots a refresh already produced but could not write: the cache answers
+ * from `recent`, so the only remaining job is the write-back the idle drain
+ * retries before it certifies the worker.
+ */
+const unsaved = new Map<string, ModelsDevSnapshot>();
 
 function isFresh(snapshot: ModelsDevSnapshot, at: number): boolean {
   const age = at - Date.parse(snapshot.fetchedAt);
   return age >= 0 && age < TTL_MS;
+}
+
+/** Keep a refreshed snapshot when the write fails instead of pretending it landed. */
+async function persistSnapshot(cachePath: string, snapshot: ModelsDevSnapshot): Promise<void> {
+  if (await writeSnapshotFile(cachePath, snapshot)) unsaved.delete(cachePath);
+  else unsaved.set(cachePath, snapshot);
 }
 
 function refresh(cachePath: string, etag: string | undefined, now: () => number): Promise<void> {
@@ -357,7 +372,7 @@ function refresh(cachePath: string, etag: string | undefined, now: () => number)
       const refreshed: ModelsDevSnapshot = { ...cached, fetchedAt: new Date(now()).toISOString() };
       recent.set(cachePath, refreshed);
       fromBundle.delete(cachePath);
-      await writeSnapshotFile(cachePath, refreshed);
+      await persistSnapshot(cachePath, refreshed);
       return;
     }
     if (!result) {
@@ -367,7 +382,7 @@ function refresh(cachePath: string, etag: string | undefined, now: () => number)
     recent.set(cachePath, result.snapshot);
     fromBundle.delete(cachePath);
     retryAfter.delete(cachePath);
-    await writeSnapshotFile(cachePath, result.snapshot);
+    await persistSnapshot(cachePath, result.snapshot);
   })();
   pending.set(cachePath, task);
   void task.finally(() => { if (pending.get(cachePath) === task) pending.delete(cachePath); });
@@ -416,10 +431,27 @@ export async function waitForModelsDevRefresh(userData: string): Promise<void> {
   await pending.get(cachePath);
 }
 
+/**
+ * Settle the catalog cache before the worker is reclaimed: wait out a running
+ * refresh, then retry the write-back it could not finish. A refresh whose disk
+ * write failed keeps its snapshot in memory, so a drain never certifies a cache
+ * that never reached the disk. Throws when the write still fails; the caller
+ * retries on its own bounded attempt instead of looping here.
+ */
+export async function flushModelsDevSnapshot(userData: string): Promise<void> {
+  const cachePath = join(userData, "models-dev-cache.json");
+  await pending.get(cachePath);
+  const snapshot = unsaved.get(cachePath);
+  if (!snapshot) return;
+  if (await writeSnapshotFile(cachePath, snapshot)) unsaved.delete(cachePath);
+  else throw new Error("Unable to save the models.dev snapshot");
+}
+
 export function resetModelsDevState(): void {
   recent.clear();
   fromBundle.clear();
   pending.clear();
   retryAfter.clear();
+  unsaved.clear();
   injectedFetcher = undefined;
 }

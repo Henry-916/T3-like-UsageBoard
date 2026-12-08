@@ -5,6 +5,7 @@ import type { ConsumeResetCreditOutcome, LimitsProbeContext } from '../../shared
 import type { DiscoveredAccount } from '../../shared/types'
 import { APP_VERSION } from '../../shared/version'
 import { cliEnvironment, exchangeCli, record, resolveCli, safeCliHome, text } from './probes/cli'
+import { codexAppServerArgs } from './probes/codexLaunch'
 import {
   CODEX_APP_SERVER_ARGS, readCodexOAuthSource, withCodexAuthSandbox
 } from './probes/codexSandbox'
@@ -121,7 +122,7 @@ export function createCodexResetCreditConsumer() {
         ? await withCodexAuthSandbox(source, { updateCredential: ctx.updateCredential },
             ({ cwd, env }) => submit(env, CODEX_APP_SERVER_ARGS, cwd))
         : // An OS-keyring login uses its own credential store — never force the file store flag.
-          await submit(cliEnvironment('CODEX_HOME', dataDir!), ['app-server'])
+          await submit(cliEnvironment('CODEX_HOME', dataDir!), codexAppServerArgs({ fileTokenStore: false }))
       if (!outcome) throw new Error(FAILED)
       if (attempt) forget(attempt)
       return outcome

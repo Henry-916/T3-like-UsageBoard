@@ -8,7 +8,9 @@ import { stripVTControlCharacters } from 'node:util'
 import type { AccountLoginState, StartAccountLoginInput } from '../../shared/limitsTypes'
 import { APP_VERSION } from '../../shared/version'
 import { cliToken } from './antigravityToken'
+import { AGY_CLI_DISABLE_AUTO_UPDATE } from './antigravityCli'
 import { record, resolveAgyCli, resolveCli, text } from '../limits/probes/cli'
+import { codexAppServerArgs } from '../limits/probes/codexLaunch'
 import { validateExternalUrl } from './externalUrl'
 import { loginEnvironment, loginProfilesRoot, readLoginCredential, safeLoginRoot, terminateLoginProcess } from './loginProcess'
 
@@ -240,9 +242,9 @@ export function createAccountLoginManager(options: LoginOptions) {
       signal.throwIfAborted()
       const args = provider === 'antigravity'
         ? ['acp', '--gemini-dir', root, '--app-data-dir', 'antigravity-acp', '--include-default-customizations=false', '--login']
-        : ['-c', 'cli_auth_credentials_store="file"', 'app-server']
+        : codexAppServerArgs({ fileTokenStore: true })
       const env = loginEnvironment(root, provider === 'antigravity'
-        ? { GEMINI_HOME: root, SSH_CONNECTION: '127.0.0.1 0 127.0.0.1 0', AGY_ACP_FORCE_FILE_STORAGE: '1', AGY_CLI_DISABLE_AUTO_UPDATE: '1' }
+        ? { GEMINI_HOME: root, SSH_CONNECTION: '127.0.0.1 0 127.0.0.1 0', AGY_ACP_FORCE_FILE_STORAGE: '1', AGY_CLI_DISABLE_AUTO_UPDATE }
         : { CODEX_HOME: root })
       child = (options.spawnProcess ?? spawnLogin)(executable, args, root, env)
       const result = runProtocol(flow, child)

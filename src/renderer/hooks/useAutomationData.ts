@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { AutomationSnapshot } from '../../shared/automationTypes'
-import type { AccountsReport } from '../../shared/limitsTypes'
+import { accountsStore } from '../accountsCache'
 
 /**
  * Live automation snapshot shared by the settings dialog and the reminder card.
@@ -48,24 +48,17 @@ export function useAutomationSnapshot() {
   return { snapshot, failed, retry, getRevision, applyResponse }
 }
 
-/** Enabled accounts used for the per-provider exclusion chips. */
+/** Enabled accounts used for the per-provider exclusion chips, read from the shared cache. */
 export function useAccountsReport() {
-  const [report, setReport] = useState<AccountsReport | null>(null)
-  const [failed, setFailed] = useState(false)
-  const [revision, setRevision] = useState(0)
+  const store = accountsStore()
+  const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
 
   useEffect(() => {
-    let active = true
-    void window.usageApi.getAccounts().then((next) => {
-      if (!active) return
-      setReport(next)
-      setFailed(false)
-    }).catch(() => {
-      if (active) setFailed(true)
-    })
-    return () => { active = false }
-  }, [revision])
+    const release = store.connect()
+    void store.read()
+    return release
+  }, [store])
 
-  const retry = useCallback(() => setRevision((value) => value + 1), [])
-  return { report, failed, retry }
+  const retry = useCallback(() => { void store.read() }, [store])
+  return { report: snapshot.report, failed: snapshot.report === null && snapshot.error !== '', retry }
 }

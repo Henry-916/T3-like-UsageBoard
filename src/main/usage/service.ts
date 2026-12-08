@@ -6,6 +6,7 @@ import { totalTokens, usageSummaryInputSchema } from '../../shared/types'
 import { normalizeModelId } from '../../shared/modelNormalize'
 import type { PriceOverrides, UsageModelPrice, UsageProviderKind, UsageRecord, UsageSource, UsageSummary, UsageSummaryInput } from '../../shared/types'
 import { createUsageAggregation, mergeUsageCopies } from './aggregation'
+import { flushModelsDevSnapshot } from './modelsDev'
 import { loadOpenCodePricing } from './opencodePricing'
 import { loadPricePresets } from './pricePresets'
 import { createOverrideRateTable, hasEffectiveRate, loadPricing } from './pricing'
@@ -267,8 +268,20 @@ export function createUsageService({ userData, bundledSnapshot, home, env, now =
   let cacheWrites: Promise<void> = Promise.resolve()
   const dirtyProviders = new Set<UsageProviderKind>()
   const queuedProviders = new Set<UsageProviderKind>()
+  /** Shards whose last write failed; only a drain retries them, so no hot loop. */
+  const failedProviders = new Set<UsageProviderKind>()
   let activeSummaries = 0
   let drainScheduled = false
+  /**
+   * Promises a drain must await: request handlers (and their scans), warmups and
+   * preset loads. Idle drain resolves only after this set is empty.
+   */
+  const inflight = new Set<Promise<unknown>>()
+  function track<T>(work: Promise<T>): Promise<T> {
+    inflight.add(work)
+    void work.then(() => inflight.delete(work), () => inflight.delete(work))
+    return work
+  }
 
   function drainCacheWrites(): void {
     if (migrationReady && pendingLegacyMigration) {
@@ -283,20 +296,29 @@ export function createUsageService({ userData, bundledSnapshot, home, env, now =
       })
     }
     for (const provider of providers) {
-      if (!dirtyProviders.has(provider) || queuedProviders.has(provider)) continue
+      if (!dirtyProviders.has(provider) || queuedProviders.has(provider) || failedProviders.has(provider)) continue
       queuedProviders.add(provider)
       const task = () => {
         // Consume at task start, not enqueue: mutations queued behind another
         // write fold into this one; mutations during it schedule one follow-up.
         dirtyProviders.delete(provider)
-        return writeProviderScanCache(userData, cacheFor(provider), provider)
+        return writeProviderScanCache(userData, cacheFor(provider), provider).then(
+          () => { failedProviders.delete(provider) },
+          (error) => {
+            // Keep the shard marked for a later cycle instead of dropping the
+            // write; retrying here would spin the cache-write chain.
+            failedProviders.add(provider)
+            dirtyProviders.add(provider)
+            throw error
+          }
+        )
       }
       cacheWrites = cacheWrites
         .then(task, task)
         .catch(() => { console.warn('T3-like UsageBoard: unable to save scan cache') })
         .finally(() => {
           queuedProviders.delete(provider)
-          if (dirtyProviders.has(provider)) requestDrain()
+          if (dirtyProviders.has(provider) && !failedProviders.has(provider)) requestDrain()
         })
     }
   }
@@ -307,7 +329,11 @@ export function createUsageService({ userData, bundledSnapshot, home, env, now =
    */
   function requestDrain(): void {
     if (drainScheduled || activeSummaries > 0) return
-    if (!dirtyProviders.size && !(migrationReady && pendingLegacyMigration)) return
+    // A failed shard is retried only by an explicit drain. Any other dirty
+    // provider (or a pending legacy split) must still be written meanwhile.
+    const retryable = providers.some(provider =>
+      dirtyProviders.has(provider) && !failedProviders.has(provider))
+    if (!retryable && !(migrationReady && pendingLegacyMigration)) return
     drainScheduled = true
     setImmediate(() => {
       drainScheduled = false
@@ -318,6 +344,51 @@ export function createUsageService({ userData, bundledSnapshot, home, env, now =
 
   function markProviderDirty(provider: UsageProviderKind): void {
     dirtyProviders.add(provider)
+  }
+
+  /**
+   * Start the deferred writer and wait for the whole chain. A task consumes its
+   * `dirty` flag (and the migration clears its handle) before the disk work
+   * finishes, so the chain itself is the only reliable completion signal.
+   */
+  async function persistWrites(): Promise<void> {
+    // A shard whose write failed is still dirty. Clearing the marker hands it
+    // back to the serialized writer for exactly one more attempt: writing it
+    // directly could race a task that is already queued for the same shard.
+    failedProviders.clear()
+    if (dirtyProviders.size || (migrationReady && pendingLegacyMigration)) drainCacheWrites()
+    await cacheWrites
+  }
+
+  /**
+   * Settle everything the idle drain must not lose: in-flight requests and
+   * their scans, the queued shard write-backs, the deferred legacy split and a
+   * models.dev refresh/write-back. Rejects instead of resolving early when the
+   * disk cannot finish, so the main process keeps the worker for another cycle
+   * and never certifies a lost write. Retries are bounded to one per drain.
+   */
+  async function drain(): Promise<void> {
+    let retries = 0
+    for (let pass = 0; pass < 100; pass++) {
+      if (inflight.size) {
+        await Promise.allSettled([...inflight])
+        continue
+      }
+      await persistWrites()
+      let catalogSaved = true
+      try {
+        await flushModelsDevSnapshot(userData)
+      } catch {
+        catalogSaved = false
+      }
+      if (failedProviders.size || (migrationReady && pendingLegacyMigration) || !catalogSaved) {
+        if (retries++ >= 1) throw new Error('Usage scanner could not save its cache')
+        continue
+      }
+      if (!inflight.size && !dirtyProviders.size && !queuedProviders.size &&
+          !(migrationReady && pendingLegacyMigration)) return
+    }
+    throw new Error('Usage scanner is still writing')
   }
 
   function publishLegacyMigration(): void {
@@ -610,57 +681,60 @@ export function createUsageService({ userData, bundledSnapshot, home, env, now =
      * lets the next `getSummary` retry the scan.
      */
     warmup(): Promise<void> {
-      return refreshAll()
+      return track(refreshAll()
         .then(() => undefined, () => undefined)
-        .finally(() => requestDrain())
+        .finally(() => requestDrain()))
     },
-    async getSummary(input: UsageSummaryInput, refresh = false, refreshProvider?: UsageProviderKind): Promise<UsageSummary> {
-      activeSummaries++
-      try {
-        const query = usageSummaryInputSchema.parse(input)
-        const [result, config, opencodePricing] = await Promise.all([
-          refresh
-            ? (refreshProvider && snapshot ? refreshProviderSnapshot(refreshProvider) : refreshAll())
-            : (snapshot ?? refreshAll()),
-          readConfig(userData),
-          loadOpenCodePricing({ home, env })
-        ])
-        // One window object feeds both the session pass and the aggregation.
-        const window = createUsageAggregation(query)
-        const records: UsageRecord[] = []
-        const distinct = new Map<UsageProviderKind, number>()
-        for (const source of result.sources) {
-          const sessions = new Set<string>()
-          for (const record of result.byProvider.get(source.provider) ?? []) {
-            if (!window.includes(record.timestampMs)) continue
-            records.push(record)
-            if (record.sessionId) sessions.add(record.sessionId)
+    getSummary(input: UsageSummaryInput, refresh = false, refreshProvider?: UsageProviderKind): Promise<UsageSummary> {
+      return track((async (): Promise<UsageSummary> => {
+        activeSummaries++
+        try {
+          const query = usageSummaryInputSchema.parse(input)
+          const [result, config, opencodePricing] = await Promise.all([
+            refresh
+              ? (refreshProvider && snapshot ? refreshProviderSnapshot(refreshProvider) : refreshAll())
+              : (snapshot ?? refreshAll()),
+            readConfig(userData),
+            loadOpenCodePricing({ home, env })
+          ])
+          // One window object feeds both the session pass and the aggregation.
+          const window = createUsageAggregation(query)
+          const records: UsageRecord[] = []
+          const distinct = new Map<UsageProviderKind, number>()
+          for (const source of result.sources) {
+            const sessions = new Set<string>()
+            for (const record of result.byProvider.get(source.provider) ?? []) {
+              if (!window.includes(record.timestampMs)) continue
+              records.push(record)
+              if (record.sessionId) sessions.add(record.sessionId)
+            }
+            distinct.set(source.provider, sessions.size)
           }
-          distinct.set(source.provider, sessions.size)
+          // Keep the canonical provider order even when one source was reused.
+          const sources = providers.flatMap(provider => {
+            const source = result.sources.find(entry => entry.provider === provider)
+            return source ? [{ ...source, distinctSessions: distinct.get(provider) ?? 0 }] : []
+          })
+          const modelPriceMap = new Map<string, UsageModelPrice>()
+          const buckets = window.aggregate(records, result.pricing, config.priceOverrides, opencodePricing, modelPriceMap)
+          const inventory = inventoryCache.get(result.byProvider, result.pricing, config.priceOverrides, opencodePricing)
+          return {
+            readAt: result.readAt, timeZone: query.timeZone, sinceDay: query.sinceDay, untilDay: query.untilDay,
+            buckets, sources, pricing: result.pricing.status, scanDurationMs: result.elapsed,
+            modelPrices: Object.fromEntries(modelPriceMap),
+            ...inventory,
+          }
+        } finally {
+          // The summary promise has resolved to the worker; a macrotask drain
+          // lets it post before any cache JSON serialization starts.
+          activeSummaries--
+          requestDrain()
         }
-        // Keep the canonical provider order even when one source was reused.
-        const sources = providers.flatMap(provider => {
-          const source = result.sources.find(entry => entry.provider === provider)
-          return source ? [{ ...source, distinctSessions: distinct.get(provider) ?? 0 }] : []
-        })
-        const modelPriceMap = new Map<string, UsageModelPrice>()
-        const buckets = window.aggregate(records, result.pricing, config.priceOverrides, opencodePricing, modelPriceMap)
-        const inventory = inventoryCache.get(result.byProvider, result.pricing, config.priceOverrides, opencodePricing)
-        return {
-          readAt: result.readAt, timeZone: query.timeZone, sinceDay: query.sinceDay, untilDay: query.untilDay,
-          buckets, sources, pricing: result.pricing.status, scanDurationMs: result.elapsed,
-          modelPrices: Object.fromEntries(modelPriceMap),
-          ...inventory,
-        }
-      } finally {
-        // The summary promise has resolved to the worker; a macrotask drain
-        // lets it post before any cache JSON serialization starts.
-        activeSummaries--
-        requestDrain()
-      }
+      })())
     },
     getPricePresets() {
-      return loadPricePresets({ userData, bundledSnapshot })
-    }
+      return track(loadPricePresets({ userData, bundledSnapshot }))
+    },
+    drain
   }
 }

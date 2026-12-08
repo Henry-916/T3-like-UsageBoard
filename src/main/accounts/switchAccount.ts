@@ -203,14 +203,15 @@ export async function readSwitchTarget(
   if (codex || antigravity?.success) {
     let target = parsed
     const original = antigravity?.success ? antigravity.data.token : undefined
-    if (antigravity?.success && original?.refresh_token && tokenCache) {
-      const latest = await tokenCache.getEntry(await antigravityTokenKey(file, original.refresh_token))
+    const stableRefreshToken = original?.refresh_token || original?.access_token
+    if (antigravity?.success && stableRefreshToken && tokenCache) {
+      const latest = await tokenCache.getEntry(await antigravityTokenKey(file, stableRefreshToken))
       const expiry = Date.parse(original.expiry ?? '')
       if (latest && ((latest.refreshToken && latest.refreshToken !== original.refresh_token)
-        || !Number.isFinite(expiry) || Date.parse(latest.expiry) > expiry)) {
+        || !Number.isFinite(expiry) || Date.parse(latest.expiry ?? '') > expiry)) {
         target = { ...antigravity.data, token: {
           ...original, access_token: latest.accessToken, refresh_token: latest.refreshToken ?? original.refresh_token,
-          expiry: latest.expiry
+          ...(latest.expiry ? { expiry: latest.expiry } : {})
         } }
       }
     }

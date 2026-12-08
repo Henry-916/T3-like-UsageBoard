@@ -38,6 +38,7 @@ const SAFE_FAILURE_SUMMARIES: Record<string, string> = {
   not_installed: '未安装所需的命令行工具',
   credential_missing: '未找到账号凭据',
   no_credential: '未找到账号凭据',
+  unsupported_auth_method: '账号登录方式暂不支持',
   timeout: '执行超时',
   failed: '执行失败',
   unsupported: '当前账号不支持自动发消息',
@@ -610,13 +611,18 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
       if (mode === 'retry' && currentCooldown?.consecutiveFailures !== 1) return
 
       if (mode === 'transition' && currentCooldown && currentCooldown.consecutiveFailures > 0) {
-        // A new eligible reset episode starts a fresh two-attempt budget.
-        await store.update(draft => {
-          const row = draft.wakeupCooldowns[key]
-          if (row) row.consecutiveFailures = 0
-        })
-        retryEpisodes.delete(key)
-        clearTimer(`wakeup-retry:${key}`)
+        // Only a full cooldown since the last failure starts a fresh two-attempt budget. A
+        // transition (including one after a reboot, or a retry that was dropped) must never erase
+        // a recorded failure, so two failures in one cycle reliably reach the four-hour stop.
+        const lastFailureAt = currentCooldown.lastFailureAt ?? currentCooldown.lastAttemptAt
+        if (now() - lastFailureAt >= WAKEUP_COOLDOWN) {
+          await store.update(draft => {
+            const row = draft.wakeupCooldowns[key]
+            if (row) row.consecutiveFailures = 0
+          })
+          retryEpisodes.delete(key)
+          clearTimer(`wakeup-retry:${key}`)
+        }
       }
 
       const attemptedAt = now()
@@ -644,14 +650,17 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
       const launchCooldown = cooldownFor(key)
       if (launchCooldown && now() < launchCooldown.nextAllowedAt) return
 
+      // A thrown `undefined` is still a rejection: only a resolved call counts as a success.
+      let succeeded = false
       let failure: unknown
       try {
         await options.wakeup(toAccountView(launch), launchWindow)
+        succeeded = true
       } catch (error) {
         failure = error
       }
 
-      if (failure === undefined) {
+      if (succeeded) {
         retryEpisodes.delete(key)
         await store.update(draft => {
           const row = draft.wakeupCooldowns[key] ?? { lastAttemptAt: attemptedAt, consecutiveFailures: 0, nextAllowedAt: 0 }
@@ -682,6 +691,7 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
         const row = draft.wakeupCooldowns[key] ?? { lastAttemptAt: attemptedAt, consecutiveFailures: 0, nextAllowedAt: 0 }
         failures = Math.min(2, (row.consecutiveFailures ?? 0) + 1)
         row.lastAttemptAt = attemptedAt
+        row.lastFailureAt = now()
         row.consecutiveFailures = failures
         // The SPEC's 15-minute second backoff is folded under the mandatory 4-hour cooldown;
         // a reset cycle never gets a third automated attempt.

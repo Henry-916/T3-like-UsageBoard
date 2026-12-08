@@ -114,7 +114,6 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
   const [footerTarget, setFooterTarget] = useState<HTMLDivElement | null>(null)
   const [showNotes, setShowNotes] = useState(false)
   const automation = useAutomationSettings()
-  const refreshAutomationAccounts = automation.retryAccounts
   const note = latestReleaseNote(APP_VERSION)
   const inPrices = section === 'prices'
   const locked = (section === 'accounts' && accountsLocked) || (inPrices && priceStatus.saving)
@@ -143,10 +142,7 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
     if (!status.changed) setPendingLeave(undefined)
   }, [])
 
-  const onAccountsChangedInSettings = useCallback(() => {
-    refreshAutomationAccounts()
-    onAccountsChanged()
-  }, [onAccountsChanged, refreshAutomationAccounts])
+  // The accounts cache is shared with the automation pages, so writes already reach their chips.
 
   function leave(target: SettingsSection | null) {
     setPendingLeave(undefined)
@@ -237,7 +233,7 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
           </header>
           <div className="settings-content" ref={content}>
             {section === 'accounts' ? (
-              <AccountsPanel onChanged={onAccountsChangedInSettings} guardRef={accountsGuard} onLockedChange={setAccountsLocked} />
+              <AccountsPanel onChanged={onAccountsChanged} guardRef={accountsGuard} onLockedChange={setAccountsLocked} />
             ) : section === 'prices' ? (
               <PriceOverridesPanel models={models} unpricedModels={unpricedModels} windowModelTokens={windowModelTokens}
                 seenModelTokens={seenModelTokens} onSaved={reprice} footerTarget={footerTarget} onStatusChange={onPriceStatusChange} />

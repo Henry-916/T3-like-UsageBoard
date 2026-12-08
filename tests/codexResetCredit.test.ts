@@ -18,7 +18,7 @@ vi.mock('../src/main/limits/probes/cli', async importActual => ({
   exchangeCli: mocks.exchange, resolveCli: mocks.resolveCli
 }))
 
-const APP_SERVER = ['-c', 'cli_auth_credentials_store="file"', 'app-server']
+const APP_SERVER = ['-c', 'features.plugins=false', '-c', 'cli_auth_credentials_store="file"', 'app-server']
 const LOGIN = '请在 T3 Code 中重新登录'
 const credits = [
   { id: 'later', resetType: 'codexRateLimits', status: 'available', expiresAt: 32_473_353_600 },
@@ -164,13 +164,13 @@ it('uses the account home for an OS-keyring login without a sandbox', async () =
   const ctx = context(undefined, '')
   const script = scriptCli('reset')
   await expect(createCodexResetCreditConsumer()(account('native'), ctx)).resolves.toBe('reset')
-  expect(script.args()).toEqual(['app-server'])
+  expect(script.args()).toEqual(['-c', 'features.plugins=false', 'app-server'])
   expect(script.env()!.CODEX_HOME).toBe(account('native').dataDir)
   expect(script.env()!.USERPROFILE).not.toBe(script.env()!.CODEX_HOME)
   expect(script.seeded()).toBeUndefined()
   expect(script.frames).toHaveLength(4)
-  expect(mocks.exchange).toHaveBeenCalledWith(expect.any(String), ['app-server'], expect.any(Object),
-    expect.any(AbortSignal), expect.any(Object), expect.any(Function),
+  expect(mocks.exchange).toHaveBeenCalledWith(expect.any(String), ['-c', 'features.plugins=false', 'app-server'],
+    expect.any(Object), expect.any(AbortSignal), expect.any(Object), expect.any(Function),
     expect.not.objectContaining({ cwd: expect.anything() }))
 })
 

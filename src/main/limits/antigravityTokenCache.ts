@@ -8,7 +8,8 @@ import { writeFileAtomic } from '../jsonFile'
 const token = z.object({
   accessToken: z.string().trim().min(1),
   refreshToken: z.string().trim().min(1).optional(),
-  expiry: z.string().refine(value => Number.isFinite(Date.parse(value))),
+  /** A rotated credential may arrive without a usable expiry; it is still the newest token. */
+  expiry: z.string().refine(value => Number.isFinite(Date.parse(value))).optional(),
   updatedAt: z.number().nonnegative()
 })
 const keySchema = z.string().regex(/^[a-f0-9]{64}$/)
@@ -26,6 +27,14 @@ export interface AntigravityTokenCache {
 export async function antigravityTokenKey(path: string | undefined, refreshToken: string): Promise<string> {
   const source = path ? pathKey(await realpath(path).catch(() => resolve(path))) : 'mem'
   return createHash('sha256').update(`${source}\0${refreshToken}`).digest('hex')
+}
+
+/**
+ * Entries holding a rotated `refresh_token` are kept until the account itself is removed or
+ * re-bound (SPEC 019 §2.1.2): the 30-day TTL only reaps access-token-only leftovers.
+ */
+function expired(value: CachedAntigravityToken, now: number): boolean {
+  return !value.refreshToken && value.updatedAt < now - retentionMs
 }
 
 export function createAntigravityTokenCache({
@@ -60,20 +69,22 @@ export function createAntigravityTokenCache({
   async function getEntry(key: string): Promise<CachedAntigravityToken | undefined> {
     await ready
     const value = entries.get(key)
-    return value && value.updatedAt >= Date.now() - retentionMs ? { ...value } : undefined
+    return value && !expired(value, Date.now()) ? { ...value } : undefined
   }
 
   return {
     getEntry,
     async getValid(key, now = Date.now()) {
       const value = await getEntry(key)
-      return value && Date.parse(value.expiry) > now + 60_000 ? value : undefined
+      if (!value?.expiry) return undefined
+      return Date.parse(value.expiry) > now + 60_000 ? value : undefined
     },
     async set(key, entry) {
       const parsed = token.safeParse(entry)
       if (!keySchema.safeParse(key).success || !parsed.success) return
       await update(() => {
-        for (const [oldKey, value] of entries) if (value.updatedAt < Date.now() - retentionMs) entries.delete(oldKey)
+        const now = Date.now()
+        for (const [oldKey, value] of entries) if (expired(value, now)) entries.delete(oldKey)
         entries.set(key, parsed.data)
       })
     },

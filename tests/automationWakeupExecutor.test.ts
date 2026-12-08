@@ -144,8 +144,7 @@ describe('createWakeupExecutor', () => {
       }
       if (call.options.env.CLAUDE_CONFIG_DIR) return readFileSync(join(call.root!, '.credentials.json'), 'utf8')
       if (call.options.env.GEMINI_HOME) {
-        call.settings = readFileSync(join(call.root!, 'antigravity-acp', 'settings.json'), 'utf8')
-        return readFileSync(join(call.root!, 'antigravity-acp', 'antigravity-oauth-token'), 'utf8')
+        return readFileSync(join(call.root!, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'utf8')
       }
     } catch { /* the credential is written before spawn; absence is asserted below */ }
     return undefined
@@ -189,7 +188,7 @@ describe('createWakeupExecutor', () => {
     expect(call.config).toBe('cli_auth_credentials_store = "file"\n')
     expect(call.args).toEqual([
       'exec', '--ephemeral', '--skip-git-repo-check', '-s', 'read-only',
-      '-c', 'model_reasoning_effort="low"', 'hi'
+      '-c', 'features.plugins=false', '-c', 'model_reasoning_effort="low"', 'hi'
     ])
     expect(call.options.env.HOME).toBe(call.root)
     expect(call.options.env.USERPROFILE).toBe(call.root)
@@ -233,7 +232,7 @@ describe('createWakeupExecutor', () => {
     expect(updateCredential).not.toHaveBeenCalled()
   })
 
-  it('runs native agy with a family model and inherits the host environment', async () => {
+  it('runs native agy with a family model inside an isolated profile', async () => {
     const credentialPath = join(tmpdir(), 'wakeup-fixture-credentials', 'antigravity-oauth-token')
     credentials.set(credentialPath, {
       auth_method: 'oauth-personal',
@@ -258,12 +257,17 @@ describe('createWakeupExecutor', () => {
       expect(call.executable).toBe(join(bin, 'agy.exe'))
       expect(call.options.shell).toBe(false)
       expect(call.options.windowsHide).toBe(true)
-      expect(call.options.env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('1')
-      expect(call.options.env.GEMINI_HOME).toBeUndefined()
+      expect(call.options.env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('true')
+      // Native auth still isolates the profile, but never forces file storage or an SSH session.
+      expect(call.options.env.GEMINI_HOME).toBe(call.root)
+      expect(call.options.env.USERPROFILE).toBe(call.root)
+      expect(call.options.env.HOME).toBe(call.root)
+      expect(call.options.env.APPDATA).toBe(call.root)
+      expect(call.options.env.LOCALAPPDATA).toBe(call.root)
+      expect(call.options.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined()
       expect(call.options.env.AGY_ACP_FORCE_FILE_STORAGE).toBeUndefined()
       expect(call.options.env.SSH_CONNECTION).toBeUndefined()
       expect(call.credential).toBeUndefined()
-      expect(call.settings).toBeUndefined()
       expect(call.options.env.GEMINI_API_KEY).toBeUndefined()
       expect(call.options.env.GOOGLE_API_KEY).toBeUndefined()
     }
@@ -273,7 +277,7 @@ describe('createWakeupExecutor', () => {
       '-p', 'hi', '--model', 'gemini-4-argon', '--effort', 'low', '--disable-slash-commands',
       '--print-timeout', '30s'
     ])
-    expect(wakeup.options.cwd).toBe(join(wakeup.root!, 'empty-cwd'))
+    expect(wakeup.options.cwd).toBe(join(wakeup.root!, 'cwd'))
     await expect(stat(createdRoot)).rejects.toMatchObject({ code: 'ENOENT' })
     expect(models.options.cwd).toBe(wakeup.options.cwd)
   })
@@ -308,7 +312,7 @@ describe('createWakeupExecutor', () => {
     expect(calls).toHaveLength(0)
   })
 
-  it('runs an inactive Antigravity account in the isolated GEMINI_HOME sandbox and caches the rotation', async () => {
+  it('runs an inactive Antigravity account through the standard CLI token path and caches the rotation', async () => {
     const credentialPath = join(tmpdir(), 'wakeup-fixture-credentials', 'antigravity-oauth-token')
     const original = {
       auth_method: 'oauth-personal',
@@ -333,7 +337,8 @@ describe('createWakeupExecutor', () => {
         return
       }
       createdRoot = call.root!
-      void writeFile(join(call.root!, 'antigravity-acp', 'antigravity-oauth-token'), JSON.stringify(rotated))
+      void writeFile(join(call.root!, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+        JSON.stringify({ ...rotated, auth_method: 'consumer' }))
         .then(() => child.finish(0))
     }
 
@@ -346,17 +351,19 @@ describe('createWakeupExecutor', () => {
     for (const call of calls) {
       expect(call.executable).toBe(join(bin, 'agy.exe'))
       expect(call.options.env.GEMINI_HOME).toBe(call.root)
-      expect(call.options.env.AGY_ACP_FORCE_FILE_STORAGE).toBe('1')
-      expect(call.options.env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('1')
-      expect(call.options.env.SSH_CONNECTION).toBe('127.0.0.1 0 127.0.0.1 0')
+      expect(call.options.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe('1')
+      expect(call.options.env.AGY_ACP_FORCE_FILE_STORAGE).toBeUndefined()
+      expect(call.options.env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('true')
+      expect(call.options.env.SSH_CONNECTION).toBeUndefined()
       expect(call.options.env.GEMINI_API_KEY).toBeUndefined()
       expect(call.options.env.GOOGLE_API_KEY).toBeUndefined()
-      expect(call.settings).toBe(JSON.stringify({ auth: { type: 'oauth-personal' } }) + '\n')
-      expect(call.options.cwd).toBe(join(call.root!, 'empty-cwd'))
+      expect(call.options.cwd).toBe(join(call.root!, 'cwd'))
       // No separate renewal command: the official CLI handles the refresh itself.
       expect(call.args).not.toContain('acp')
     }
-    expect(JSON.parse(calls[0].credential!)).toEqual(original)
+    // The seeded sandbox document converts the legacy alias without touching the source.
+    expect(JSON.parse(calls[0].credential!)).toEqual({ ...original, auth_method: 'consumer' })
+    expect(credentials.get(credentialPath)).toEqual(original)
     const wakeup = calls[1]
     expect(wakeup.args).toEqual([
       '-p', 'hi', '--model', 'gemini-4-argon', '--effort', 'low', '--disable-slash-commands',
@@ -566,5 +573,130 @@ describe('createWakeupExecutor', () => {
     expect(result).toEqual({ ok: false, reason: 'unsafe_path' })
     expect(calls).toHaveLength(0)
     await expect(stat(protectedRoot)).rejects.toMatchObject({ code: 'ENOENT' })
+})
+
+  it('reports an unknown auth method explicitly instead of credential_missing', async () => {
+    const credentialPath = join(tmpdir(), 'wakeup-fixture-credentials', 'antigravity-business.json')
+    credentials.set(credentialPath, {
+      auth_method: 'oauth-business',
+      token: { access_token: 'fixture-access', refresh_token: 'fixture-refresh', expiry: FUTURE }
+    })
+    const result = await createWakeupExecutor(deps())(
+      request('antigravity', [credentialPath], 'gemini-5h', false)
+    )
+    expect(result).toEqual({ ok: false, reason: 'unsupported_auth_method' })
+    expect(calls).toHaveLength(0)
+  })
+
+  it('caches the first refresh token rotated from an access-only seed', async () => {
+    const credentialPath = join(tmpdir(), 'wakeup-fixture-credentials', 'antigravity-access-only.json')
+    const original = {
+      auth_method: 'consumer',
+      token: { access_token: 'access-only-fixture' }
+    }
+    credentials.set(credentialPath, original)
+    const tokenCache = {
+      getEntry: vi.fn(async () => undefined),
+      getValid: vi.fn(async () => undefined),
+      set: vi.fn(async () => undefined),
+      invalidate: vi.fn(async () => undefined)
+    }
+    behavior = (call, child) => {
+      if (call.args[0] === 'models') {
+        child.print(MODELS)
+        child.finish(0)
+        return
+      }
+      void writeFile(join(call.root!, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), JSON.stringify({
+        auth_method: 'consumer',
+        token: { access_token: 'rotated-access', refresh_token: 'rotated-refresh' }
+      })).then(() => child.finish(0))
+    }
+    const result = await createWakeupExecutor(deps({ tokenCache }))(
+      request('antigravity', [credentialPath], 'gemini-5h', false)
+    )
+    expect(result).toEqual({ ok: true })
+    expect(tokenCache.set).toHaveBeenCalledWith(expect.stringMatching(/^[a-f0-9]{64}$/), {
+      accessToken: 'rotated-access',
+      refreshToken: 'rotated-refresh',
+      updatedAt: Date.parse('2029-01-01T00:00:00.000Z')
+    })
+    // The shared key is the access-token fallback, so a later run can reuse the rotation.
+    expect(tokenCache.getEntry).toHaveBeenCalledWith(expect.stringMatching(/^[a-f0-9]{64}$/))
+  })
+
+  it('holds an aborted agy sandbox past the old bound until the CLI confirms exit', async () => {
+    const credentialPath = join(tmpdir(), 'wakeup-fixture-credentials', 'antigravity-abort.json')
+    credentials.set(credentialPath, {
+      auth_method: 'consumer',
+      token: { access_token: 'fixture-access', refresh_token: 'fixture-refresh', expiry: FUTURE }
+    })
+    const controller = new AbortController()
+    let wakeupChild: FakeChild | undefined
+    let root = ''
+    let settled = false
+    let ready!: () => void
+    const spawned = new Promise<void>(resolve => { ready = resolve })
+    behavior = (call, child) => {
+      if (call.args[0] === 'models') {
+        child.print(MODELS)
+        child.finish(0)
+        return
+      }
+      wakeupChild = child
+      root = call.root!
+      // The CLI stays alive until the test confirms an exit.
+      ready()
+    }
+    const running = createWakeupExecutor(deps())({
+      ...request('antigravity', [credentialPath], 'gemini-5h'),
+      signal: controller.signal
+    })
+    void running.then(() => { settled = true })
+    await spawned
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      controller.abort()
+      // Past the previous 2s reap bound: no cleanup and no result while the PID is unconfirmed.
+      vi.advanceTimersByTime(2500)
+      await Promise.resolve()
+      expect(settled).toBe(false)
+      await expect(stat(root)).resolves.toBeDefined()
+    } finally {
+      vi.useRealTimers()
+    }
+
+    wakeupChild!.finish(0)
+    expect(await running).toEqual({ ok: false, reason: 'cancelled' })
+    await expect(stat(root)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('observes a synchronous agy exit during terminate before cleaning', async () => {
+    const credentialPath = join(tmpdir(), 'wakeup-fixture-credentials', 'antigravity-sync.json')
+    credentials.set(credentialPath, {
+      auth_method: 'consumer',
+      token: { access_token: 'fixture-access', refresh_token: 'fixture-refresh', expiry: FUTURE }
+    })
+    const controller = new AbortController()
+    let root = ''
+    behavior = (call, child) => {
+      if (call.args[0] === 'models') {
+        child.print(MODELS)
+        child.finish(0)
+        return
+      }
+      root = call.root!
+    }
+    // terminate closes the child synchronously: the reap observer must already be attached.
+    const terminate = vi.fn(async (child: unknown) => { (child as FakeChild).finish(0) })
+    const running = createWakeupExecutor(deps({ terminate }))({
+      ...request('antigravity', [credentialPath], 'gemini-5h'),
+      signal: controller.signal
+    })
+    await vi.waitFor(() => expect(root).not.toBe(''))
+    controller.abort()
+    expect(await running).toEqual({ ok: false, reason: 'cancelled' })
+    expect(terminate).toHaveBeenCalledOnce()
+    await expect(stat(root)).rejects.toMatchObject({ code: 'ENOENT' })
   })
 })

@@ -1,25 +1,30 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename } from 'node:path'
 import { z } from 'zod'
 import type { DiscoveredAccount } from '../../../shared/types'
 import type { LimitsProbeContext, LimitsProbeResult, LimitWindow } from '../../../shared/limitsTypes'
 import { antigravityFamilyKey } from '../../../shared/usageLimits'
 import { credentialEmail, normalizeEmail } from '../../accounts/identities'
 import { killWindowsTree } from '../../processTree'
-import { antigravityTokenKey, createAntigravityTokenCache, type AntigravityTokenCache } from '../antigravityTokenCache'
+import { antigravityTokenKey, createAntigravityTokenCache, type AntigravityTokenCache, type CachedAntigravityToken } from '../antigravityTokenCache'
 import { cliToken } from '../../accounts/antigravityToken'
-import { isolatedCliEnvironment, resolveAgyCli } from './cli'
+import {
+  agyAuthMethod, agyTokenExpiry, createAgyScratch, readAgyScratchToken, removeAgyScratch,
+  UnsupportedAgyAuthMethodError, type AgyCredential, type AgyScratch
+} from '../../accounts/antigravityCli'
+import { resolveAgyCli } from './cli'
 
 type Spawn = typeof spawn
-type CliToken = z.infer<typeof cliToken>
-type AuthMethod = 'oauth-personal' | 'oauth-business'
+type CliToken = AgyCredential
 
 const MAX_CAPTURE_BYTES = 1024 * 1024
-/** Failure output that means the stored login is no longer usable. */
-const loginRequired = /Please sign in|invalid_grant|revoked|sign-in required|No browser is available here|https:\/\/accounts\.google\.com\//i
+/**
+ * Only an explicit OAuth rejection means the login is unusable (SPEC 019 §2.1.2). A missing
+ * sandbox file (`Please sign in`), a browser prompt, an unsupported auth method, a timeout or a
+ * process failure must never be reported as `expired` or clear the rotation cache.
+ */
+const oauthRejected = /\binvalid_grant\b|token (?:has been |was )?revoked|revoked token|refresh[_ ]token[_ ]revoked|refresh token (?:is )?(?:revoked|invalid)|refresh rejected/i
 
 const usageBucket = z.object({
   id: z.string().trim().min(1),
@@ -102,14 +107,14 @@ export function trackAntigravityJob<T>(promise: Promise<T>): Promise<T> {
   return track(promise)
 }
 
-/** Host environment for the official CLI: no forced home, no API keys, no auto-update. */
-function nativeEnvironment(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: '1' }
-  for (const key of Object.keys(env)) {
-    if (/^(?:GEMINI_API_KEY|GOOGLE_API_KEY)$/i.test(key)) delete env[key]
-  }
-  return env
-}
+/** Host-safe environment and scratch root are created by `accounts/antigravityCli`. */
+
+/**
+ * Bounded stop attempts. The confirmation timer never releases the sandbox on its own: the
+ * physical limiter slot stays held until the OS reports the CLI exited (SPEC 019 §2.1.1).
+ */
+const ABORT_RETRY_MS = 1500
+const ABORT_CONFIRM_MS = 5000
 
 function runAgy(
   executable: string, args: string[],
@@ -123,33 +128,56 @@ function runAgy(
     let settled = false
     let aborted = false
     let child: ChildProcess | undefined
-    let cleanupTimer: ReturnType<typeof setTimeout> | undefined
+    let retryTimer: ReturnType<typeof setTimeout> | undefined
+    let confirmTimer: ReturnType<typeof setTimeout> | undefined
+    const alive = (running: ChildProcess): boolean =>
+      running.exitCode === null && running.signalCode === null
+    const releaseStdio = (running: ChildProcess): void => {
+      // Wedged grandchildren can hold the pipes open after the CLI itself exited.
+      running.stdout?.destroy()
+      running.stderr?.destroy()
+    }
     const finish = (kind: CommandRun['kind']): void => {
       if (settled) return
       settled = true
       signal.removeEventListener('abort', abort)
-      if (cleanupTimer) clearTimeout(cleanupTimer)
+      if (retryTimer) clearTimeout(retryTimer)
+      if (confirmTimer) clearTimeout(confirmTimer)
       resolve({ kind, stdout, stderr })
+    }
+    function stop(running: ChildProcess): void {
+      if (process.platform === 'win32' && running.pid) {
+        void killWindowsTree(running.pid, () => alive(running))
+          .catch(() => undefined)
+          .then(() => { if (alive(running)) running.kill('SIGKILL') })
+        return
+      }
+      running.kill('SIGKILL')
     }
     function abort(): void {
       if (aborted) return
       aborted = true
       const running = child
-      if (!running) return
-      if (process.platform === 'win32' && running.pid) {
-        void killWindowsTree(running.pid, () => running.exitCode === null && running.signalCode === null)
-          .catch(() => undefined)
-          .then(() => {
-            if (running.exitCode === null && running.signalCode === null) running.kill('SIGKILL')
-          })
-      } else running.kill('SIGKILL')
-      // A wedged child must not keep the probe (and its sandbox) alive after cancellation.
-      cleanupTimer = setTimeout(() => {
-        running.stdout?.destroy()
-        running.stderr?.destroy()
+      if (!running) {
+        // No process was ever started, so nothing physical can still write the sandbox.
         finish('aborted')
-      }, 1500)
-      cleanupTimer.unref?.()
+        return
+      }
+      stop(running)
+      // Cancellation must not finish before the CLI really exited: the sandbox token is read
+      // and unlinked right afterwards, so a still-running process could corrupt the rotation.
+      retryTimer = setTimeout(() => {
+        if (!settled && aborted && alive(running)) stop(running)
+      }, ABORT_RETRY_MS)
+      retryTimer.unref?.()
+      confirmTimer = setTimeout(() => {
+        if (settled || alive(running)) return
+        // Exit confirmed but its stdio never closed (a wedged descendant holds the pipes):
+        // release them so 'close' can arrive and the sandbox can be cleaned.
+        releaseStdio(running)
+        finish('aborted')
+      }, ABORT_CONFIRM_MS)
+      confirmTimer.unref?.()
     }
     try {
       child = options.spawn(executable, args, {
@@ -170,6 +198,10 @@ function runAgy(
     child.stderr?.setEncoding('utf8')
     child.stderr?.on('data', (chunk: string) => {
       if (stderr.length < MAX_CAPTURE_BYTES) stderr += chunk.slice(0, MAX_CAPTURE_BYTES - stderr.length)
+    })
+    child.once('exit', () => {
+      // A cancelled run whose descendants hold the pipes still gets its stdio released.
+      if (aborted) releaseStdio(child!)
     })
     child.once('error', () => finish(aborted ? 'aborted' : 'failed'))
     child.once('close', code => finish(aborted ? 'aborted' : code === 0 ? 'ok' : 'failed'))
@@ -251,11 +283,11 @@ function usageWindows(
 function interpretUsage(run: CommandRun, requestedAt: number): LimitsProbeResult {
   const output = `${run.stdout}\n${run.stderr}`
   if (run.kind !== 'ok') {
-    return loginRequired.test(output) ? { kind: 'failed', reason: 'expired' } : { kind: 'failed' }
+    return oauthRejected.test(output) ? { kind: 'failed', reason: 'expired' } : { kind: 'failed' }
   }
   const body = usageOutput.safeParse(parseUsageOutput(run.stdout))
   if (!body.success || body.data.status !== 'SUCCESS' || body.data.command.name !== 'usage') {
-    return loginRequired.test(output) ? { kind: 'failed', reason: 'expired' } : { kind: 'failed' }
+    return oauthRejected.test(output) ? { kind: 'failed', reason: 'expired' } : { kind: 'failed' }
   }
   const windows = usageWindows(body.data.command.data, requestedAt)
   return windows.length ? { kind: 'ok', windows } : { kind: 'failed' }
@@ -282,9 +314,22 @@ async function runActive(
   const executable = await (deps.resolveCli ?? resolveAgyCli)()
   ctx.signal.throwIfAborted()
   if (!executable) return { kind: 'failed', reason: 'cli_missing' }
-  const run = await runAgy(executable, ['usage', '--json'], {
-    env: nativeEnvironment(), signal: ctx.signal, spawn: deps.spawn ?? spawn
-  })
+  let scratch: AgyScratch | undefined
+  let run: CommandRun | undefined
+  try {
+    // Native auth: an isolated profile, but the Windows session credential stays visible.
+    scratch = await createAgyScratch({
+      mode: 'native', ...(deps.tempRoot ? { tempRoot: deps.tempRoot } : {}), signal: ctx.signal
+    })
+    run = await runAgy(executable, ['usage', '--json'], {
+      cwd: scratch.cwd, env: scratch.env, signal: ctx.signal, spawn: deps.spawn ?? spawn
+    })
+  } catch {
+    return { kind: 'failed' }
+  } finally {
+    if (scratch) await removeAgyScratch(scratch)
+  }
+  if (!run) return { kind: 'failed' }
   const result = interpretUsage(run, now())
   if (result.kind !== 'ok') return result
   await reportEmail(account, decodeCredential(account.currentCredential), ctx)
@@ -294,7 +339,6 @@ async function runActive(
 interface SandboxOptions {
   executable: string
   original: CliToken
-  authMethod: AuthMethod
   sourceRefreshToken?: string
   cacheKey?: string
   tokenCache: AntigravityTokenCache
@@ -304,37 +348,50 @@ interface SandboxOptions {
   deps: AntigravityProbeDeps
 }
 
-const laterExpiry = (cachedExpiry: string, current: string | undefined): boolean => {
-  const cachedAt = Date.parse(cachedExpiry)
+const laterExpiry = (cachedExpiry: string | undefined, current: string | undefined): boolean => {
+  const cachedAt = Date.parse(cachedExpiry ?? '')
   const currentAt = Date.parse(current ?? '')
   return Number.isFinite(cachedAt) && (!Number.isFinite(currentAt) || cachedAt > currentAt)
 }
 
+/**
+ * A rotation that landed after this credential was read is still the newest usable token. A
+ * cached entry without an expiry is accepted when it carries a refresh token, because only a
+ * validated rotation is ever stored.
+ */
+const cachedIsNewest = (
+  cached: CachedAntigravityToken, sourceRefreshToken: string | undefined, currentExpiry: string | undefined
+): boolean => {
+  if (cached.refreshToken !== undefined && cached.refreshToken !== sourceRefreshToken) return true
+  if (cached.refreshToken !== undefined && cached.expiry === undefined) return true
+  return laterExpiry(cached.expiry, currentExpiry)
+}
+
+/**
+ * Persist a sandbox rotation before cleanup, even when the run failed or was cancelled.
+ * Returns true when a validated, changed token was written to the cache. A malformed expiry
+ * never discards usable access/refresh material; it is omitted or replaced by the seed expiry.
+ */
 async function writeBackToken(
-  path: string, written: CliToken['token'], options: SandboxOptions
-): Promise<void> {
-  if (!options.cacheKey) return
-  const raw = await readFile(path, 'utf8').catch(() => undefined)
-  if (raw === undefined) return
-  let parsed: unknown
-  try { parsed = JSON.parse(raw) } catch { return }
-  const next = cliToken.safeParse(parsed)
-  if (!next.success) return
-  const token = next.data.token
+  scratch: AgyScratch, written: CliToken['token'], options: SandboxOptions
+): Promise<boolean> {
+  if (!options.cacheKey) return false
+  const token = await readAgyScratchToken(scratch)
+  if (!token) return false
   const changed = token.access_token !== written.access_token
     || (token.refresh_token ?? undefined) !== (written.refresh_token ?? undefined)
     || (token.expiry ?? undefined) !== (written.expiry ?? undefined)
-  if (!changed) return
-  const expiry = token.expiry ?? written.expiry
-  if (!expiry || !Number.isFinite(Date.parse(expiry))) return
+  if (!changed) return false
+  const expiry = agyTokenExpiry(token.expiry, written.expiry)
   await options.tokenCache.set(options.cacheKey, {
     accessToken: token.access_token,
     ...(token.refresh_token ?? written.refresh_token ?? options.sourceRefreshToken
       ? { refreshToken: token.refresh_token ?? written.refresh_token ?? options.sourceRefreshToken }
       : {}),
-    expiry,
+    ...(expiry ? { expiry } : {}),
     updatedAt: options.now()
   })
+  return true
 }
 
 async function runSandbox(options: SandboxOptions): Promise<LimitsProbeResult> {
@@ -343,67 +400,56 @@ async function runSandbox(options: SandboxOptions): Promise<LimitsProbeResult> {
   let token = original.token
   if (options.cacheKey) {
     const cached = await tokenCache.getEntry(options.cacheKey)
-    const rotated = cached?.refreshToken !== undefined && cached.refreshToken !== options.sourceRefreshToken
-    // A rotation that landed after this credential was read is still the newest usable token.
-    if (cached && (rotated || laterExpiry(cached.expiry, token.expiry))) {
+    if (cached && cachedIsNewest(cached, options.sourceRefreshToken, token.expiry)) {
       token = {
         ...token,
         access_token: cached.accessToken,
         ...(cached.refreshToken ?? options.sourceRefreshToken
           ? { refresh_token: cached.refreshToken ?? options.sourceRefreshToken }
           : {}),
-        expiry: cached.expiry
+        ...(cached.expiry ? { expiry: cached.expiry } : {})
       }
     }
   }
   if (ctx.signal.aborted) return { kind: 'failed' }
 
-  let root: string | undefined
-  let tokenPath: string | undefined
+  let scratch: AgyScratch | undefined
+  let persisted = false
   let result: LimitsProbeResult = { kind: 'failed' }
   try {
-    root = await mkdtemp(join(options.deps.tempRoot ?? tmpdir(), 'usage-agy-usage-'))
-    const app = join(root, 'antigravity-acp')
-    const cwd = join(root, 'cwd')
-    await mkdir(app)
-    await mkdir(cwd)
-    tokenPath = join(app, 'antigravity-oauth-token')
-    await writeFile(join(app, 'settings.json'), `${JSON.stringify({ auth: { type: options.authMethod } })}\n`,
-      { signal: ctx.signal })
-    await writeFile(tokenPath, JSON.stringify({ ...original, token }), { signal: ctx.signal, mode: 0o600 })
-
-    const env = isolatedCliEnvironment('GEMINI_HOME', root, {
-      AGY_ACP_FORCE_FILE_STORAGE: '1',
-      AGY_CLI_DISABLE_AUTO_UPDATE: '1',
-      SSH_CONNECTION: '127.0.0.1 0 127.0.0.1 0'
+    // File auth: the standard CLI path, not the login flow's `antigravity-acp` directory.
+    scratch = await createAgyScratch({
+      mode: 'file', credential: { ...original, token },
+      ...(options.deps.tempRoot ? { tempRoot: options.deps.tempRoot } : {}), signal: ctx.signal
     })
     const run = await runAgy(options.executable, ['usage', '--json'], {
-      cwd, env, signal: ctx.signal, spawn: options.deps.spawn ?? spawn
+      cwd: scratch.cwd, env: scratch.env, signal: ctx.signal, spawn: options.deps.spawn ?? spawn
     })
-    // Persist a rotation before cleanup: it remains useful for a later switch even after abort.
-    await writeBackToken(tokenPath, token, options)
-
     result = interpretUsage(run, options.now())
-    if (result.kind === 'ok') {
-      await reportEmail(options.account, original, ctx)
-      result = {
-        ...result,
-        fingerprint: sha256(`antigravity-cli\0${options.sourceRefreshToken || original.token.access_token}`)
-      }
-    } else if (result.kind === 'failed' && result.reason === 'expired'
-      && options.cacheKey && !ctx.signal.aborted) {
-      await tokenCache.invalidate(options.cacheKey)
-    }
   } catch {
     result = { kind: 'failed' }
   } finally {
-    // Remove the secret first; recursive removal also retries if the CLI still has it open.
-    if (tokenPath) await unlink(tokenPath).catch(() => undefined)
-    if (root) {
-      await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(async () => {
-        if (tokenPath) await unlink(tokenPath).catch(() => undefined)
-      })
+    // The rotation is read unconditionally, and a cache write failure must never skip the
+    // secret unlink or the scratch removal.
+    try {
+      if (scratch) persisted = await writeBackToken(scratch, token, options)
+    } catch {
+      persisted = false
+    } finally {
+      if (scratch) await removeAgyScratch(scratch)
     }
+  }
+  if (result.kind === 'ok') {
+    await reportEmail(options.account, original, ctx)
+    return {
+      ...result,
+      fingerprint: sha256(`antigravity-cli\0${options.sourceRefreshToken || original.token.access_token}`)
+    }
+  }
+  if (result.kind === 'failed' && result.reason === 'expired'
+    && options.cacheKey && !ctx.signal.aborted && !persisted) {
+    // Never invalidate a token this very run just rotated (SPEC 019 §2.1.2).
+    await tokenCache.invalidate(options.cacheKey)
   }
   return result
 }
@@ -432,21 +478,26 @@ async function runInactive(
     break
   }
   if (!original) return { kind: 'unsupported' }
-
-  const storedMethod = original.auth_method === 'consumer' ? 'oauth-personal' : original.auth_method
-  if (storedMethod != null && storedMethod !== 'oauth-personal' && storedMethod !== 'oauth-business') {
-    return { kind: 'unsupported' }
+  try {
+    // Validated up front: the scratch seed must never guess an unknown method.
+    agyAuthMethod(original.auth_method)
+  } catch (error) {
+    if (error instanceof UnsupportedAgyAuthMethodError) {
+      // A configuration/format problem, never a login failure: keep the last quota (stale).
+      return { kind: 'failed', reason: 'unsupported_auth_method' }
+    }
+    throw error
   }
-  const authMethod: AuthMethod = storedMethod === 'oauth-business' ? 'oauth-business' : 'oauth-personal'
 
   const sourceRefreshToken = original.token.refresh_token
-  const serialKey = await antigravityTokenKey(credentialPath, sourceRefreshToken ?? original.token.access_token)
-  const cacheKey = sourceRefreshToken
-    ? await antigravityTokenKey(credentialPath, sourceRefreshToken)
-    : undefined
-  return serialize(serialKey, () => runSandbox({
-    executable, original, authMethod, ...(sourceRefreshToken ? { sourceRefreshToken } : {}),
-    ...(cacheKey ? { cacheKey } : {}), tokenCache, account, ctx, now, deps
+  // A credential with only an access token still gets a stable key, so the first rotation
+  // that adds a refresh token is persisted instead of being discarded.
+  const stableKey = await antigravityTokenKey(
+    credentialPath, sourceRefreshToken ?? original.token.access_token
+  )
+  return serialize(stableKey, () => runSandbox({
+    executable, original, ...(sourceRefreshToken ? { sourceRefreshToken } : {}),
+    cacheKey: stableKey, tokenCache, account, ctx, now, deps
   }))
 }
 

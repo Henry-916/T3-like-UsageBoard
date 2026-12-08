@@ -2,6 +2,7 @@ import type { LimitsProbeContext, LimitsProbeResult, LimitWindow } from '../../.
 import type { DiscoveredAccount } from '../../../shared/types'
 import { APP_VERSION } from '../../../shared/version'
 import { clamp, cliEnvironment, exchangeCli, fingerprint, iso, number, record, resolveCli, safeCliHome, text } from './cli'
+import { codexAppServerArgs } from './codexLaunch'
 import { CODEX_APP_SERVER_ARGS, readCodexOAuthSource, withCodexAuthSandbox } from './codexSandbox'
 
 const WEEK = 7 * 24 * 60
@@ -131,6 +132,7 @@ export async function probeCodex(account: DiscoveredAccount, ctx: LimitsProbeCon
     // and its own credential store applies — never force the file store flag.
     const dataDir = await safeCliHome(account)
     if (!dataDir) return { kind: 'unsupported' }
-    return await readRateLimits(executable, ['app-server'], cliEnvironment('CODEX_HOME', dataDir), ctx, unavailable)
+    return await readRateLimits(executable, codexAppServerArgs({ fileTokenStore: false }),
+      cliEnvironment('CODEX_HOME', dataDir), ctx, unavailable)
   } catch { return { kind: 'failed' } }
 }

@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { DiscoveredAccount } from '../../../shared/types'
 import { credentialCandidates, isolatedCliEnvironment, record, safeCliDirectory, text } from './cli'
+import { codexAppServerArgs } from './codexLaunch'
 
 /**
  * Shared Codex sandbox plumbing (SPEC 018 §2.1.2): one place that seeds an isolated
@@ -39,7 +40,7 @@ export type CodexCredentialReader = (path: string) => Promise<unknown>
 export type UpdateCredential = (filePath: string, expectedRaw: string, nextRaw: string) => Promise<boolean>
 
 /** Arguments that make the official CLI use the sandbox `auth.json` instead of a keyring. */
-export const CODEX_APP_SERVER_ARGS: readonly string[] = ['-c', 'cli_auth_credentials_store="file"', 'app-server']
+export const CODEX_APP_SERVER_ARGS: readonly string[] = codexAppServerArgs({ fileTokenStore: true })
 
 const CODEX_CONFIG_TOML = 'cli_auth_credentials_store = "file"\n'
 

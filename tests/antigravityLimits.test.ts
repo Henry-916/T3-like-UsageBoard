@@ -7,7 +7,7 @@ import { PassThrough } from 'node:stream'
 import type { ChildProcess, spawn } from 'node:child_process'
 import { expect, it, vi } from 'vitest'
 import {
-  createAntigravityProbe, waitForAntigravityRenewals, type AntigravityProbeDeps
+  createAntigravityProbe, serializeAntigravityCredential, waitForAntigravityRenewals, type AntigravityProbeDeps
 } from '../src/main/limits/probes/antigravity'
 import { antigravityTokenKey, createAntigravityTokenCache } from '../src/main/limits/antigravityTokenCache'
 import type { LimitsProbeContext } from '../src/shared/limitsTypes'
@@ -98,17 +98,32 @@ const usage = (buckets: unknown[], groupName?: string) => JSON.stringify({
   command: { name: 'usage', data: { groups: [{ ...(groupName ? { name: groupName } : {}), buckets }] } }
 })
 
-it('reads the active account through native agy usage without a credential sandbox', async () => {
+it('reads the active account through native agy usage in an isolated profile', async () => {
+  let root = ''
   const { calls, deps } = fixture((call, child) => {
+    root = dirname(call.options.cwd!)
     expect(call.executable).toBe('C:/fixture/agy.exe')
     expect(call.args).toEqual(['usage', '--json'])
-    expect(call.options.cwd).toBeUndefined()
+    expect(call.options.cwd).toBe(join(root, 'cwd'))
     expect(call.options.shell).toBe(false)
     expect(call.options.windowsHide).toBe(true)
     expect(call.options.stdio).toEqual(['ignore', 'pipe', 'pipe'])
-    expect(call.options.env.GEMINI_HOME).toBeUndefined()
+    // Native auth isolates the profile so no host MCP config is discovered...
+    expect(call.options.env.GEMINI_HOME).toBe(root)
+    expect(call.options.env.USERPROFILE).toBe(root)
+    expect(call.options.env.HOME).toBe(root)
+    expect(call.options.env.APPDATA).toBe(root)
+    expect(call.options.env.LOCALAPPDATA).toBe(root)
+    if (process.platform === 'win32' && /^[a-z]:[\\/]/i.test(root)) {
+      expect(call.options.env.HOMEDRIVE).toBe(root.slice(0, 2))
+      expect(call.options.env.HOMEPATH).toBe(root.slice(2))
+    }
+    // ...but the Windows session credential stays visible to CredReadW.
+    expect(call.options.env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('true')
+    expect(call.options.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined()
     expect(call.options.env.AGY_ACP_FORCE_FILE_STORAGE).toBeUndefined()
-    expect(call.options.env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('1')
+    expect(call.options.env.SSH_CONNECTION).toBeUndefined()
+    expect(call.options.env.SSH_CLIENT).toBeUndefined()
     expect(call.options.env.GEMINI_API_KEY).toBeUndefined()
     expect(call.options.env.GOOGLE_API_KEY).toBeUndefined()
     child.stdout.write(usage([{
@@ -118,9 +133,13 @@ it('reads the active account through native agy usage without a credential sandb
     child.finish(0)
   })
   const reportEmail = vi.fn(async () => undefined)
-  const saved = { GEMINI_API_KEY: process.env.GEMINI_API_KEY, GOOGLE_API_KEY: process.env.GOOGLE_API_KEY }
+  const saved = {
+    GEMINI_API_KEY: process.env.GEMINI_API_KEY, GOOGLE_API_KEY: process.env.GOOGLE_API_KEY,
+    SSH_CONNECTION: process.env.SSH_CONNECTION
+  }
   process.env.GEMINI_API_KEY = 'host-fixture'
   process.env.GOOGLE_API_KEY = 'host-fixture'
+  process.env.SSH_CONNECTION = '10.0.0.1 1000 10.0.0.2 22'
   try {
     const result = await createAntigravityProbe(deps())(
       { ...account, current: true }, context({ reportEmail })
@@ -142,6 +161,7 @@ it('reads the active account through native agy usage without a credential sandb
   }
   expect(calls).toHaveLength(1)
   expect(reportEmail).not.toHaveBeenCalled()
+  await expect(stat(root)).rejects.toMatchObject({ code: 'ENOENT' })
 })
 
 it('reports a locally decoded id_token email and tolerates a leading log line', async () => {
@@ -160,24 +180,26 @@ it('reports a locally decoded id_token email and tolerates a leading log line', 
   expect(reportEmail).toHaveBeenCalledWith('fixture@example.com')
 })
 
-it('runs an inactive account in an isolated sandbox and persists the rotated token', async () => {
+it('runs an inactive account through the standard CLI token path and persists the rotation', async () => {
   const tokenCache = createAntigravityTokenCache()
   const key = await antigravityTokenKey(TOKEN_PATH, 'source-refresh')
   let root = ''
   let sandboxToken: Record<string, unknown> | undefined
   const { deps } = fixture(async (call, child) => {
     root = dirname(call.options.cwd!)
+    const tokenPath = join(root, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
     expect(call.args).toEqual(['usage', '--json'])
     expect(call.options.cwd).toBe(join(root, 'cwd'))
     expect(call.options.env.GEMINI_HOME).toBe(root)
-    expect(call.options.env.AGY_ACP_FORCE_FILE_STORAGE).toBe('1')
-    expect(call.options.env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('1')
-    expect(call.options.env.SSH_CONNECTION).toBe('127.0.0.1 0 127.0.0.1 0')
+    expect(call.options.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe('1')
+    expect(call.options.env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('true')
+    // The standard CLI path no longer fakes an SSH session.
+    expect(call.options.env.SSH_CONNECTION).toBeUndefined()
+    expect(call.options.env.AGY_ACP_FORCE_FILE_STORAGE).toBeUndefined()
     expect(call.options.env.GEMINI_API_KEY).toBeUndefined()
-    expect(JSON.parse(await readFile(join(root, 'antigravity-acp', 'settings.json'), 'utf8')))
-      .toEqual({ auth: { type: 'oauth-personal' } })
-    sandboxToken = JSON.parse(await readFile(join(root, 'antigravity-acp', 'antigravity-oauth-token'), 'utf8'))
-    await writeFile(join(root, 'antigravity-acp', 'antigravity-oauth-token'), JSON.stringify({
+    await expect(stat(join(root, 'antigravity-acp'))).rejects.toMatchObject({ code: 'ENOENT' })
+    sandboxToken = JSON.parse(await readFile(tokenPath, 'utf8'))
+    await writeFile(tokenPath, JSON.stringify({
       ...cliToken,
       token: { access_token: 'rotated-access', refresh_token: 'rotated-refresh', expiry: '2026-12-09T00:00:00Z' }
     }))
@@ -218,7 +240,9 @@ it('merges a cached rotation into the sandbox token before probing', async () =>
   let written: Record<string, unknown> | undefined
   const { deps } = fixture(async (_call, child) => {
     const root = dirname(_call.options.cwd!)
-    written = JSON.parse(await readFile(join(root, 'antigravity-acp', 'antigravity-oauth-token'), 'utf8'))
+    written = JSON.parse(await readFile(
+      join(root, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'utf8'
+    ))
     child.stdout.write(usage([{ id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.5 }]))
     child.finish(0)
   })
@@ -287,7 +311,7 @@ it('keeps a disabled 5-hour bucket without remaining_fraction when its family we
   })
 })
 
-it('maps a missing CLI, unsupported credential and expired login to fixed reasons', async () => {
+it('maps a missing CLI and unsupported credential to fixed results without guessing a login state', async () => {
   const missing = fixture(() => undefined)
   expect(await createAntigravityProbe(missing.deps({ resolveCli: async () => undefined }))(
     { ...account, current: true }, context()
@@ -299,13 +323,68 @@ it('maps a missing CLI, unsupported credential and expired login to fixed reason
     account, context({ readCredential: async () => 'bare-access-token' })
   )).toEqual({ kind: 'unsupported' })
   expect(unsupported.calls).toHaveLength(0)
+})
 
-  const expired = fixture((_call, child) => {
+it('reports a sign-in prompt as a non-expired failure and only a real OAuth rejection as expired', async () => {
+  // SPEC 019 §2.1.2: a missing sandbox token must not read as "login expired".
+  let root = ''
+  const signIn = fixture((call, child) => {
+    root = dirname(call.options.cwd!)
     child.stderr.write('Please sign in to continue\n')
     child.finish(1)
   })
-  expect(await createAntigravityProbe(expired.deps())({ ...account, current: true }, context()))
+  expect(await createAntigravityProbe(signIn.deps())(
+    account, context({ readCredential: async () => cliToken })
+  )).toEqual({ kind: 'failed' })
+  await expect(stat(root)).rejects.toMatchObject({ code: 'ENOENT' })
+
+  const browser = fixture((_call, child) => {
+    child.stderr.write('No browser is available here\nUnknown auth method\n')
+    child.finish(1)
+  })
+  expect(await createAntigravityProbe(browser.deps())(
+    account, context({ readCredential: async () => cliToken })
+  )).toEqual({ kind: 'failed' })
+
+  const revoked = fixture((_call, child) => {
+    child.stderr.write('oauth token refresh rejected: invalid_grant\n')
+    child.finish(1)
+  })
+  expect(await createAntigravityProbe(revoked.deps())({ ...account, current: true }, context()))
     .toEqual({ kind: 'failed', reason: 'expired' })
+})
+
+it('refuses to guess an unknown or missing auth_method without running the sandbox', async () => {
+  for (const auth_method of ['oauth-business', undefined]) {
+    const tokenCache = createAntigravityTokenCache()
+    const { calls, deps } = fixture(() => undefined)
+    const credential = auth_method === undefined
+      ? { token: cliToken.token }
+      : { ...cliToken, auth_method }
+    // A configuration/format problem, not a login failure: the last quota stays visible (stale).
+    expect(await createAntigravityProbe(deps({ tokenCache }))(
+      account, context({ readCredential: async () => credential })
+    )).toEqual({ kind: 'failed', reason: 'unsupported_auth_method' })
+    expect(calls).toHaveLength(0)
+  }
+})
+
+it('maps the legacy oauth-personal alias to consumer and passes gcp through', async () => {
+  for (const [stored, expected] of [['oauth-personal', 'consumer'], ['consumer', 'consumer'], ['gcp', 'gcp']] as const) {
+    let seeded: Record<string, unknown> | undefined
+    const { deps } = fixture(async (call, child) => {
+      const root = dirname(call.options.cwd!)
+      seeded = JSON.parse(await readFile(
+        join(root, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'utf8'
+      ))
+      child.stdout.write(usage([{ id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.5 }]))
+      child.finish(0)
+    })
+    const result = await createAntigravityProbe(deps())(account,
+      context({ readCredential: async () => ({ ...cliToken, auth_method: stored }) }))
+    expect(result.kind).toBe('ok')
+    expect(seeded).toMatchObject({ auth_method: expected, extra: 'synthetic-extra' })
+  }
 })
 
 it('invalidates a rejected sandbox credential and cleans the directory', async () => {
@@ -319,7 +398,7 @@ it('invalidates a rejected sandbox credential and cleans the directory', async (
   const { deps } = fixture((call, child) => {
     root = dirname(call.options.cwd!)
     child.stdout.write('{"status":"ERROR","command":{"name":"usage","data":{"groups":[]}}}')
-    child.stderr.write('sign-in required')
+    child.stderr.write('refresh rejected: invalid_grant')
     child.finish(0)
   })
   expect(await createAntigravityProbe(deps({ tokenCache }))(
@@ -333,6 +412,31 @@ it('invalidates a rejected sandbox credential and cleans the directory', async (
   await expect(stat(root)).rejects.toMatchObject({ code: 'ENOENT' })
 })
 
+it('keeps a rotation the failed run just wrote instead of invalidating it', async () => {
+  const tokenCache = createAntigravityTokenCache()
+  const key = await antigravityTokenKey(TOKEN_PATH, 'source-refresh')
+  await tokenCache.set(key, {
+    accessToken: 'cached-access', refreshToken: 'source-refresh',
+    expiry: '2026-12-10T00:00:00Z', updatedAt: NOW
+  })
+  const { deps } = fixture(async (call, child) => {
+    const root = dirname(call.options.cwd!)
+    await writeFile(join(root, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), JSON.stringify({
+      ...cliToken,
+      token: { access_token: 'fresh-access', refresh_token: 'fresh-refresh', expiry: '2026-12-12T00:00:00Z' }
+    }))
+    // The CLI rotated the token, then the later step still reported a revocation.
+    child.stderr.write('invalid_grant')
+    child.finish(1)
+  })
+  expect(await createAntigravityProbe(deps({ tokenCache }))(
+    account, context({ readCredential: async () => cliToken })
+  )).toEqual({ kind: 'failed', reason: 'expired' })
+  expect(await tokenCache.getEntry(key)).toMatchObject({
+    accessToken: 'fresh-access', refreshToken: 'fresh-refresh'
+  })
+})
+
 it('persists a rotation even when the caller aborts, then reports failure and cleans up', async () => {
   const tokenCache = createAntigravityTokenCache()
   const key = await antigravityTokenKey(TOKEN_PATH, 'source-refresh')
@@ -340,7 +444,7 @@ it('persists a rotation even when the caller aborts, then reports failure and cl
   let root = ''
   const { deps } = fixture(async (call, child) => {
     root = dirname(call.options.cwd!)
-    await writeFile(join(root, 'antigravity-acp', 'antigravity-oauth-token'), JSON.stringify({
+    await writeFile(join(root, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), JSON.stringify({
       ...cliToken,
       token: { access_token: 'aborted-access', refresh_token: 'aborted-refresh', expiry: '2026-12-11T00:00:00Z' }
     }))
@@ -373,4 +477,217 @@ it('waits for running probes before reporting drained', async () => {
   release()
   await drain
   expect(await probe).toMatchObject({ kind: 'ok' })
+})
+
+it('serializes the same credential while a wakeup job shares the queue, and cleans before draining', async () => {
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let root = ''
+  const { calls, deps } = fixture(async (call, child) => {
+    root = dirname(call.options.cwd!)
+    await gate
+    child.stdout.write(usage([{ id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.5 }]))
+    child.finish(0)
+  })
+  const probe = createAntigravityProbe(deps())(account, context({ readCredential: async () => cliToken }))
+  await vi.waitFor(() => expect(calls).toHaveLength(1))
+
+  // The wakeup executor joins the same per-credential queue (SPEC 018 hook kept by SPEC 019).
+  let wakeupRan = false
+  const key = await antigravityTokenKey(TOKEN_PATH, 'source-refresh')
+  const wakeup = serializeAntigravityCredential(key, async () => { wakeupRan = true })
+  await new Promise(resolve => setTimeout(resolve, 25))
+  expect(wakeupRan).toBe(false)
+  // A second probe for the same credential also waits instead of interleaving a rotation.
+  const second = createAntigravityProbe(deps())(account, context({ readCredential: async () => cliToken }))
+  await new Promise(resolve => setTimeout(resolve, 25))
+  expect(calls).toHaveLength(1)
+
+  release()
+  expect(await probe).toMatchObject({ kind: 'ok' })
+  await wakeup
+  expect(wakeupRan).toBe(true)
+  expect(await second).toMatchObject({ kind: 'ok' })
+  expect(calls).toHaveLength(2)
+  await waitForAntigravityRenewals()
+  await expect(stat(root)).rejects.toMatchObject({ code: 'ENOENT' })
+})
+
+it('persists a rotated refresh token even when the CLI dropped the expiry', async () => {
+  const tokenCache = createAntigravityTokenCache()
+  const key = await antigravityTokenKey(TOKEN_PATH, 'source-refresh')
+  const { deps } = fixture(async (call, child) => {
+    const root = dirname(call.options.cwd!)
+    await writeFile(join(root, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), JSON.stringify({
+      ...cliToken,
+      token: { access_token: 'no-expiry-access', refresh_token: 'no-expiry-refresh' }
+    }))
+    child.stdout.write(usage([{ id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.5 }]))
+    child.finish(0)
+  })
+  expect(await createAntigravityProbe(deps({ tokenCache }))(
+    account, context({ readCredential: async () => cliToken })
+  )).toMatchObject({ kind: 'ok' })
+  // The rotation is kept; the seed expiry is only a fallback, never a reason to drop it.
+  expect(await tokenCache.getEntry(key)).toMatchObject({
+    accessToken: 'no-expiry-access', refreshToken: 'no-expiry-refresh',
+    expiry: cliToken.token.expiry
+  })
+})
+
+it('caches the first refresh token rotated from an access-only seed and reuses it', async () => {
+  const tokenCache = createAntigravityTokenCache()
+  const accessOnly = {
+    auth_method: 'consumer',
+    token: { access_token: 'source-access' }
+  }
+  const key = await antigravityTokenKey(TOKEN_PATH, 'source-access')
+  let probeCount = 0
+  let secondSeed: Record<string, unknown> | undefined
+  const { deps } = fixture(async (call, child) => {
+    probeCount += 1
+    const tokenPath = join(dirname(call.options.cwd!), '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+    if (probeCount === 1) {
+      // The CLI turns the access-only seed into its first refresh token, without an expiry.
+      await writeFile(tokenPath, JSON.stringify({
+        auth_method: 'consumer',
+        token: { access_token: 'rotated-access', refresh_token: 'rotated-refresh' }
+      }))
+    } else {
+      secondSeed = JSON.parse(await readFile(tokenPath, 'utf8'))
+    }
+    child.stdout.write(usage([{ id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.5 }]))
+    child.finish(0)
+  })
+
+  expect((await createAntigravityProbe(deps({ tokenCache }))(
+    account, context({ readCredential: async () => accessOnly })
+  )).kind).toBe('ok')
+  // The cache key falls back to the access token, so the first refresh token is kept.
+  const cached = await tokenCache.getEntry(key)
+  expect(cached).toMatchObject({ accessToken: 'rotated-access', refreshToken: 'rotated-refresh' })
+  expect(cached).not.toHaveProperty('expiry')
+
+  expect((await createAntigravityProbe(deps({ tokenCache }))(
+    account, context({ readCredential: async () => accessOnly })
+  )).kind).toBe('ok')
+  expect(secondSeed?.token).toMatchObject({
+    access_token: 'rotated-access', refresh_token: 'rotated-refresh'
+  })
+  expect(probeCount).toBe(2)
+})
+
+it('reuses a cached rotation that carries no expiry', async () => {
+  const tokenCache = createAntigravityTokenCache()
+  const key = await antigravityTokenKey(TOKEN_PATH, 'source-refresh')
+  await tokenCache.set(key, {
+    accessToken: 'cached-access-no-expiry', refreshToken: 'source-refresh', updatedAt: NOW
+  })
+  let seeded: Record<string, unknown> | undefined
+  const { deps } = fixture(async (call, child) => {
+    const tokenPath = join(dirname(call.options.cwd!), '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+    seeded = JSON.parse(await readFile(tokenPath, 'utf8'))
+    child.stdout.write(usage([{ id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.5 }]))
+    child.finish(0)
+  })
+  expect((await createAntigravityProbe(deps({ tokenCache }))(
+    account, context({ readCredential: async () => cliToken })
+  )).kind).toBe('ok')
+  expect(seeded?.token).toMatchObject({ access_token: 'cached-access-no-expiry' })
+})
+
+it('omits an unparsable rotated expiry but keeps the usable tokens', async () => {
+  const tokenCache = createAntigravityTokenCache()
+  const key = await antigravityTokenKey(TOKEN_PATH, 'source-refresh')
+  const { deps } = fixture(async (call, child) => {
+    const tokenPath = join(dirname(call.options.cwd!), '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+    await writeFile(tokenPath, JSON.stringify({
+      auth_method: 'consumer',
+      token: { access_token: 'bad-expiry-access', refresh_token: 'bad-expiry-refresh', expiry: 'not-a-date' }
+    }))
+    child.stdout.write(usage([{ id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.5 }]))
+    child.finish(0)
+  })
+  expect((await createAntigravityProbe(deps({ tokenCache }))(
+    account, context({ readCredential: async () => cliToken })
+  )).kind).toBe('ok')
+  // The seed expiry is valid, so it is the documented fallback; the tokens are never discarded.
+  expect(await tokenCache.getEntry(key)).toMatchObject({
+    accessToken: 'bad-expiry-access', refreshToken: 'bad-expiry-refresh',
+    expiry: cliToken.token.expiry
+  })
+})
+
+it('cleans the sandbox even when persisting the rotation throws', async () => {
+  let root = ''
+  const tokenCache = {
+    getEntry: vi.fn(async () => undefined),
+    getValid: vi.fn(async () => undefined),
+    set: vi.fn(async () => { throw new Error('cache write failed') }),
+    invalidate: vi.fn(async () => undefined)
+  }
+  const { deps } = fixture(async (call, child) => {
+    root = dirname(call.options.cwd!)
+    await writeFile(join(root, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), JSON.stringify({
+      ...cliToken,
+      token: { access_token: 'rotated-access', refresh_token: 'rotated-refresh', expiry: '2026-12-09T00:00:00Z' }
+    }))
+    child.stdout.write(usage([{ id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.5 }]))
+    child.finish(0)
+  })
+  // A cache failure is not a quota result change; the probe still reports what the CLI printed.
+  expect((await createAntigravityProbe(deps({ tokenCache }))(
+    account, context({ readCredential: async () => cliToken })
+  )).kind).toBe('ok')
+  expect(tokenCache.set).toHaveBeenCalled()
+  await expect(stat(root)).rejects.toMatchObject({ code: 'ENOENT' })
+})
+
+it('holds the slot and the token past the confirmation bound until the aborted CLI exits', async () => {
+  const tokenCache = createAntigravityTokenCache()
+  const key = await antigravityTokenKey(TOKEN_PATH, 'source-refresh')
+  const controller = new AbortController()
+  let root = ''
+  let childRef: FakeChild | undefined
+  let settled = false
+  let ready!: () => void
+  const seeded = new Promise<void>(resolve => { ready = resolve })
+  const { deps } = fixture(async (call, child) => {
+    childRef = child
+    // Only an explicit close may confirm the exit; a kill alone must not release the probe.
+    child.kill = vi.fn(() => true)
+    root = dirname(call.options.cwd!)
+    await writeFile(join(root, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), JSON.stringify({
+      ...cliToken,
+      token: { access_token: 'late-access', refresh_token: 'source-refresh', expiry: '2026-12-09T00:00:00Z' }
+    }))
+    ready()
+  })
+  const probe = createAntigravityProbe(deps({ tokenCache }))(
+    account, context({ signal: controller.signal, readCredential: async () => cliToken })
+  )
+  void probe.then(() => { settled = true })
+  await seeded
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    controller.abort()
+    // Advance past both the 1.5s retry and the 5s confirmation bound: the OS has not confirmed
+    // the exit, so nothing physical may be released, read or unlinked.
+    vi.advanceTimersByTime(6000)
+    await Promise.resolve()
+    expect(settled).toBe(false)
+    // Initial stop plus one bounded retry; the confirmation timer never releases on its own.
+    expect(childRef!.kill).toHaveBeenCalledTimes(2)
+    expect(await tokenCache.getEntry(key)).toBeUndefined()
+    await expect(stat(root)).resolves.toBeDefined()
+  } finally {
+    vi.useRealTimers()
+  }
+
+  childRef!.finish(0)
+  expect(await probe).toEqual({ kind: 'failed' })
+  expect(await tokenCache.getEntry(key)).toMatchObject({
+    accessToken: 'late-access', refreshToken: 'source-refresh'
+  })
+  await expect(stat(root)).rejects.toMatchObject({ code: 'ENOENT' })
 })

@@ -8,6 +8,7 @@ import { hasOpenCodeDbCredential } from '../limits/probes/opencode'
 import { discoverAccounts, pathKey, providerNames } from './discovery'
 import { createIdentityStore, credentialEmail, field, identityKey, normalizeEmail } from './identities'
 import { cliToken } from './antigravityToken'
+import { createAntigravityCredentialSource } from './windowsCredentials'
 import { credentialCandidates } from '../limits/probes/cli'
 import { assertSwitchPath } from './switchAccount'
 
@@ -21,12 +22,31 @@ interface AccountServiceOptions {
   /** True when a Claude StatusLine snapshot already exists for this config directory. */
   hasClaudeStatusLineSnapshot?: (dataDir: string) => Promise<boolean>
   onAccountRemoved?: (account: AccountConfig) => Promise<void> | void
+  /** Injectable clock for the short-lived AccountsReport cache (tests). */
+  now?: () => number
 }
 
 const MAX_CREDENTIAL_BYTES = 512 * 1024
+/** How long a discovered AccountsReport stays reusable (metadata only, no credentials). */
+const ACCOUNT_REPORT_TTL_MS = 30_000
 const manualId = /^manual-[a-f0-9-]{36}$/
 const isNonempty = (value: unknown): boolean => typeof value === 'string' && Boolean(value.trim())
 const antigravityCredential = (name: string): boolean => name === 'acp_token.json' || name === 'antigravity-oauth-token'
+
+/** Controls CredMan read reuse for one discovery pass (SPEC 019 §2.2.2). */
+export interface AccountDiscoveryOptions {
+  /** Shared by every discovery pass of one `limits.refresh()` cycle. */
+  credentialScope?: object
+  /** Account switch: bypass scope reuse and in-flight coalescing to read the live credential. */
+  freshCredential?: boolean
+  /** Bypass and replace the 30s AccountsReport cache (manual refresh, post-write reads). */
+  fresh?: boolean
+  /**
+   * Restrict discovery to these providers (Claude statusLine lookups). A scoped pass never reads
+   * the Antigravity CredMan slot, never warms the full AccountsReport cache, and keeps identity merging.
+   */
+  providers?: readonly UsageProviderKind[]
+}
 
 async function readSmallFile(path: string): Promise<Buffer> {
   await assertSwitchPath(path)
@@ -39,25 +59,62 @@ async function readSmallFile(path: string): Promise<Buffer> {
 
 export function createAccountService({
   userData, pickDirectory, encrypt, decrypt, discover = discoverAccounts, onAccountRemoved,
-  readAntigravityCredential, hasClaudeStatusLineSnapshot
+  readAntigravityCredential, hasClaudeStatusLineSnapshot, now = Date.now
 }: AccountServiceOptions) {
   const credentialRoot = join(userData, 'accounts')
   const profileRoot = join(userData, 'profiles')
   const identities = createIdentityStore(userData)
   const attempted = new Set<string>()
   const accountKeys = new WeakMap<DiscoveredAccount, { key: string; offlineEmail?: string }>()
+  const slot = readAntigravityCredential ? createAntigravityCredentialSource(readAntigravityCredential) : undefined
 
-  async function discoverSources(config: AppConfig): Promise<DiscoveredAccount[]> {
-    const accounts = await discover(config)
-    const slot = await readAntigravityCredential?.()
-    if (slot && parseSlot(slot.blob)) {
-      const id = 'native:antigravity:credman'
-      return [...accounts, {
-        id, provider: 'antigravity', origin: 'native', displayName: providerNames.antigravity,
-        enabled: config.accountPreferences[id]?.enabled ?? true, current: true, currentCredential: slot.blob
-      }]
+  // Only the renderer-facing AccountsReport survives here: never a credential blob or a
+  // DiscoveredAccount (SPEC 019 §2.3 memory budget).
+  let reportCache: { report: AccountsReport; expiresAt: number } | undefined
+  let reportGeneration = 0
+  let reportInFlight: { generation: number; promise: Promise<AccountsReport> } | undefined
+
+  /** Drops cached metadata. Every write bumps the generation so an older discovery cannot republish. */
+  function invalidate(): void {
+    reportGeneration += 1
+    reportCache = undefined
+  }
+
+  function rememberReport(report: AccountsReport, generation: number): AccountsReport {
+    if (generation === reportGeneration) reportCache = { report, expiresAt: now() + ACCOUNT_REPORT_TTL_MS }
+    return report
+  }
+
+  async function discoverSources(
+    config: AppConfig, options: AccountDiscoveryOptions = {}
+  ): Promise<{ accounts: DiscoveredAccount[]; complete: boolean }> {
+    const providers = options.providers
+    const discovered = await discover(config)
+    const accounts = providers ? discovered.filter(account => providers.includes(account.provider)) : discovered
+    // A Claude-only pass must not spawn the Antigravity CredMan read at all.
+    if (!slot || (providers && !providers.includes('antigravity'))) return { accounts, complete: true }
+    // A CredMan failure only hides the active Antigravity slot; Codex/Claude discovery continues.
+    let current: { blob: Buffer } | undefined
+    try {
+      current = await slot.read({
+        ...(options.credentialScope ? { scope: options.credentialScope } : {}),
+        ...(options.freshCredential ? { fresh: true } : {})
+      })
+    } catch {
+      // Nothing about this pass describes the real active account, so it must not be cached.
+      return { accounts, complete: false }
     }
-    return accounts
+    if (current && parseSlot(current.blob)) {
+      const id = 'native:antigravity:credman'
+      return {
+        complete: true,
+        accounts: [...accounts, {
+          id, provider: 'antigravity', origin: 'native', displayName: providerNames.antigravity,
+          enabled: config.accountPreferences[id]?.enabled ?? true, current: true, currentCredential: current.blob
+        }]
+      }
+    }
+    return { accounts, complete: true }
   }
 
   function parseSlot(blob: Buffer) {
@@ -139,9 +196,10 @@ export function createAccountService({
     return { email: email ?? await identities.get(key), offlineEmail: email, key, switchSource }
   }
 
-  async function visibleAccounts(config: AppConfig) {
+  async function visibleAccounts(config: AppConfig, options: AccountDiscoveryOptions = {}) {
     const hidden = new Set(config.hiddenAccountIds)
-    const detected = await Promise.all((await discoverSources(config)).map(async account => ({
+    const discovery = await discoverSources(config, options)
+    const detected = await Promise.all(discovery.accounts.map(async account => ({
       account, hasCredential: await hasDetectedCredential(account)
     })))
     const candidates = detected.filter(({ account, hasCredential }) => account.origin === 'manual' || hasCredential)
@@ -175,15 +233,13 @@ export function createAccountService({
       accountProviderOrder.indexOf(a.account.provider) - accountProviderOrder.indexOf(b.account.provider) ||
       Number(Boolean(b.account.current)) - Number(Boolean(a.account.current)) ||
       a.account.displayName.localeCompare(b.account.displayName, 'zh-CN'))
-    return { visible, hiddenAutoCount: candidates.filter(isHidden).length }
+    return { visible, hiddenAutoCount: candidates.filter(isHidden).length, complete: discovery.complete }
   }
 
-  const listInternal = async (): Promise<DiscoveredAccount[]> =>
-    (await visibleAccounts(await readConfig(userData))).visible.map(({ account }) => account)
+  type VisibleAccount = Awaited<ReturnType<typeof visibleAccounts>>['visible'][number]
 
-  async function list(): Promise<AccountsReport> {
-    const config = await readConfig(userData)
-    const { visible, hiddenAutoCount } = await visibleAccounts(config)
+  /** The renderer-facing projection: metadata only, no credential material. */
+  function toReport(visible: VisibleAccount[], hiddenAutoCount: number): AccountsReport {
     return {
       hiddenAutoCount,
       accounts: visible.map(({ account, hasCredential }) => ({
@@ -191,6 +247,49 @@ export function createAccountService({
         enabled: account.enabled, current: account.current, canSwitch: account.canSwitch,
         hasCredential
       }))
+    }
+  }
+
+  /**
+   * `listInternal` pays for discovery during a limits refresh, so its rows seed the 30s cache a
+   * later `list()` reuses. It never reads the cache itself.
+   */
+  const listInternal = async (options: AccountDiscoveryOptions = {}): Promise<DiscoveredAccount[]> => {
+    // A switch or manual refresh must not reuse rows warmed before its write. A provider-scoped
+    // pass is only a fragment, so it leaves the shared cache alone.
+    if (!options.providers && (options.fresh || options.freshCredential)) invalidate()
+    const generation = reportGeneration
+    const config = await readConfig(userData)
+    const { visible, hiddenAutoCount, complete } = await visibleAccounts(config, options)
+    // A provider-scoped pass is a fragment: it must not replace the full report the renderer reads.
+    if (complete && !options.providers) rememberReport(toReport(visible, hiddenAutoCount), generation)
+    return visible.map(({ account }) => account)
+  }
+
+  async function list(options: AccountDiscoveryOptions = {}): Promise<AccountsReport> {
+    const live = Boolean(options.fresh || options.freshCredential || options.credentialScope)
+    // A provider-scoped list is a fragment: it neither reads nor replaces the shared report.
+    const scoped = Boolean(options.providers)
+    if (live && !scoped) invalidate()
+    else if (!scoped) {
+      const cached = reportCache
+      if (cached && cached.expiresAt > now()) return cached.report
+      if (reportInFlight && reportInFlight.generation === reportGeneration) return reportInFlight.promise
+    }
+    const generation = reportGeneration
+    const job = (async () => {
+      const config = await readConfig(userData)
+      const { visible, hiddenAutoCount, complete } = await visibleAccounts(config, options)
+      const report = toReport(visible, hiddenAutoCount)
+      // A discovery that overlaps a write no longer describes the disk, so it is returned but never cached.
+      return complete && !scoped ? rememberReport(report, generation) : report
+    })()
+    if (live || scoped) return job
+    reportInFlight = { generation, promise: job }
+    try {
+      return await job
+    } finally {
+      if (reportInFlight?.promise === job) reportInFlight = undefined
     }
   }
 
@@ -311,7 +410,8 @@ export function createAccountService({
       throw new Error('无法读取当前账号凭证。')
     }
     await updateConfig(userData, async config => {
-      const accounts = !email && provider === 'antigravity' ? await discoverSources(config) : await discover(config)
+      const accounts = !email && provider === 'antigravity'
+        ? (await discoverSources(config)).accounts : await discover(config)
       const fileName = provider === 'codex' ? 'auth.json' : 'antigravity-oauth-token'
       if (!email) {
         const active = accounts.find(account => account.provider === provider && account.current)
@@ -350,11 +450,14 @@ export function createAccountService({
       }
       return { ...config, accounts: [account, ...config.accounts] }
     })
+    invalidate()
   }
 
   return {
     list,
     listInternal,
+    /** Drops the cached report so the next read re-discovers (Claude statusLine toggles, external writes). */
+    invalidate,
     readCredential,
     updateCredential,
     snapshotCurrentCredential,
@@ -366,6 +469,8 @@ export function createAccountService({
       const canonical = normalizeEmail(email)
       // The key includes the captured active token binding: a late result cannot label a replacement slot.
       if (canonical && !offlineEmail) await identities.set(key, canonical).catch(() => undefined)
+      // The label or the "identified" state just moved, so cached rows are no longer authoritative.
+      invalidate()
     },
     async getManualApiKey(account: DiscoveredAccount): Promise<string | undefined> {
       if (account.origin !== 'manual' || account.provider !== 'opencode' || !manualId.test(account.id)) return undefined
@@ -391,6 +496,7 @@ export function createAccountService({
         }
         throw new Error('Unable to add account')
       }
+      invalidate()
       return list()
     },
     async addManagedAccount(
@@ -424,6 +530,7 @@ export function createAccountService({
         if (credentialPath) await rm(credentialPath, { force: true }).catch(() => undefined)
         throw error
       }
+      invalidate()
       return list()
     },
     async update(id: string, changes: AccountChanges): Promise<AccountsReport> {
@@ -432,6 +539,7 @@ export function createAccountService({
         ...config,
         accountPreferences: { ...config.accountPreferences, [id]: { ...config.accountPreferences[id], enabled: changes.enabled ?? config.accountPreferences[id]?.enabled } }
       }))
+      invalidate()
       return list()
     },
     async remove(id: string): Promise<AccountsReport> {
@@ -440,11 +548,13 @@ export function createAccountService({
         removed = config.accounts.find(account => account.id === id)
         const { [id]: _removed, ...accountPreferences } = config.accountPreferences
         if (removed) return { ...config, accountPreferences, accounts: config.accounts.filter(account => account.id !== id) }
-        if (!(await discoverSources(config)).some(account => account.id === id && account.origin !== 'manual')) {
+        if (!(await discoverSources(config)).accounts.some(account => account.id === id && account.origin !== 'manual')) {
           throw new Error('Unknown account')
         }
         return { ...config, accountPreferences, hiddenAccountIds: [...new Set([...config.hiddenAccountIds, id])] }
       })
+      // The config no longer names this account, so a discovery started before the write must not republish it.
+      invalidate()
       if (removed) {
         try { await onAccountRemoved?.(removed) } catch { /* Cache cleanup must not prevent credential deletion. */ }
         if (manualId.test(id)) {
@@ -459,6 +569,7 @@ export function createAccountService({
     },
     async restoreHidden(): Promise<AccountsReport> {
       await updateConfig(userData, config => ({ ...config, hiddenAccountIds: [] }))
+      invalidate()
       return list()
     }
   }

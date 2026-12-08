@@ -1,95 +1,63 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useSyncExternalStore } from 'react'
 import type { AccountsReport } from '../../shared/limitsTypes'
+import { accountsStore } from '../accountsCache'
 
-const readError = '无法读取账号。'
-
+/**
+ * Account data for the settings panel. The store outlives this component, so reopening settings
+ * shows the cached list at once and revalidates silently instead of spinning again.
+ */
 export function useAccountsData(onChanged: () => void) {
-  const [report, setReport] = useState<AccountsReport | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-  const mounted = useRef(false)
-  const mutating = useRef(false)
-  const foregroundRead = useRef(false)
-  const refreshPending = useRef(false)
-  const readVersion = useRef(0)
-
-  const read = useCallback(async (silent = false) => {
-    if (mutating.current || (silent && foregroundRead.current)) {
-      refreshPending.current = true
-      return
-    }
-    const version = ++readVersion.current
-    const isLatest = () => mounted.current && readVersion.current === version
-    if (!silent) {
-      foregroundRead.current = true
-      setLoading(true)
-      setError('')
-    }
-    try {
-      const next = await window.usageApi.getAccounts()
-      if (isLatest()) {
-        setReport(next)
-        if (silent) setError((previous) => previous === readError ? '' : previous)
-      }
-    } catch {
-      if (isLatest() && !silent) setError(readError)
-    } finally {
-      if (isLatest() && !silent) {
-        foregroundRead.current = false
-        setLoading(false)
-        if (refreshPending.current) {
-          refreshPending.current = false
-          void read(true)
-        }
-      }
-    }
-  }, [])
+  const store = accountsStore()
+  const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
 
   useEffect(() => {
-    mounted.current = true
-    void read()
-    return () => { mounted.current = false }
-  }, [read])
+    const release = store.connect()
+    void store.read()
+    return release
+  }, [store])
 
   useEffect(() => {
     // Identity labels may become available only after the online probe.
     return window.usageApi.onLimitsUpdated((limits) => {
-      if (!limits.refreshing) void read(true)
+      if (!limits.refreshing) void store.read({ silent: true })
     })
-  }, [read])
+  }, [store])
 
-  async function mutate(
+  const read = useCallback((silent = false) => store.read({ silent }), [store])
+
+  const setError = useCallback((message: string) => store.setError(message), [store])
+
+  const mutate = useCallback(async (
     request: () => Promise<AccountsReport | null>,
     errorMessage: string | ((error: unknown) => string),
     onError: (message: string) => void = setError
-  ) {
-    if (mutating.current || foregroundRead.current) return false
-    mutating.current = true
-    ++readVersion.current
-    setBusy(true)
-    setError('')
-    try {
-      const next = await request()
-      if (!next) return false // Native picker canceled.
-      if (mounted.current) setReport(next)
+  ) => {
+    const result = await store.mutate(request)
+    if (result.kind === 'updated') {
       onChanged()
       return true
-    } catch (error) {
-      // Do not display raw IPC errors, which may include local paths or sensitive input.
-      if (mounted.current) onError(typeof errorMessage === 'string' ? errorMessage : errorMessage(error))
-      return false
-    } finally {
-      mutating.current = false
-      if (mounted.current) {
-        setBusy(false)
-        if (refreshPending.current) {
-          refreshPending.current = false
-          void read(true)
-        }
-      }
     }
-  }
+    // Do not display raw IPC errors, which may include local paths or sensitive input.
+    if (result.kind === 'failed') {
+      onError(typeof errorMessage === 'string' ? errorMessage : errorMessage(result.error))
+    }
+    return false
+  }, [onChanged, setError, store])
 
-  return { report, loading, busy, error, read, mutate }
+  return { report: snapshot.report, loading: snapshot.loading, busy: snapshot.busy, error: snapshot.error, read, mutate }
+}
+
+/**
+ * Cached Claude quota-sync state for one account. The cached value renders immediately; a fresh
+ * local status is read in the background so an external settings edit is reflected without flicker.
+ */
+export function useClaudeSyncStatus(accountId: string) {
+  const store = accountsStore()
+  const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
+
+  useEffect(() => {
+    void store.readClaudeSync(accountId)
+  }, [accountId, store])
+
+  return snapshot.claudeSync[accountId] ?? null
 }

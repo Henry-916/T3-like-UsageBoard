@@ -2,12 +2,12 @@ import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { mkdirSync } from 'node:fs'
 import { app, dialog, Notification, safeStorage, shell } from 'electron'
-import type { BrowserWindow, Tray } from 'electron'
+import type { Tray } from 'electron'
 import trayIconPath from '../../resources/tray-icon.ico?asset'
 import { usageChannels } from '../shared/ipc'
 import { registerIpc } from './ipc'
 import { createTray } from './tray'
-import { createPanelWindow } from './panelWindow'
+import { createMainPanel } from './panelWindow'
 import { createUsageClient } from './usage/client'
 import { createAccountService } from './accounts/service'
 import { createAccountLoginManager } from './accounts/loginManager'
@@ -34,35 +34,39 @@ import { createAutomationService } from './automation/service'
 import { createWakeupExecutor } from './automation/wakeup'
 import { createCreditReminderWindow } from './creditReminderWindow'
 import type { AutomationSettings, AutomationSnapshot } from '../shared/automationTypes'
+import type { AccountsReport } from '../shared/limitsTypes'
 
-let panel: BrowserWindow | undefined
 let tray: Tray | undefined
 let quitting = false
+let nativeDialogs = 0
+let loginInProgress = false
+let switchInProgress = false
+let onUsageVisible: ((visible: boolean) => void) | undefined
+const mainPanel = createMainPanel({
+  iconPath: trayIconPath,
+  preload: join(__dirname, '../preload/index.js'),
+  load: async window => {
+    const devUrl = !app.isPackaged && process.env.ELECTRON_RENDERER_URL
+    return devUrl ? window.loadURL(devUrl) : window.loadFile(join(__dirname, '../renderer/index.html'))
+  },
+  isBusy: () => nativeDialogs > 0 || loginInProgress || switchInProgress,
+  onUsageVisible: visible => onUsageVisible?.(visible),
+  onLoadError: () => console.error('T3-like UsageBoard: failed to load the window.')
+})
+const { requestMain, send: sendToPanel } = mainPanel
 
-function showPanel(): void {
-  if (!panel) return
-  if (panel.isMinimized()) panel.restore()
-  panel.show()
-  panel.focus()
-}
-
-function createPanel(startToTray: boolean): void {
-  panel = createPanelWindow({
-    iconPath: trayIconPath,
-    preload: join(__dirname, '../preload/index.js'),
-    startToTray,
-    showPanel,
-    onClosed: () => { panel = undefined },
-    hideOnClose: () => !quitting,
-    load: window => {
-      const devUrl = !app.isPackaged && process.env.ELECTRON_RENDERER_URL
-      const load = devUrl ? window.loadURL(devUrl) : window.loadFile(join(__dirname, '../renderer/index.html'))
-      void load.catch(() => {
-        console.error('T3-like UsageBoard: failed to load the window.')
-        app.exit(1)
-      })
-    }
-  })
+async function pickDirectory(title: string): Promise<string | undefined> {
+  const panel = mainPanel.getWindow()
+  if (!panel || panel.isDestroyed() || quitting) return undefined
+  nativeDialogs++
+  mainPanel.guardsChanged()
+  try {
+    const result = await dialog.showOpenDialog(panel, { title, properties: ['openDirectory'] })
+    return result.canceled ? undefined : result.filePaths[0]
+  } finally {
+    nativeDialogs--
+    mainPanel.guardsChanged()
+  }
 }
 
 const appData = app.getPath('appData')
@@ -83,19 +87,20 @@ if (!app.requestSingleInstanceLock()) {
   app.exit(1)
 } else {
   app.setAppUserModelId('com.t3-like-usageboard.app')
-  app.on('second-instance', showPanel)
-  app.on('activate', showPanel)
-  app.on('before-quit', () => { quitting = true })
+  app.on('second-instance', requestMain)
+  app.on('activate', requestMain)
+  app.on('window-all-closed', () => { /* The tray owns the app lifecycle. */ })
+  app.on('before-quit', () => { quitting = true; mainPanel.stop() })
   app.on('will-quit', () => tray?.destroy())
   void app.whenReady().then(async () => {
     const startup = await readConfig(userData)
+    if (quitting) return
     const startToTray = resolveStartToTray(startup)
     const bundledSnapshot = join(
       app.isPackaged ? process.resourcesPath : join(app.getAppPath(), 'resources'),
       'models-dev-snapshot.json'
     )
     const usage = createUsageClient(userData, bundledSnapshot)
-    void usage.warmup().catch(() => undefined)
     const exchangeRate = createExchangeRateService({
       userData,
       // Every notification is queued inside the preferences service, so saves and rate updates stay ordered.
@@ -104,20 +109,20 @@ if (!app.requestSingleInstanceLock()) {
     const appPreferences = createAppPreferencesService({
       userData,
       exchangeRate,
-      onChange: snapshot => {
-        if (panel && !panel.isDestroyed() && !panel.webContents.isDestroyed()) {
-          panel.webContents.send(usageChannels.appPreferencesUpdated, snapshot)
-        }
-      }
+      onChange: snapshot => sendToPanel(usageChannels.appPreferencesUpdated, snapshot)
     })
-    // Warm the cached rate without blocking startup; a stale cache refreshes in the background.
-    void exchangeRate.getSnapshot().catch(() => undefined)
-    // Long-running sessions revalidate once the 24h cache expires; an hourly tick is enough.
-    const exchangeRefreshTimer = setInterval(() => {
-      void exchangeRate.getSnapshot().catch(() => undefined)
-    }, 60 * 60 * 1000)
-    exchangeRefreshTimer.unref?.()
-    const trayPanel = createTrayPanel({ iconPath: trayIconPath, showMain: showPanel,
+    let exchangeRefreshTimer: ReturnType<typeof setInterval> | undefined
+    onUsageVisible = visible => {
+      usage.setMainVisible(visible)
+      clearInterval(exchangeRefreshTimer)
+      if (!visible) return
+      // Revalidate on opening, then hourly while the dashboard remains visible.
+      const revalidate = () => { void exchangeRate.getSnapshot().catch(() => undefined) }
+      revalidate()
+      exchangeRefreshTimer = setInterval(revalidate, 60 * 60 * 1000)
+      exchangeRefreshTimer.unref?.()
+    }
+    const trayPanel = createTrayPanel({ iconPath: trayIconPath, showMain: requestMain,
       rendererUrl: !app.isPackaged ? process.env.ELECTRON_RENDERER_URL : undefined })
     const creditReminder = createCreditReminderWindow({ iconPath: trayIconPath,
       rendererUrl: !app.isPackaged ? process.env.ELECTRON_RENDERER_URL : undefined })
@@ -139,21 +144,18 @@ if (!app.requestSingleInstanceLock()) {
         const status = await claudeStatusLine.getStatus(dataDir).catch(() => undefined)
         return status?.hasSnapshot === true
       },
-      async pickDirectory() {
-        if (!panel) return undefined
-        const result = await dialog.showOpenDialog(panel, { title: '选择数据目录', properties: ['openDirectory'] })
-        return result.canceled ? undefined : result.filePaths[0]
-      },
+      pickDirectory: () => pickDirectory('选择数据目录'),
       encrypt,
       decrypt,
       readAntigravityCredential,
       async onAccountRemoved(account): Promise<void> {
         if (account.provider !== 'antigravity' || !account.credentialPath) return
         const stored = await accounts.readCredential(account.credentialPath).catch(() => undefined) as
-          { token?: { refresh_token?: unknown } } | undefined
-        const refreshToken = stored?.token?.refresh_token
-        if (typeof refreshToken === 'string' && refreshToken.trim()) {
-          await tokenCache.invalidate(await antigravityTokenKey(account.credentialPath, refreshToken.trim()))
+          { token?: { refresh_token?: unknown; access_token?: unknown } } | undefined
+        const originalToken = [stored?.token?.refresh_token, stored?.token?.access_token]
+          .find((value): value is string => typeof value === 'string' && value.trim().length > 0)
+        if (originalToken) {
+          await tokenCache.invalidate(await antigravityTokenKey(account.credentialPath, originalToken.trim()))
         }
       }
     })
@@ -169,7 +171,7 @@ if (!app.requestSingleInstanceLock()) {
       getManualApiKey: accounts.getManualApiKey,
       probes: { antigravity, opencode: probeOpenCode, codex: probeCodex, claude: createClaudeProbe({ statusLine: claudeStatusLine }) },
       onUpdate: (report) => {
-        if (panel && !panel.webContents.isDestroyed()) panel.webContents.send(usageChannels.limitsUpdated, report)
+        sendToPanel(usageChannels.limitsUpdated, report)
         trayPanel.send(usageChannels.limitsUpdated, report)
         automation?.observe(report)
       }
@@ -210,9 +212,7 @@ if (!app.requestSingleInstanceLock()) {
       },
       publish(snapshot) {
         if (quitting) return
-        if (panel && !panel.isDestroyed() && !panel.webContents.isDestroyed()) {
-          panel.webContents.send(usageChannels.automationUpdated, snapshot)
-        }
+        sendToPanel(usageChannels.automationUpdated, snapshot)
         creditReminder.send(usageChannels.automationUpdated, snapshot)
       },
       showReminder: () => { if (!quitting) creditReminder.show() },
@@ -237,12 +237,25 @@ if (!app.requestSingleInstanceLock()) {
     }
     let activeSwitch: Promise<Awaited<ReturnType<typeof accounts.list>>> | undefined
     let rollbackFailure: SwitchRollbackError | undefined
+    /**
+     * Authoritative account publication: limits and every mounted renderer receive the same report,
+     * so a tray-initiated switch cannot leave the settings dialog on stale rows.
+     */
+    function publishAccounts(report: AccountsReport): AccountsReport {
+      limits.accountsChanged(report.accounts)
+      sendToPanel(usageChannels.accountsUpdated, report)
+      return report
+    }
+    /** Renderer-only publication for a write whose owner already drives the limits refresh. */
+    function broadcastAccounts(report: AccountsReport): void {
+      sendToPanel(usageChannels.accountsUpdated, report)
+    }
     function switchAccount(id: string) {
       if (rollbackFailure) throw rollbackFailure
       if (process.platform !== 'win32' || quitting) throw new Error('当前无法切换账号。')
       if (activeSwitch) throw new Error('正在切换账号，请稍候。')
       const operation = limits.exclusiveSwitch(async () => {
-        const selected = (await accounts.listInternal()).find(item => item.id === id)
+        const selected = (await accounts.listInternal({ freshCredential: true })).find(item => item.id === id)
         const source = selected?.switchSource
         const provider = selected?.provider
         if (!source || !selected?.email || selected.current || (provider !== 'codex' && provider !== 'antigravity')) {
@@ -272,22 +285,29 @@ if (!app.requestSingleInstanceLock()) {
           }
           throw error
         })
-        const result = await accounts.list()
-        limits.accountsChanged(result.accounts)
-        return result
+        const result = await accounts.list({ freshCredential: true })
+        return publishAccounts(result)
       })
       activeSwitch = operation
-      void operation.finally(() => { activeSwitch = undefined }).catch(() => undefined)
+      switchInProgress = true
+      mainPanel.guardsChanged()
+      void operation.finally(() => {
+        activeSwitch = undefined
+        switchInProgress = false
+        mainPanel.guardsChanged()
+      }).catch(() => undefined)
       return operation
     }
     const login = createAccountLoginManager({
       userData,
       onUpdate: state => {
-        if (panel && !panel.webContents.isDestroyed()) panel.webContents.send(usageChannels.accountLoginUpdated, state)
+        loginInProgress = state.phase === 'starting' || state.phase === 'waiting_browser' ||
+          state.phase === 'waiting_code' || state.phase === 'verifying'
+        mainPanel.guardsChanged()
+        sendToPanel(usageChannels.accountLoginUpdated, state)
       },
       async commitAccount(account, credential) {
-        const result = await accounts.addManagedAccount(account, credential)
-        limits.accountsChanged(result.accounts)
+        publishAccounts(await accounts.addManagedAccount(account, credential))
       }
     })
     app.on('will-quit', usage.stop)
@@ -296,9 +316,12 @@ if (!app.requestSingleInstanceLock()) {
     let cleaned = false
     function prepareQuitForUpdate(): Promise<void> {
       quitting = true
+      mainPanel.stop()
+      usage.stop()
+      clearInterval(exchangeRefreshTimer)
       limits.stop()
       stopWakeups.abort()
-      trayPanel.hide()
+      trayPanel.destroy()
       creditReminder.destroy()
       cleanup ??= Promise.allSettled([
         login.stop(), scheduler.stop(), automationSettingsWrites, waitForAntigravityRenewals(), activeSwitch
@@ -311,9 +334,7 @@ if (!app.requestSingleInstanceLock()) {
     }
     const updater = createUpdater({
       prepareQuitForUpdate,
-      onStateChanged: state => {
-        if (panel && !panel.webContents.isDestroyed()) panel.webContents.send(usageChannels.updateStateChanged, state)
-      }
+      onStateChanged: state => sendToPanel(usageChannels.updateStateChanged, state)
     })
     app.on('before-quit', event => {
       if (cleaned) return
@@ -323,11 +344,13 @@ if (!app.requestSingleInstanceLock()) {
     })
     app.on('will-quit', updater.stop)
     async function statusLineDirectory(accountId: string): Promise<string> {
-      const account = (await accounts.listInternal()).find(item => item.id === accountId && item.provider === 'claude')
+      // Claude-only discovery keeps merged account IDs without the CredMan read a full pass spawns.
+      const account = (await accounts.listInternal({ providers: ['claude'] }))
+        .find(item => item.id === accountId && item.provider === 'claude')
       if (!account?.dataDir) throw new Error('未找到该 Claude 账号的本地配置目录。')
       return account.dataDir
     }
-    registerIpc(() => panel, userData, usage.getSummary, accounts, limits, login, updater, openExternal, trayPanel, switchAccount,
+    registerIpc(mainPanel.getWindow, userData, usage.getSummary, accounts, limits, login, updater, openExternal, trayPanel, switchAccount,
       usage.getPricePresets, {
         getSnapshot: scheduler.getSnapshot,
         saveSettings: saveAutomationSettings,
@@ -343,22 +366,21 @@ if (!app.requestSingleInstanceLock()) {
         getStatus: async id => claudeStatusLine.getStatus(await statusLineDirectory(id)),
         enable: async id => {
           const status = await claudeStatusLine.enable(await statusLineDirectory(id))
+          // The toggle already landed on disk: drop stale rows, then publish and refresh best effort so
+          // a slow publication can never turn a successful toggle into an error.
+          accounts.invalidate()
+          void accounts.list().then(broadcastAccounts).catch(() => undefined)
           void limits.refreshClaudeSnapshots().catch(() => undefined)
           return status
         },
         disable: async id => {
           const status = await claudeStatusLine.disable(await statusLineDirectory(id))
+          accounts.invalidate()
+          void accounts.list().then(broadcastAccounts).catch(() => undefined)
           void limits.refreshClaudeSnapshots().catch(() => undefined)
           return status
         }
-      }, async () => {
-        if (!panel) return null
-        const result = await dialog.showOpenDialog(panel, {
-          title: '选择 Claude Code 配置目录', properties: ['openDirectory']
-        })
-        return result.canceled ? null : result.filePaths[0] ?? null
-      })
-    createPanel(startToTray)
+      }, async () => (await pickDirectory('选择 Claude Code 配置目录')) ?? null, mainPanel)
     const unwatchSnapshots = claudeStatusLine.watchSnapshots(() => {
       void limits.refreshClaudeSnapshots().catch(() => undefined)
     })
@@ -370,6 +392,7 @@ if (!app.requestSingleInstanceLock()) {
     scheduler.start()
     limits.start()
     updater.start()
+    mainPanel.initialize(startToTray)
   }).catch(() => {
     console.error('T3-like UsageBoard: failed to initialize.')
     app.exit(1)

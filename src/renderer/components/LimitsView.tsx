@@ -10,7 +10,9 @@ import {
   type LimitIssueAction, type LimitIssueReason
 } from '../limitsPresentation'
 import { providerInfo } from '../usagePresentation'
-import { accountSwitchErrorMessage, SwitchAccountConfirmation } from './AccountsDialog'
+import { accountSwitchErrorMessage } from '../accountSwitchErrors'
+import { accountsStore } from '../accountsCache'
+import { SwitchAccountConfirmation } from './AccountsDialog'
 import { ProviderMark } from './ProviderMark'
 import { UsageDialog } from './UsageDialog'
 import '../styles/limits.css'
@@ -546,10 +548,12 @@ function StatusLineActions({ issue, action, refreshing, onRefresh }: {
     if (statusLine.busy) return
     setStatusLine({ busy: true, error: '' })
     try {
-      if (action === 'enableStatusLine') await window.usageApi.enableClaudeStatusLine(issue.id)
-      else await window.usageApi.disableClaudeStatusLine(issue.id)
+      const status = action === 'enableStatusLine'
+        ? await window.usageApi.enableClaudeStatusLine(issue.id)
+        : await window.usageApi.disableClaudeStatusLine(issue.id)
+      accountsStore().applyClaudeSync(issue.id, status)
     } catch {
-      setStatusLine({ busy: false, error: '无法更新 StatusLine 监听，请稍后重试。' })
+      setStatusLine({ busy: false, error: '同步开关更新失败，请稍后重试。' })
       return
     }
     setStatusLine({ busy: false, error: '' })
@@ -561,7 +565,7 @@ function StatusLineActions({ issue, action, refreshing, onRefresh }: {
       <button type="button" className="limit-reset-action"
         disabled={statusLine.busy || refreshing} aria-busy={statusLine.busy}
         onClick={() => void runStatusLineAction()}>
-        {statusLine.busy ? '处理中…' : action === 'enableStatusLine' ? '启用监听' : '关闭监听'}
+        {statusLine.busy ? '处理中…' : action === 'enableStatusLine' ? '开启同步' : '关闭同步'}
       </button>
       {statusLine.error && <p className="limit-issue-guidance" role="alert">{statusLine.error}</p>}
     </>

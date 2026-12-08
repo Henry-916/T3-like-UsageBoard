@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test, vi } from 'vitest'
-import { createLimitsService } from '../src/main/limits/service'
+import { createLimitsService, createProbeLimiter } from '../src/main/limits/service'
 import type { LimitsProbeContext, LimitsProbeResult, LimitsReport } from '../src/shared/limitsTypes'
 import type { DiscoveredAccount } from '../src/shared/types'
 
@@ -676,5 +676,185 @@ test('automation deferral preserves the include-inactive request for the follow-
   await automation
   await vi.waitFor(() => expect(probe).toHaveBeenCalledTimes(1))
   expect(probe.mock.calls[0][0].id).toBe(managedAgy.id)
+  service.stop()
+})
+
+test('the probe limiter caps running tasks and lets priority work jump the queue', async () => {
+  const limiter = createProbeLimiter(2)
+  const started: string[] = []
+  const gates = new Map<string, () => void>()
+  const released = new Set<string>()
+  const spawnTask = (id: string, priority = false) => limiter.run(async () => {
+    started.push(id)
+    await new Promise<void>(resolve => { gates.set(id, resolve) })
+    return id
+  }, { priority })
+  const releaseStarted = async (target: number) => {
+    while (started.length < target) {
+      const before = started.length
+      for (const [id, resolve] of [...gates]) {
+        if (released.has(id)) continue
+        released.add(id)
+        resolve()
+      }
+      await vi.waitFor(() => expect(started.length).toBeGreaterThan(before))
+    }
+  }
+
+  const first = spawnTask('normal-1')
+  const second = spawnTask('normal-2')
+  const third = spawnTask('normal-3')
+  // Admission is batched on a microtask; the two oldest normals fill both slots.
+  await vi.waitFor(() => expect(started).toEqual(['normal-1', 'normal-2']))
+  expect(limiter.active()).toBe(2)
+  expect(limiter.queued()).toBe(1)
+
+  // Priority work queued after the normals still starts first once a slot frees.
+  const priority = spawnTask('active', true)
+  released.add('normal-1')
+  gates.get('normal-1')!()
+  await vi.waitFor(() => expect(started).toEqual(['normal-1', 'normal-2', 'active']))
+
+  await releaseStarted(4)
+  for (const [id, resolve] of [...gates]) if (!released.has(id)) { released.add(id); resolve() }
+  await expect(Promise.all([first, second, third, priority])).resolves.toEqual([
+    'normal-1', 'normal-2', 'normal-3', 'active'
+  ])
+  expect(started).toEqual(['normal-1', 'normal-2', 'active', 'normal-3'])
+  await vi.waitFor(() => expect(limiter.active()).toBe(0))
+  expect(limiter.queued()).toBe(0)
+})
+
+test('batched admission gives the priority account a free slot even when enumerated last', async () => {
+  const limiter = createProbeLimiter(2)
+  const started: string[] = []
+  const gates = new Map<string, () => void>()
+  const runTask = (id: string, priority = false) => limiter.run(async () => {
+    started.push(id)
+    await new Promise<void>(resolve => { gates.set(id, resolve) })
+    return id
+  }, { priority })
+
+  void runTask('inactive-a')
+  void runTask('inactive-b')
+  const active = runTask('active', true)
+  await vi.waitFor(() => expect(started).toHaveLength(2))
+  // Empty slots, discovery order puts the active account last: it still launches first.
+  expect(started).toEqual(['active', 'inactive-a'])
+  expect(limiter.queued()).toBe(1)
+
+  gates.get('active')!()
+  await vi.waitFor(() => expect(started).toEqual(['active', 'inactive-a', 'inactive-b']))
+  gates.get('inactive-a')!()
+  gates.get('inactive-b')!()
+  await expect(active).resolves.toBe('active')
+})
+
+test('the probe limiter releases a slot even when a task throws synchronously', async () => {
+  const limiter = createProbeLimiter(1)
+  await expect(limiter.run(() => { throw new Error('sync failure') })).rejects.toThrow('sync failure')
+  await vi.waitFor(() => expect(limiter.active()).toBe(0))
+  await expect(limiter.run(async () => 'next')).resolves.toBe('next')
+})
+
+test('the probe limiter drops a queued task as soon as its signal aborts', async () => {
+  const limiter = createProbeLimiter(1)
+  let release!: () => void
+  const running = limiter.run(() => new Promise<string>(resolve => { release = () => resolve('running') }))
+  await vi.waitFor(() => expect(limiter.active()).toBe(1))
+  const controller = new AbortController()
+  const never = vi.fn(async () => 'queued')
+  const queued = limiter.run(never, { signal: controller.signal })
+  expect(limiter.queued()).toBe(1)
+  controller.abort(new Error('superseded'))
+  await expect(queued).rejects.toThrow('superseded')
+  expect(limiter.queued()).toBe(0)
+  release()
+  await expect(running).resolves.toBe('running')
+  expect(never).not.toHaveBeenCalled()
+})
+
+test('runs at most two agy probes at once and schedules the active account first', async () => {
+  const inactive = Array.from({ length: 4 }, (_, index): DiscoveredAccount => ({
+    id: `agy-${index}`, provider: 'antigravity', displayName: `Inactive ${index}`,
+    enabled: true, origin: 'manual'
+  }))
+  const active: DiscoveredAccount = { ...activeAgy }
+  const started: string[] = []
+  const gates = new Map<string, () => void>()
+  let running = 0
+  let peak = 0
+  const probe = vi.fn(async (account: DiscoveredAccount): Promise<LimitsProbeResult> => {
+    started.push(account.id)
+    running += 1
+    peak = Math.max(peak, running)
+    try {
+      await new Promise<void>(resolve => { gates.set(account.id, resolve) })
+      return {
+        kind: 'ok', fingerprint: account.id,
+        windows: [{ id: 'weekly', kind: 'weekly', label: 'Weekly', usedPercent: 10 }]
+      }
+    } finally {
+      running -= 1
+    }
+  })
+  const service = createLimitsService({
+    discover: async () => [...inactive, active],
+    probes: { antigravity: probe, codex: unsupported, claude: unsupported, opencode: unsupported },
+    readCredential: async () => undefined, getManualApiKey: async () => undefined, onUpdate: () => undefined
+  })
+  const refresh = service.refresh({ includeInactiveAntigravity: true })
+  await vi.waitFor(() => expect(started).toHaveLength(2))
+  // Discovery order puts the active account last, but batched admission gives it the first slot.
+  expect(started).toEqual([activeAgy.id, 'agy-0'])
+  expect(peak).toBe(2)
+
+  gates.get(activeAgy.id)!()
+  await vi.waitFor(() => expect(started).toEqual([activeAgy.id, 'agy-0', 'agy-1']))
+  expect(peak).toBe(2)
+
+  // Drain in waves: the remaining queued probes never push concurrency above the cap.
+  const released = new Set<string>([activeAgy.id])
+  while (started.length < 5) {
+    const before = started.length
+    for (const [id, resolve] of [...gates]) {
+      if (released.has(id)) continue
+      released.add(id)
+      resolve()
+    }
+    await vi.waitFor(() => expect(started.length).toBeGreaterThan(before))
+  }
+  expect(peak).toBeLessThanOrEqual(2)
+  for (const [id, resolve] of [...gates]) if (!released.has(id)) { released.add(id); resolve() }
+  const report = await refresh
+  expect(report.accounts.map(account => account.id).sort()).toEqual([...inactive.map(a => a.id), activeAgy.id].sort())
+  service.stop()
+})
+
+test('shares one discovery scope across the probe and identity reconciliation passes', async () => {
+  const account: DiscoveredAccount = {
+    id: 'agy-managed', provider: 'antigravity', displayName: '正在识别…', enabled: true, origin: 'manual'
+  }
+  const discovery: unknown[] = []
+  const recordIdentity = vi.fn(async () => undefined)
+  const service = createLimitsService({
+    discover: async options => {
+      discovery.push(options)
+      return [account]
+    },
+    probes: {
+      antigravity: async () => ({ kind: 'failed' }),
+      codex: unsupported, claude: unsupported, opencode: unsupported
+    },
+    readCredential: async () => undefined, getManualApiKey: async () => undefined,
+    recordIdentity, onUpdate: () => undefined
+  })
+  await service.refresh({ includeInactiveAntigravity: true })
+  expect(discovery).toHaveLength(2)
+  expect(recordIdentity).toHaveBeenCalledOnce()
+  const [first, second] = discovery as Array<{ credentialScope?: object }>
+  expect(first.credentialScope).toBeInstanceOf(Object)
+  // Same scope object: the reconciliation pass reuses the CredMan snapshot.
+  expect(second.credentialScope).toBe(first.credentialScope)
   service.stop()
 })

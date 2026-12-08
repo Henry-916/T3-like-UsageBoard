@@ -286,3 +286,244 @@ test('updateCredential performs a semantic CAS write-back and skips externally c
     await rm(home, { recursive: true, force: true })
   }
 })
+
+test('reuses one CredMan snapshot per refresh scope and isolates read failures', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'usage-accounts-credman-'))
+  try {
+    const userData = join(home, 'app')
+    const slot = (email: string) => Buffer.from(JSON.stringify({
+      id_token_email: email, token: { access_token: 'fixture-access', refresh_token: 'fixture-refresh' }
+    }))
+    const read = vi.fn(async () => ({ blob: slot('active@example.com') }))
+    const codex = {
+      id: 'codex', provider: 'codex' as const, origin: 'native' as const, displayName: 'Codex',
+      enabled: true,
+      currentCredential: Buffer.from(JSON.stringify({ tokens: { access_token: 'codex-token' } }))
+    }
+    const service = createAccountService({
+      userData, pickDirectory: async () => undefined,
+      encrypt: text => Buffer.from(text), decrypt: bytes => bytes.toString(),
+      discover: async () => [codex],
+      readAntigravityCredential: read
+    })
+    const scope = {}
+    expect((await service.listInternal({ credentialScope: scope })).map(account => account.provider))
+      .toEqual(['codex', 'antigravity'])
+    expect((await service.listInternal({ credentialScope: scope })).map(account => account.provider))
+      .toEqual(['codex', 'antigravity'])
+    expect(read).toHaveBeenCalledTimes(1)
+
+    // A switch forces one live read even inside an already populated scope.
+    await service.listInternal({ credentialScope: scope, freshCredential: true })
+    expect(read).toHaveBeenCalledTimes(2)
+    await service.list({ credentialScope: scope })
+    expect(read).toHaveBeenCalledTimes(2)
+    await service.listInternal({ credentialScope: {} })
+    expect(read).toHaveBeenCalledTimes(3)
+    await service.listInternal()
+    expect(read).toHaveBeenCalledTimes(4)
+
+    // A CredMan failure hides only the active Antigravity slot; Codex discovery still lands.
+    read.mockRejectedValueOnce(new Error('powershell failed'))
+    expect((await service.listInternal({ freshCredential: true })).map(account => account.provider))
+      .toEqual(['codex'])
+    // The next read recovers; the failure left no poisoned snapshot behind.
+    expect((await service.list()).accounts.map(account => account.provider))
+      .toEqual(['codex', 'antigravity'])
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('a forced switch read runs while the coalesced discovery read is still in flight', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'usage-accounts-credman-fresh-'))
+  try {
+    const userData = join(home, 'app')
+    const slot = (marker: string, email: string) => Buffer.from(JSON.stringify({
+      id_token_email: email, token: { access_token: marker, refresh_token: marker }
+    }))
+    let release!: (value: { blob: Buffer }) => void
+    const pending = new Promise<{ blob: Buffer }>(resolve => { release = resolve })
+    const read = vi.fn()
+      .mockImplementationOnce(() => pending)
+      .mockResolvedValueOnce({ blob: slot('switched', 'switched@example.com') })
+    const service = createAccountService({
+      userData, pickDirectory: async () => undefined,
+      encrypt: text => Buffer.from(text), decrypt: bytes => bytes.toString(),
+      discover: async () => [],
+      readAntigravityCredential: read
+    })
+    const background = service.listInternal()
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1))
+    const switched = await service.listInternal({ freshCredential: true })
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(switched).toMatchObject([{ displayName: 'switched@example.com', current: true }])
+    release({ blob: slot('stale', 'stale@example.com') })
+    expect(await background).toMatchObject([{ displayName: 'stale@example.com' }])
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('serves AccountView metadata from a 30-second cache without rereading credentials', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'usage-accounts-cache-'))
+  try {
+    const userData = join(home, 'app')
+    let clock = 1_700_000_000_000
+    const secret = 'fixture-secret-access'
+    const read = vi.fn(async () => ({
+      blob: Buffer.from(JSON.stringify({
+        id_token_email: 'active@example.com', token: { access_token: secret, refresh_token: secret }
+      }))
+    }))
+    const codex = {
+      id: 'codex', provider: 'codex' as const, origin: 'native' as const, displayName: 'Codex', enabled: true,
+      currentCredential: Buffer.from(JSON.stringify({ tokens: { access_token: secret, refresh_token: secret } }))
+    }
+    const service = createAccountService({
+      userData, pickDirectory: async () => undefined,
+      encrypt: text => Buffer.from(text), decrypt: bytes => bytes.toString(),
+      discover: async () => [codex], readAntigravityCredential: read, now: () => clock
+    })
+    const first = await service.list()
+    expect(first.accounts.map(account => account.provider)).toEqual(['codex', 'antigravity'])
+    expect(read).toHaveBeenCalledTimes(1)
+    // The cached projection is metadata only: no blob, path, email binding or token reaches the renderer.
+    expect(JSON.stringify(first)).not.toContain(secret)
+    expect(Object.keys(first.accounts[0]).sort()).toEqual([
+      'canSwitch', 'current', 'displayName', 'enabled', 'hasCredential', 'id', 'origin', 'provider'
+    ])
+    expect(await service.list()).toStrictEqual(first)
+    expect(read).toHaveBeenCalledTimes(1)
+    clock += 29_999
+    expect(await service.list()).toStrictEqual(first)
+    expect(read).toHaveBeenCalledTimes(1)
+    clock += 1
+    await service.list()
+    expect(read).toHaveBeenCalledTimes(2)
+    await service.list()
+    expect(read).toHaveBeenCalledTimes(2)
+    // An explicit refresh bypasses the cache and its result becomes the new authoritative snapshot.
+    await service.list({ fresh: true })
+    expect(read).toHaveBeenCalledTimes(3)
+    await service.list()
+    expect(read).toHaveBeenCalledTimes(3)
+    // A limits refresh pays for its own discovery, so its rows answer the next accounts read.
+    await service.listInternal()
+    expect(read).toHaveBeenCalledTimes(4)
+    await service.list()
+    expect(read).toHaveBeenCalledTimes(4)
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('drops the cached report on a write and never republishes a discovery that lost the race', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'usage-accounts-cache-write-'))
+  try {
+    const userData = join(home, 'app')
+    const credential = (email: string) => Buffer.from(JSON.stringify({
+      id_token_email: email, token: { access_token: 'fixture', refresh_token: 'fixture' }
+    }))
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let pass = 0
+    const discover = vi.fn(async (config: Parameters<typeof discoverAccounts>[0]) => {
+      pass += 1
+      const email = `pass${pass}@example.com`
+      if (pass === 1) await gate
+      return [{
+        id: 'native:antigravity:file', provider: 'antigravity' as const, origin: 'native' as const,
+        displayName: 'Antigravity', current: true,
+        enabled: config.accountPreferences['native:antigravity:file']?.enabled ?? true,
+        currentCredential: credential(email)
+      }]
+    })
+    const service = createAccountService({
+      userData, pickDirectory: async () => undefined,
+      encrypt: text => Buffer.from(text), decrypt: bytes => bytes.toString(), discover
+    })
+    const stale = service.list()
+    await vi.waitFor(() => expect(discover).toHaveBeenCalledTimes(1))
+    // The write validates, writes, invalidates, then re-discovers at a newer generation.
+    const updated = await service.update('native:antigravity:file', { enabled: false })
+    expect(updated.accounts).toMatchObject([
+      { id: 'native:antigravity:file', enabled: false, displayName: 'pass3@example.com' }
+    ])
+    release()
+    // The pre-write discovery still answers its own (already superseded) caller, but cannot overwrite the cache.
+    expect(await stale).toMatchObject({ accounts: [{ displayName: 'pass1@example.com', enabled: true }] })
+    expect((await service.list()).accounts[0].displayName).toBe('pass3@example.com')
+    expect(discover).toHaveBeenCalledTimes(3)
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('a switch refresh replaces the warmed report instead of serving pre-switch rows', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'usage-accounts-cache-switch-'))
+  try {
+    const userData = join(home, 'app')
+    const slot = (email: string, marker: string) => Buffer.from(JSON.stringify({
+      id_token_email: email, token: { access_token: marker, refresh_token: marker }
+    }))
+    let current = slot('before@example.com', 'before-fixture')
+    const read = vi.fn(async () => ({ blob: current }))
+    const service = createAccountService({
+      userData, pickDirectory: async () => undefined,
+      encrypt: text => Buffer.from(text), decrypt: bytes => bytes.toString(),
+      discover: async () => [], readAntigravityCredential: read
+    })
+    expect((await service.list()).accounts).toMatchObject([{ displayName: 'before@example.com', current: true }])
+    expect(read).toHaveBeenCalledTimes(1)
+    current = slot('after@example.com', 'after-fixture')
+    // The switch path reads the live credential, and those rows become the new authoritative snapshot.
+    expect(await service.listInternal({ freshCredential: true })).toMatchObject([{ displayName: 'after@example.com' }])
+    expect(read).toHaveBeenCalledTimes(2)
+    expect((await service.list()).accounts).toMatchObject([{ displayName: 'after@example.com' }])
+    expect(read).toHaveBeenCalledTimes(2)
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('Claude status lookups scope discovery without reading CredMan or replacing the shared report', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'usage-accounts-claude-scope-'))
+  try {
+    const userData = join(home, 'app')
+    const dataDir = join(home, '.claude')
+    await mkdir(dataDir, { recursive: true })
+    const read = vi.fn(async () => ({
+      blob: Buffer.from(JSON.stringify({
+        id_token_email: 'active@example.com', token: { access_token: 'fixture', refresh_token: 'fixture' }
+      }))
+    }))
+    const statusSnapshot = vi.fn(async () => true)
+    const service = createAccountService({
+      userData, pickDirectory: async () => undefined,
+      encrypt: text => Buffer.from(text), decrypt: bytes => bytes.toString(),
+      discover: async () => [
+        { id: 'native:claude', provider: 'claude', origin: 'native', displayName: 'Claude Code', enabled: true, dataDir },
+        {
+          id: 'native:codex', provider: 'codex', origin: 'native', displayName: 'Codex', enabled: true,
+          currentCredential: Buffer.from(JSON.stringify({ tokens: { access_token: 'fixture' } }))
+        }
+      ],
+      readAntigravityCredential: read,
+      hasClaudeStatusLineSnapshot: statusSnapshot
+    })
+    const full = await service.list()
+    expect(full.accounts.map(account => account.provider)).toEqual(['codex', 'claude', 'antigravity'])
+    expect(read).toHaveBeenCalledTimes(1)
+    // Opening the accounts page resolves a Claude row's directory without another PowerShell read.
+    expect(await service.listInternal({ providers: ['claude'] })).toMatchObject([{ id: 'native:claude' }])
+    expect(read).toHaveBeenCalledTimes(1)
+    // The StatusLine bridge still proves a native Claude directory is in use.
+    expect(statusSnapshot).toHaveBeenCalledWith(dataDir)
+    // A scoped fragment neither invalidates nor replaces the cached full report.
+    expect(await service.list()).toStrictEqual(full)
+    expect(read).toHaveBeenCalledTimes(1)
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
