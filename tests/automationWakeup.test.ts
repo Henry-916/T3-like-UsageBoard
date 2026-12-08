@@ -48,7 +48,7 @@ function createHarness(start = T0) {
 
 const settings = (overrides: Partial<AutomationSettings> = {}): AutomationSettings => ({
   resetWakeup: {
-    providers: { antigravity: true, codex: true, claude: true },
+    providers: { antigravity: true, codex: true },
     excludedAccountIds: []
   },
   codexAutoRedeem: { enabled: false, leadMinutes: 180, excludedAccountIds: [] },
@@ -92,7 +92,7 @@ async function stateDir(): Promise<string> {
 interface SetupOptions {
   settings?: AutomationSettings
   account?: LimitAccountReading
-  refresh?: () => Promise<LimitsReport>
+  refresh?: (includeAccountIds?: string[]) => Promise<LimitsReport>
   wakeup?: (account: unknown, window: LimitWindow) => Promise<void>
   stateFile?: string
 }
@@ -209,15 +209,15 @@ describe('wakeup transition state machine', () => {
       window({ id: '3p-5h', label: 'Claude & GPT (shared) · 5-hour', usedPercent: threePSession }),
       window({ id: '3p-weekly', kind: 'weekly', label: 'Claude & GPT (shared) · Weekly', usedPercent: 10 })
     ]
-    const first = report([account({ provider: 'antigravity', windows: windows(50, 40) })])
+    const first = report([account({ provider: 'antigravity', current: true, windows: windows(50, 40) })])
     const harness = await setup({
-      account: account({ provider: 'antigravity', windows: windows(50, 40) }),
+      account: account({ provider: 'antigravity', current: true, windows: windows(50, 40) }),
       refresh: async () => second
     })
     harness.service.observe(first)
     await harness.service.idle()
 
-    const second = report([account({ provider: 'antigravity', windows: windows(0, 0) }, T0 + 60_000)])
+    const second = report([account({ provider: 'antigravity', current: true, windows: windows(0, 0) }, T0 + 60_000)])
     harness.clock.setNow(T0 + 60_000)
     harness.setLatest(second)
     harness.service.observe(second)
@@ -227,10 +227,65 @@ describe('wakeup transition state machine', () => {
     expect(harness.wakeup.mock.calls[0][1]).toMatchObject({ id: '3p-5h' })
   })
 
+  it('wakes an inactive managed Antigravity account and names it in the success re-check', async () => {
+    const consumedWindows = [window({ id: 'gemini-5h', label: 'Gemini · 5-hour', usedPercent: 50 })]
+    const resetWindows = [
+      window({ id: 'gemini-5h', label: 'Gemini · 5-hour', usedPercent: 0 }),
+      window({ id: 'gemini-weekly', kind: 'weekly', label: 'Gemini · Weekly', usedPercent: 10 })
+    ]
+    const consumed = report([account({ provider: 'antigravity', current: false, windows: consumedWindows })])
+    const second = report([account({ provider: 'antigravity', current: false, windows: resetWindows }, T0 + 60_000)])
+    const harness = await setup({
+      account: account({ provider: 'antigravity', current: false, windows: consumedWindows }),
+      refresh: async () => second
+    })
+    harness.service.observe(consumed)
+    await harness.service.idle()
+
+    harness.clock.setNow(T0 + 60_000)
+    harness.setLatest(second)
+    harness.service.observe(second)
+    await harness.service.idle()
+
+    expect(harness.wakeup).toHaveBeenCalledTimes(1)
+    expect(harness.wakeup.mock.calls[0][0]).toMatchObject({ id: 'account-1', provider: 'antigravity', current: false })
+    // A targeted re-check is what actually re-probes the inactive account.
+    expect(harness.refresh).toHaveBeenCalledWith(['account-1'])
+  })
+
+  it('re-checks only the accounts behind due reset windows', async () => {
+    const agyWindows = [window({
+      id: 'gemini-5h', label: 'Gemini · 5-hour', usedPercent: 30,
+      resetsAt: new Date(T0 + 10 * 60_000).toISOString()
+    })]
+    const codexWindows = [window({
+      usedPercent: 10, resetsAt: new Date(T0 + 20 * 60_000).toISOString()
+    })]
+    const managed = account({ id: 'agy-managed', provider: 'antigravity', current: false, windows: agyWindows })
+    const codex = account({
+      id: 'codex-1', provider: 'codex', displayName: 'codex@example.com', windows: codexWindows
+    })
+    const harness = await setup({ refresh: async () => report([managed, codex]) })
+    harness.service.observe(report([managed, codex]))
+    await harness.service.idle()
+    expect(harness.refresh).not.toHaveBeenCalled()
+
+    await harness.clock.advance(10 * 60_000 + 15_000)
+    await harness.service.idle()
+
+    expect(harness.refresh).toHaveBeenCalledTimes(1)
+    // Only the earliest due batch fires: codex-1 is due 20 minutes later and keeps its own timer.
+    expect(harness.refresh.mock.calls[0][0]).toEqual(['agy-managed'])
+
+    await harness.clock.advance(10 * 60_000 + 15_000)
+    await harness.service.idle()
+    expect(harness.refresh.mock.calls[1]?.[0]).toEqual(['codex-1'])
+  })
+
   it('respects disabled providers and excluded accounts', async () => {
     const harness = await setup({
       settings: settings({
-        resetWakeup: { providers: { antigravity: false, codex: false, claude: false }, excludedAccountIds: [] }
+        resetWakeup: { providers: { antigravity: false, codex: false }, excludedAccountIds: [] }
       })
     })
     const consumed = report([account({ windows: [window({ usedPercent: 60 })] })])
@@ -254,7 +309,7 @@ describe('wakeup transition state machine', () => {
     harness.clock.setNow(T0 + 180_000)
     harness.setLatest(excluded)
     harness.setSettings(settings({
-      resetWakeup: { providers: { antigravity: true, codex: true, claude: true }, excludedAccountIds: ['account-1'] }
+      resetWakeup: { providers: { antigravity: true, codex: true }, excludedAccountIds: ['account-1'] }
     }))
     await harness.service.settingsChanged()
     harness.service.observe(excluded)
@@ -330,6 +385,8 @@ describe('wakeup transition state machine', () => {
     await harness.clock.advance(5 * 60_000)
     await harness.service.idle()
     expect(wakeup).toHaveBeenCalledTimes(2)
+    // The retry decision re-probes the exact account instead of trusting the stale report.
+    expect(harness.refresh).toHaveBeenCalledWith(['account-1'])
 
     const stateAfterSecond = JSON.parse(await readFile(stateFile, 'utf8')) as {
       wakeupCooldowns: Record<string, { consecutiveFailures: number; nextAllowedAt: number }>

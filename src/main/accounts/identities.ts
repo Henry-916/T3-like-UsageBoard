@@ -13,7 +13,12 @@ export function normalizeEmail(value: unknown): string | undefined {
 }
 
 export function credentialEmail(provider: UsageProviderKind, value: unknown): string | undefined {
-  if (provider === 'antigravity') return normalizeEmail(field(value, 'id_token_email'))
+  if (provider === 'antigravity') {
+    const local = normalizeEmail(field(value, 'id_token_email'))
+    if (local) return local
+    // Decode the offline ID token exactly like the Codex branch; no network identity call.
+    return jwtEmail(field(field(value, 'token'), 'id_token')) ?? jwtEmail(field(value, 'id_token'))
+  }
   if (provider === 'claude') return normalizeEmail(field(field(value, 'oauthAccount'), 'emailAddress'))
     ?? normalizeEmail(field(field(value, 'claudeAiOauth'), 'emailAddress'))
   if (provider !== 'codex') return undefined
@@ -22,6 +27,14 @@ export function credentialEmail(provider: UsageProviderKind, value: unknown): st
   try {
     const payload = JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url').toString('utf8')) as unknown
     return normalizeEmail(field(payload, 'email')) ?? normalizeEmail(field(field(payload, 'https://api.openai.com/profile'), 'email'))
+  } catch { return undefined }
+}
+
+function jwtEmail(jwt: unknown): string | undefined {
+  if (typeof jwt !== 'string') return undefined
+  try {
+    const payload = JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url').toString('utf8')) as unknown
+    return normalizeEmail(field(payload, 'email'))
   } catch { return undefined }
 }
 

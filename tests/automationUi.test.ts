@@ -266,22 +266,31 @@ describe('credit reminder card', () => {
 })
 
 describe('automation settings pages', () => {
-  it('renders three wakeup provider switches without the old folded explanation', () => {
+  it('renders two wakeup provider switches without the old folded explanation', () => {
     const { nodes, html } = renderWakeup({ settings: settingsFrom() })
     const switches = inputs(nodes).filter((node) => node.props.role === 'switch')
 
-    expect(switches).toHaveLength(3)
-    expect(switches.map((node) => node.props.checked)).toEqual([false, false, false])
+    expect(switches).toHaveLength(2)
+    expect(switches.map((node) => node.props.checked)).toEqual([false, false])
     expect(html).toContain('Antigravity')
-    expect(html).toContain('Claude Code')
+    expect(html).not.toContain('Claude Code')
+    expect(html).not.toContain('仅对当前活跃账号生效')
     expect(html).not.toContain('额度重置后发送一条轻量消息刷新计时')
     expect(html).not.toContain('已满额且未消耗的窗口不会触发')
     expect(html).not.toContain('提前提醒')
   })
 
+  it('offers every enabled Antigravity account as a chip without an active-only note', () => {
+    const { html } = renderWakeup({
+      settings: settingsFrom({ resetWakeup: { providers: { antigravity: true } } })
+    })
+    expect(html).not.toContain('仅对当前活跃账号生效')
+    expect(html).toContain('agy@example.com')
+  })
+
   it('associates each wakeup switch with a clickable native label', () => {
     const { nodes } = renderWakeup()
-    for (const provider of ['antigravity', 'codex', 'claude']) {
+    for (const provider of ['antigravity', 'codex']) {
       const input = inputs(nodes).find((node) => node.props.id === `automation-wakeup-switch-${provider}`)!
       const label = nodes.find((node) => node.type === 'label' && node.props.htmlFor === `automation-wakeup-switch-${provider}`)!
       expect(input.props.role).toBe('switch')
@@ -290,8 +299,7 @@ describe('automation settings pages', () => {
     }
   })
 
-  it('nests enabled-account chips under an active provider and skips disabled accounts', () => {
-    const onSettings = vi.fn()
+  it('nests enabled-account chips under an active provider and skips disabled accounts', () => {    const onSettings = vi.fn()
     const { nodes, html } = renderWakeup({
       settings: settingsFrom({ resetWakeup: { providers: { codex: true } } }),
       onSettings
@@ -420,6 +428,7 @@ describe('automation settings pages', () => {
       ['codex', 'codex_credit_redeem', 'ok', '自动重置', 'ok', '成功'],
       ['codex', 'codex_credit_remind', 'ok', '自动重置', 'reminded', '已提醒'],
       ['antigravity', 'wakeup', 'failed', '自动唤醒', 'failed', '失败'],
+      ['claude', 'wakeup', 'failed', '自动唤醒', 'failed', '失败'],
       ['codex', 'codex_credit_remind', 'skipped', '自动重置', 'skipped', '已跳过'],
       ['codex', 'codex_credit_cancel', 'cancelled', '自动重置', 'cancelled', '已取消']
     ] as const

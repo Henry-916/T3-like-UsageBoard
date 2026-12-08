@@ -1,9 +1,9 @@
 import type { LimitsProbeContext, LimitsProbeResult, LimitWindow } from '../../../shared/limitsTypes'
 import type { DiscoveredAccount } from '../../../shared/types'
 import { APP_VERSION } from '../../../shared/version'
-import { clamp, cliEnvironment, credentialCandidates, exchangeCli, fingerprint, iso, number, record, resolveCli, safeCliHome, text } from './cli'
+import { clamp, cliEnvironment, exchangeCli, fingerprint, iso, number, record, resolveCli, safeCliHome, text } from './cli'
+import { CODEX_APP_SERVER_ARGS, readCodexOAuthSource, withCodexAuthSandbox } from './codexSandbox'
 
-const BASE = 'https://chatgpt.com/backend-api/wham'
 const WEEK = 7 * 24 * 60
 const MONTH = 30 * 24 * 60
 
@@ -22,8 +22,6 @@ export function codexPlanLabel(planType: string | undefined): string | undefined
   const name = PLANS.get(planType)
   return name ? `ChatGPT ${name} Subscription` : planType
 }
-
-export const CODEX_CREDITS_URL = `${BASE}/rate-limit-reset-credits`
 
 export function codexResetCredits(value: unknown, cli: boolean) {
   if (!Array.isArray(value)) return
@@ -73,25 +71,17 @@ function windowsFrom(snapshot: Record<string, unknown>, plan: string | undefined
   return windows
 }
 
-async function readCredits(ctx: LimitsProbeContext, request: RequestInit) {
-  try {
-    const response = await ctx.fetch(CODEX_CREDITS_URL, request)
-    if (!response.ok) { await response.body?.cancel(); return }
-    return codexResetCredits(record(await response.json())?.credits, false)
-  } catch { return undefined }
-}
-
-async function fromCli(
-  account: DiscoveredAccount, ctx: LimitsProbeContext, hadOAuth: boolean, accountId?: string
+/**
+ * One `codex app-server` exchange: initialize, announce readiness, then read the Codex rate
+ * limits. `unavailable` is what a missing subscription reads as for this account shape.
+ */
+async function readRateLimits(
+  executable: string, args: readonly string[], env: NodeJS.ProcessEnv, ctx: LimitsProbeContext, unavailable: LimitsProbeResult,
+  cwd?: string, accountId?: string
 ): Promise<LimitsProbeResult> {
-  const unavailable = { kind: hadOAuth ? 'failed' : 'unsupported' } as const
-  const dataDir = await safeCliHome(account)
-  if (!dataDir || ctx.signal.aborted) return ctx.signal.aborted ? { kind: 'failed' } : unavailable
-  const executable = await resolveCli('codex')
-  if (!executable) return unavailable
   let step = 1
   return await exchangeCli<LimitsProbeResult>(
-    executable, ['app-server'], cliEnvironment('CODEX_HOME', dataDir), ctx.signal,
+    executable, args, env, ctx.signal,
     { id: 1, method: 'initialize', params: { clientInfo: { name: 't3-like-usageboard', version: APP_VERSION } } },
     (frame, send) => {
       if (frame.id !== step) return
@@ -117,47 +107,30 @@ async function fromCli(
       const label = codexPlanLabel(plan)
       return { kind: 'ok', windows, ...(label ? { plan: label } : {}), ...(hash ? { fingerprint: hash } : {}),
         ...(credits ?? (advertised !== undefined ? { resetCredits: Math.max(0, Math.floor(advertised)) } : {})) }
-    }
+    },
+    // Let app-server flush a refreshed auth.json before the sandbox is torn down.
+    { ...(cwd ? { cwd } : {}), gracefulCloseMs: 1500 }
   ) ?? { kind: 'failed' }
 }
 
 export async function probeCodex(account: DiscoveredAccount, ctx: LimitsProbeContext): Promise<LimitsProbeResult> {
   try {
-    let apiKeyOnly = Boolean(ctx.manualApiKey)
-    for (const path of credentialCandidates(account)) {
-      ctx.signal.throwIfAborted()
-      const file = record(await ctx.readCredential(path).catch(() => undefined))
-      const tokens = record(file?.tokens)
-      const token = text(tokens?.access_token)
-      apiKeyOnly ||= Boolean(text(file?.OPENAI_API_KEY))
-      if (!token) continue
-      const accountId = text(tokens?.account_id) ?? text(tokens?.chatgpt_account_id)
-      const request = {
-        signal: ctx.signal, redirect: 'error' as const,
-        headers: { Authorization: `Bearer ${token}`, 'OpenAI-Beta': 'codex-1', Originator: 'Codex Desktop',
-          ...(accountId ? { 'Chatgpt-Account-Id': accountId } : {}) }
-      }
-      const response = await ctx.fetch(`${BASE}/usage`, request)
-      if (!response.ok) {
-        await response.body?.cancel()
-        return response.status === 401 ? await fromCli(account, ctx, true, accountId) : { kind: 'failed' }
-      }
-      const usage = record(await response.json())
-      if (!usage) return { kind: 'failed' }
-      if (usage.rate_limit === null) return { kind: 'unsupported' }
-      const snapshot = record(usage.rate_limit)
-      if (!snapshot) return { kind: 'failed' }
-      const plan = text(usage.plan_type)
-      const windows = windowsFrom(snapshot, plan, false)
-      if (!windows.length) return snapshot.primary_window != null || snapshot.secondary_window != null
-        ? { kind: 'failed' } : { kind: 'unsupported' }
-      const hash = fingerprint(accountId ?? text(usage.account_id))
-      const credits = await readCredits(ctx, request)
-      const label = codexPlanLabel(plan)
-      ctx.signal.throwIfAborted()
-      return { kind: 'ok', windows, ...(label ? { plan: label } : {}), ...(hash ? { fingerprint: hash } : {}), ...credits }
+    const { source, apiKeyOnly } = await readCodexOAuthSource(account, ctx.readCredential)
+    if (!source && (apiKeyOnly || ctx.manualApiKey)) return { kind: 'unsupported' }
+    if (ctx.signal.aborted) return { kind: 'failed' }
+    const unavailable: LimitsProbeResult = source ? { kind: 'failed' } : { kind: 'unsupported' }
+    const executable = await resolveCli('codex')
+    if (!executable) return unavailable
+    if (source) {
+      // Every local OAuth shape (native, profiles, manual directory, encrypted snapshot) runs in
+      // an isolated CODEX_HOME and CAS-writes any refreshed auth.json back to its source file.
+      return await withCodexAuthSandbox(source, { updateCredential: ctx.updateCredential },
+        ({ cwd, env }) => readRateLimits(executable, CODEX_APP_SERVER_ARGS, env, ctx, unavailable, cwd, source.accountId))
     }
-    if (apiKeyOnly) return { kind: 'unsupported' }
-    return await fromCli(account, ctx, false)
+    // No local file token (e.g. an OS-keyring login): only the account's own CODEX_HOME may be used,
+    // and its own credential store applies — never force the file store flag.
+    const dataDir = await safeCliHome(account)
+    if (!dataDir) return { kind: 'unsupported' }
+    return await readRateLimits(executable, ['app-server'], cliEnvironment('CODEX_HOME', dataDir), ctx, unavailable)
   } catch { return { kind: 'failed' } }
 }

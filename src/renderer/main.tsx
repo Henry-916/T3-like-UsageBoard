@@ -56,7 +56,7 @@ function App() {
   const refreshLimits = limits.refresh
   const refreshActive = useCallback(() => {
     if (view === 'limits') {
-      void refreshLimits()
+      void refreshLimits({ includeInactiveAntigravity: true })
       void refresh()
     } else {
       void refresh()
@@ -237,7 +237,8 @@ function App() {
             </div>
           )}
           {view === 'limits' ? <LimitsView report={limits.report} hiddenProviders={hiddenProviderSet} loading={limits.loading}
-            refreshing={limits.refreshing} failed={limits.failed} onRefresh={limits.refresh} onReport={limits.applyReport}
+            refreshing={limits.refreshing} failed={limits.failed}
+            onRefresh={() => limits.refresh({ includeInactiveAntigravity: true })} onReport={limits.applyReport}
             onOpenAccounts={() => setModal({ kind: 'settings', section: 'accounts' })} /> :
             summary && query ? <CostTokenView summary={summary} query={query} metric={metric} hiddenProviders={hiddenProviderSet}
               costDisplay={costDisplay} pending={pending} onModel={(model) => setModal({ kind: 'model', model })}

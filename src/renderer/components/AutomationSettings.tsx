@@ -208,7 +208,7 @@ function PendingStrip({ credits, cancelling, onCancel }: {
 }
 
 /**
- * `自动化 / 自动唤醒`: three provider switches, each with its enabled-account
+ * `自动化 / 自动唤醒`: one switch per provider, each with its enabled-account
  * chips nested directly underneath. No explanatory paragraph.
  */
 export function AutomationWakeupView({ settings, accounts, saving, onSettings }: {

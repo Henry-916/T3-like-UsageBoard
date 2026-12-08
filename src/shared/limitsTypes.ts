@@ -14,7 +14,8 @@ export interface LimitWindow {
   modelIds?: string[]
 }
 
-export type LimitFailureReason = 'expired' | 'cli_missing' | 'failed'
+export type LimitFailureReason =
+  | 'expired' | 'cli_missing' | 'failed' | 'statusline_unconfigured' | 'statusline_waiting'
 
 export type LimitsProbeResult = {
   kind: 'ok'
@@ -30,6 +31,12 @@ export interface LimitsProbeContext {
   signal: AbortSignal
   fetch: typeof globalThis.fetch
   readCredential: (path: string) => Promise<unknown>
+  /**
+   * Compare-and-swap write-back for a managed credential file. Implementations must refuse
+   * unsafe paths, verify the on-disk content still matches `expectedRaw`, and never overwrite
+   * an externally changed credential.
+   */
+  updateCredential?: (filePath: string, expectedRaw: string, nextRaw: string) => Promise<boolean>
   reportEmail?: (email: string) => Promise<void>
   manualApiKey?: string
 }
@@ -66,6 +73,22 @@ export interface LimitsReport {
   issues?: LimitAccountIssue[]
   checkedAt: string | null
   refreshing: boolean
+}
+
+export interface LimitsRefreshOptions {
+  includeInactiveAntigravity?: boolean
+  /** Targeted re-check: these accounts are probed even when they are inactive Antigravity. */
+  includeAccountIds?: string[]
+}
+
+export type ClaudeStatusLineState = 'not_configured' | 'active' | 'overridden'
+
+export interface ClaudeStatusLineStatus {
+  state: ClaudeStatusLineState
+  configDir: string
+  hasUpstream: boolean
+  hasSnapshot: boolean
+  capturedAt?: string
 }
 
 export type ConsumeResetCreditOutcome = 'reset' | 'nothingToReset' | 'noCredit' | 'alreadyRedeemed'
@@ -106,19 +129,18 @@ export interface AccountLoginState {
 }
 
 export const startAccountLoginSchema = z.object({
-  provider: z.enum(['antigravity', 'codex', 'claude']),
+  provider: z.enum(['antigravity', 'codex']),
   displayName: displayName.optional()
 })
 export type StartAccountLoginInput = z.infer<typeof startAccountLoginSchema>
 export const addManualAccountSchema = z.object({
   provider: providerSchema,
   displayName: z.string().trim().max(120).optional(),
-  mode: z.enum(['directory', 'credential', 'apiKey']),
+  mode: z.enum(['directory', 'apiKey']),
   apiKey: z.string().trim().min(1).max(8192).optional()
 }).refine(({ provider, mode, apiKey }) =>
   mode === 'directory' ? apiKey === undefined
-    : mode === 'credential' ? provider === 'antigravity' && apiKey === undefined
-      : provider === 'opencode' && Boolean(apiKey))
+    : provider === 'opencode' && Boolean(apiKey))
 export type AddManualAccount = z.infer<typeof addManualAccountSchema>
 
 export const accountChangesSchema = z.object({

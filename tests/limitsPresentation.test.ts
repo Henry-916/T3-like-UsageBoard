@@ -20,6 +20,13 @@ const failed: LimitAccountIssue = {
   id: 'codex-1', provider: 'codex', displayName: 'local@example.com', origin: 'native',
   reason: 'failed', cached: false
 }
+const unconfiguredClaude: LimitAccountIssue = {
+  id: 'claude-1', provider: 'claude', displayName: 'claude@example.com', origin: 'native',
+  reason: 'statusline_unconfigured', cached: false
+}
+const waitingClaude: LimitAccountIssue = {
+  ...unconfiguredClaude, id: 'claude-2', reason: 'statusline_waiting'
+}
 const report: LimitsReport = {
   accounts: [], issues: [expired, missingCli, failed], checkedAt: null, refreshing: false
 }
@@ -55,19 +62,32 @@ describe('limit issue presentation', () => {
       message: '登录已过期，请在客户端重新登录后重试。', accountManagement: false
     })
     expect(limitIssueGuidance(missingCli, true)).toEqual({
-      message: '未装 agy CLI，无法更新该账号的登录凭证，请安装 agy CLI：',
+      message: '未装 agy CLI，无法读取该账号的 Antigravity 额度，请安装 agy CLI：',
       installUrl: agyCliInstallUrl,
       installReason: agyCliInstallReason,
       accountManagement: false
     })
     expect(limitIssueGuidance(missingCli, false)).toEqual({
-      message: '未装 agy CLI，无法更新该账号的登录凭证，请安装 agy CLI：',
+      message: '未装 agy CLI，无法读取该账号的 Antigravity 额度，请安装 agy CLI：',
       installUrl: agyCliInstallUrl,
       installReason: agyCliInstallReason,
       accountManagement: false
     })
     expect(limitIssueGuidance(failed, false).message).toBe('无法读取额度，请稍后重试。')
     expect(limitIssueGuidance({ ...failed, cached: true }, false).message).toBe('刷新失败，当前显示缓存额度。')
+  })
+
+  it('offers a one-click StatusLine fix for Claude Code issues', () => {
+    expect(limitIssueGuidance(unconfiguredClaude, true)).toEqual({
+      message: '未接入 StatusLine 监听，无法读取该账号的 Claude Code 额度。一键启用即可只读同步额度，原有 HUD 会保留。',
+      accountManagement: false,
+      action: 'enableStatusLine'
+    })
+    expect(limitIssueGuidance(waitingClaude, true)).toEqual({
+      message: '已接入 StatusLine，在 Claude Code 发送消息后会自动同步额度。',
+      accountManagement: false,
+      action: 'disableStatusLine'
+    })
   })
 })
 
@@ -192,12 +212,12 @@ describe('LimitIssueGuide', () => {
 
   it('renders the CLI recovery guidance, install link, help icon and retry action', () => {
     const html = renderGuide(missingCli)
-    expect(html).toContain('未装 agy CLI，无法更新该账号的登录凭证，请安装 agy CLI：')
+    expect(html).toContain('未装 agy CLI，无法读取该账号的 Antigravity 额度，请安装 agy CLI：')
     expect(html).toContain(`<span>${agyCliInstallUrl}</span>`)
     expect(html).toContain(`aria-label="${agyCliInstallReason.title}"`)
     expect(html).toContain('>重试</button>')
     expect(html).not.toContain('账号管理')
-    expect(renderGuide(missingCli, { current: true })).toContain('未装 agy CLI，无法更新该账号的登录凭证，请安装 agy CLI：')
+    expect(renderGuide(missingCli, { current: true })).toContain('未装 agy CLI，无法读取该账号的 Antigravity 额度，请安装 agy CLI：')
   })
 
   it('spins the pill and popover warning icons and marks segments refreshing during retry', () => {
@@ -231,6 +251,18 @@ describe('LimitIssueGuide', () => {
     expect(html).toContain('重试中…')
     expect(html).toMatch(/aria-disabled="true"[^>]*aria-busy="true"/)
     expect(html).not.toMatch(/<button[^>]+disabled=""/)
+  })
+
+  it('renders the StatusLine action instead of a pointless retry while waiting', () => {
+    const unconfigured = renderGuide(unconfiguredClaude)
+    expect(unconfigured).toContain('未接入 StatusLine 监听')
+    expect(unconfigured).toContain('>启用监听</button>')
+    expect(unconfigured).toContain('>重试</button>')
+
+    const waiting = renderGuide(waitingClaude)
+    expect(waiting).toContain('已接入 StatusLine，在 Claude Code 发送消息后会自动同步额度。')
+    expect(waiting).toContain('>关闭监听</button>')
+    expect(waiting).not.toContain('>重试</button>')
   })
 })
 

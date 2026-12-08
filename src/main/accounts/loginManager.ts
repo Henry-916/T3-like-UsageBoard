@@ -7,10 +7,10 @@ import { createInterface } from 'node:readline'
 import { stripVTControlCharacters } from 'node:util'
 import type { AccountLoginState, StartAccountLoginInput } from '../../shared/limitsTypes'
 import { APP_VERSION } from '../../shared/version'
-import { cliToken } from '../limits/probes/agyRenewal'
+import { cliToken } from './antigravityToken'
 import { record, resolveAgyCli, resolveCli, text } from '../limits/probes/cli'
 import { validateExternalUrl } from './externalUrl'
-import { claudeLoginEnvironment, loginEnvironment, loginProfilesRoot, readLoginCredential, safeLoginRoot, terminateLoginProcess } from './loginProcess'
+import { loginEnvironment, loginProfilesRoot, readLoginCredential, safeLoginRoot, terminateLoginProcess } from './loginProcess'
 
 type Provider = StartAccountLoginInput['provider']
 type Credential = { filename: string; text: string }
@@ -29,8 +29,7 @@ interface LoginOptions {
 
 const providers = {
   antigravity: ['Antigravity', 'agy', ['accounts.google.com']],
-  codex: ['Codex', 'codex', ['auth.openai.com', 'chatgpt.com']],
-  claude: ['Claude Code', 'claude', ['claude.ai', 'claude.com', 'platform.claude.com', 'console.anthropic.com']]
+  codex: ['Codex', 'codex', ['auth.openai.com', 'chatgpt.com']]
 } as const
 const callback = 'https://antigravity.google/oauth-callback'
 const failure = '登录未完成，请重试。'
@@ -185,13 +184,12 @@ export function createAccountLoginManager(options: LoginOptions) {
       child.once('close', code => finish(provider !== 'codex' && code === 0))
       signal.addEventListener('abort', abort, { once: true })
       stdout.on('line', handleLine)
-      if (provider === 'claude') stderr.on('line', handleLine)
       if (signal.aborted) abort()
       else if (provider === 'codex') {
         try {
           write({ id: 1, method: 'initialize', params: { clientInfo: { name: 't3-like-usageboard', version: options.version ?? APP_VERSION } } })
         } catch { finish(false) }
-      } else if (provider === 'claude') publish(flow, 'waiting_browser')
+      }
     })
   }
 
@@ -241,9 +239,9 @@ export function createAccountLoginManager(options: LoginOptions) {
       }
       signal.throwIfAborted()
       const args = provider === 'antigravity'
-        ? ['acp', '--gemini-dir', root, '--app-data-dir', 'antigravity-acp', '--disable-telemetry', '--include-default-customizations=false', '--login']
-        : provider === 'codex' ? ['-c', 'cli_auth_credentials_store="file"', 'app-server'] : ['auth', 'login', '--claudeai']
-      const env = provider === 'claude' ? claudeLoginEnvironment(root) : loginEnvironment(root, provider === 'antigravity'
+        ? ['acp', '--gemini-dir', root, '--app-data-dir', 'antigravity-acp', '--include-default-customizations=false', '--login']
+        : ['-c', 'cli_auth_credentials_store="file"', 'app-server']
+      const env = loginEnvironment(root, provider === 'antigravity'
         ? { GEMINI_HOME: root, SSH_CONNECTION: '127.0.0.1 0 127.0.0.1 0', AGY_ACP_FORCE_FILE_STORAGE: '1', AGY_CLI_DISABLE_AUTO_UPDATE: '1' }
         : { CODEX_HOME: root })
       child = (options.spawnProcess ?? spawnLogin)(executable, args, root, env)
@@ -262,10 +260,10 @@ export function createAccountLoginManager(options: LoginOptions) {
         })
         if (storage && (!storage.isDirectory() || relative(accountsPath, await realpath(accountsPath)))) return
       } else {
-        const raw = await readLoginCredential(root, provider === 'codex' ? 'auth.json' : '.credentials.json')
+        const raw = await readLoginCredential(root, 'auth.json')
         const json = record(parseJson(raw))
-        const oauth = record(provider === 'codex' ? json?.tokens : json?.claudeAiOauth)
-        if (!(provider === 'codex' ? text(oauth?.access_token) : text(oauth?.accessToken) || text(oauth?.refreshToken))) return
+        const oauth = record(json?.tokens)
+        if (!text(oauth?.access_token) && !text(oauth?.refresh_token)) return
       }
       signal.throwIfAborted()
       flow.committing = true

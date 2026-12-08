@@ -23,7 +23,7 @@ export interface LimitIssueReason {
 
 export const agyCliInstallReason: LimitIssueReason = {
   title: '为什么一定要安装 Antigravity CLI？',
-  body: 'Antigravity 桌面端的登录令牌每 1 小时过期，且刷新密钥仅内置于官方程序中；安装官方 agy CLI 后，看板才能在后台安全调用官方通道自动续期。'
+  body: 'Antigravity 的额度通过官方 agy CLI 安全读取；安装官方 agy CLI 后，看板才能正常获取并展示 Antigravity 额度。'
 }
 
 export interface LimitIssueGuidance {
@@ -31,15 +31,33 @@ export interface LimitIssueGuidance {
   installUrl?: string
   installReason?: LimitIssueReason
   accountManagement: boolean
+  /** A one-click Claude StatusLine fix the view wires to `window.usageApi`. */
+  action?: LimitIssueAction
 }
+
+export type LimitIssueAction = 'enableStatusLine' | 'disableStatusLine'
 
 export function limitIssueGuidance(issue: LimitAccountIssue, current: boolean): LimitIssueGuidance {
   if (issue.reason === 'cli_missing') {
     return {
-      message: '未装 agy CLI，无法更新该账号的登录凭证，请安装 agy CLI：',
+      message: '未装 agy CLI，无法读取该账号的 Antigravity 额度，请安装 agy CLI：',
       installUrl: agyCliInstallUrl,
       installReason: agyCliInstallReason,
       accountManagement: false
+    }
+  }
+  if (issue.reason === 'statusline_unconfigured') {
+    return {
+      message: '未接入 StatusLine 监听，无法读取该账号的 Claude Code 额度。一键启用即可只读同步额度，原有 HUD 会保留。',
+      accountManagement: false,
+      action: 'enableStatusLine'
+    }
+  }
+  if (issue.reason === 'statusline_waiting') {
+    return {
+      message: '已接入 StatusLine，在 Claude Code 发送消息后会自动同步额度。',
+      accountManagement: false,
+      action: 'disableStatusLine'
     }
   }
   if (issue.reason === 'expired') {

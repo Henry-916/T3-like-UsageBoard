@@ -296,7 +296,7 @@ export function TrayPanel() {
       </div>
       <footer className="tray-actions" ref={footer}>
         <button type="button" className="action-button tray-refresh" aria-disabled={refreshing} aria-busy={refreshing}
-          aria-label="刷新" onClick={() => { if (!refreshing) void refresh() }}>
+          aria-label="刷新" onClick={() => { if (!refreshing) void refresh({ includeInactiveAntigravity: true }) }}>
           {refreshing ? <LoaderCircle size={14} className="motion-safe:animate-spin" aria-hidden="true" />
             : <RotateCw size={14} aria-hidden="true" />}
           <span>{refreshing ? '刷新中…' : '刷新'}</span>

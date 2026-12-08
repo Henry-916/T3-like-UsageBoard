@@ -22,7 +22,7 @@ test('legacy config parses with automation off and does not make a fresh install
   const userData = await fixture()
   const file = join(userData, 'config.json')
   const settings = {
-    resetWakeup: { providers: { antigravity: false, codex: false, claude: false }, excludedAccountIds: [] },
+    resetWakeup: { providers: { antigravity: false, codex: false }, excludedAccountIds: [] },
     codexAutoRedeem: { enabled: false, leadMinutes: 180, excludedAccountIds: [] }
   }
   await writeFile(file, '{}')
@@ -37,7 +37,7 @@ test('legacy config parses with automation off and does not make a fresh install
 test('non-default automation counts as prior configuration and round-trips with other preferences', async () => {
   const userData = await fixture()
   const automation = automationSettingsSchema.parse({
-    resetWakeup: { providers: { claude: true }, excludedAccountIds: [' account-fixture '] },
+    resetWakeup: { providers: { codex: true }, excludedAccountIds: [' account-fixture '] },
     codexAutoRedeem: { leadMinutes: 30 }
   })
   await updateConfig(userData, config => ({ ...config, automation, preferences: { launchAtLogin: false } }))
@@ -48,6 +48,48 @@ test('non-default automation counts as prior configuration and round-trips with 
   await writeFile(join(automationOnly, 'config.json'), JSON.stringify({ automation }))
   expect(await readWhatsNewStatus(automationOnly)).toEqual({ version: APP_VERSION, shouldShow: true })
   expect(automationSettingsSchema.safeParse({ codexAutoRedeem: { leadMinutes: 45 } }).success).toBe(false)
+})
+
+test('drops legacy claude wakeup keys without losing the surrounding settings', async () => {
+  const userData = await fixture()
+  const file = join(userData, 'config.json')
+  // SPEC 018 §2.2.4: an upgrade from a build that still had Claude wakeups must parse cleanly.
+  await writeFile(file, JSON.stringify({
+    automation: {
+      resetWakeup: {
+        providers: { antigravity: true, codex: true, claude: true },
+        excludedAccountIds: [' account-fixture ']
+      },
+      codexAutoRedeem: { enabled: true, leadMinutes: 60, excludedAccountIds: [] }
+    }
+  }))
+  const automation = (await readConfig(userData)).automation
+  expect(automation.resetWakeup.providers).toEqual({ antigravity: true, codex: true })
+  expect(automation.resetWakeup).not.toHaveProperty('providers.claude')
+  expect(automation.resetWakeup.excludedAccountIds).toEqual(['account-fixture'])
+  expect(automation.codexAutoRedeem).toMatchObject({ enabled: true, leadMinutes: 60 })
+  expect(automationSettingsSchema.safeParse({
+    resetWakeup: { providers: { claude: true } }
+  }).success).toBe(true)
+})
+
+test('keeps legacy claude history and cooldown rows readable in automation state', async () => {
+  const userData = await fixture()
+  const now = Date.parse('2030-02-01T00:00:00Z')
+  await writeFile(join(userData, 'automation-state.json'), JSON.stringify({
+    wakeupCooldowns: {
+      'claude:account-fixture:session': { lastAttemptAt: now - 1_000, nextAllowedAt: now + 1_000, consecutiveFailures: 0 }
+    },
+    creditStates: {},
+    history: [{
+      id: 'claude-entry', timestamp: new Date(now).toISOString(), kind: 'wakeup',
+      provider: 'claude', displayName: 'fixture@example.com', targetLabel: 'Claude Code', outcome: 'failed'
+    }]
+  }))
+  const state = await createAutomationStateStore({ userData, now: () => now }).load()
+  expect(state.wakeupCooldowns['claude:account-fixture:session']).toMatchObject({ consecutiveFailures: 0 })
+  expect(state.history).toHaveLength(1)
+  expect(state.history[0]).toMatchObject({ provider: 'claude', outcome: 'failed' })
 })
 
 test('accepts the 「无」 lead option (0) while keeping 180 minutes as the default', async () => {

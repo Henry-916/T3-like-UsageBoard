@@ -45,8 +45,8 @@ export function exampleAutomationFeed(now = Date.now()): AutomationPreviewFeed {
         displayName: 'preview@example.com', targetLabel: 'Codex Weekly', outcome: 'ok'
       },
       {
-        id: 'example-wakeup-failed', timestamp: iso(now - 5 * 60 * minute), kind: 'wakeup', provider: 'claude',
-        displayName: 'team@example.com', targetLabel: 'Claude Code', outcome: 'failed'
+        id: 'example-wakeup-failed', timestamp: iso(now - 5 * 60 * minute), kind: 'wakeup', provider: 'codex',
+        displayName: 'team@example.com', targetLabel: 'Codex 5-Hour', outcome: 'failed'
       },
       {
         id: 'example-cancel', timestamp: iso(now - 26 * 60 * minute), kind: 'codex_credit_cancel', provider: 'codex',

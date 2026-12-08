@@ -10,24 +10,6 @@ const allowedEnvironment = new Set([
   'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'
 ])
 
-const claudeHostPaths = new Set([
-  'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'HOMEDRIVE', 'HOMEPATH', 'TEMP', 'TMP', 'TMPDIR',
-  'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME'
-])
-
-export function claudeLoginEnvironment(root: string): NodeJS.ProcessEnv {
-  // Keep Claude's host paths while isolating credentials and suppressing its browser launch.
-  return {
-    ...Object.fromEntries(Object.entries(process.env).filter(([key]) => {
-      const name = key.toUpperCase()
-      return allowedEnvironment.has(name) || claudeHostPaths.has(name)
-    })),
-    CLAUDE_CONFIG_DIR: root,
-    DISABLE_AUTOUPDATER: '1',
-    BROWSER: '__USAGE_DASHBOARD_NO_BROWSER__'
-  }
-}
-
 export function loginEnvironment(root: string, extra: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return {
     ...Object.fromEntries(Object.entries(process.env).filter(([key]) => allowedEnvironment.has(key.toUpperCase()))),

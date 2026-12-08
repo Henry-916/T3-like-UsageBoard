@@ -1,5 +1,5 @@
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { expect, test, vi } from 'vitest'
@@ -7,33 +7,18 @@ import { createAccountService } from '../src/main/accounts/service'
 import { discoverAccounts } from '../src/main/accounts/discovery'
 import { readConfig } from '../src/main/configStore'
 
-test('imports credentials privately, persists preferences, and removes the imported copy', async () => {
+test('leaves accounts unchanged when directory selection is cancelled', async () => {
   const home = await mkdtemp(join(tmpdir(), 'usage-accounts-'))
   try {
     const userData = join(home, 'app')
-    const credential = join(home, 'acp_token.json')
-    const sensitive = '{"refresh_token":"fixture-not-a-credential"}'
-    await writeFile(credential, sensitive)
     const service = createAccountService({
-      userData, pickDirectory: async () => undefined, pickCredential: async () => credential,
-      encrypt: text => Buffer.from(Buffer.from(text, 'utf8').map(byte => byte ^ 0x55)),
-      decrypt: bytes => Buffer.from(bytes.map(byte => byte ^ 0x55)).toString('utf8'),
+      userData, pickDirectory: async () => undefined,
+      encrypt: () => { throw new Error('Unexpected encryption') }, decrypt: () => { throw new Error('Unexpected decryption') },
       discover: config => discoverAccounts(config, { home, env: {} })
     })
     const canceled = await service.add({ provider: 'claude', displayName: 'Personal', mode: 'directory' })
     expect(canceled).toBeNull()
-    const result = await service.add({ provider: 'antigravity', displayName: 'Personal', mode: 'credential' })
-    const view = result!.accounts[0]
-    expect(view).toMatchObject({ provider: 'antigravity', origin: 'manual', enabled: true, hasCredential: true })
-    expect(view).not.toHaveProperty('credentialPath')
-    const item = (await service.listInternal())[0]
-    expect((await readFile(item.credentialPath!, 'utf8'))).not.toContain('fixture-not-a-credential')
-    expect(await service.readCredential(item.credentialPath!)).toEqual(JSON.parse(sensitive))
-    expect(await readFile(credential, 'utf8')).toBe(sensitive)
-    expect((await service.update(view.id, { displayName: 'Renamed', enabled: false })).accounts[0])
-      .toMatchObject({ displayName: '正在识别…', enabled: false })
-    expect((await service.remove(view.id)).accounts).toEqual([])
-    await expect(readFile(item.credentialPath!)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect((await readConfig(userData)).accounts).toEqual([])
   } finally {
     await rm(home, { recursive: true, force: true })
   }
@@ -64,7 +49,7 @@ test('lists only usable auto credentials, persists hiding, and restores without 
       insert.run(2, 'opencode-go', 1, 2, '{"type":"key","key":"wrong-server","metadata":{"server":"https://example.test"}}')
     } finally { db.close() }
     const service = createAccountService({
-      userData, pickDirectory: async () => files[2][0], pickCredential: async () => undefined,
+      userData, pickDirectory: async () => files[2][0],
       encrypt: () => { throw new Error('Unexpected encryption') }, decrypt: () => { throw new Error('Unexpected decryption') },
       discover: config => discoverAccounts(config, { home, env })
     })
@@ -109,7 +94,7 @@ test('managed accounts validate ownership, use canonical labels, and clean up af
       }
     })
     const service = createAccountService({
-      userData, pickDirectory: async () => undefined, pickCredential: async () => undefined,
+      userData, pickDirectory: async () => undefined,
       encrypt: text => Buffer.from(`encrypted:${text}`), decrypt: bytes => bytes.toString().slice('encrypted:'.length),
       discover: config => discoverAccounts(config, { home, env: {} }), onAccountRemoved: callback
     })
@@ -148,7 +133,7 @@ test('manual OpenCode keys stay out of config and renderer data', async () => {
   try {
     await mkdir(join(home, 'app'))
     const service = createAccountService({
-      userData: join(home, 'app'), pickDirectory: async () => undefined, pickCredential: async () => undefined,
+      userData: join(home, 'app'), pickDirectory: async () => undefined,
       encrypt: text => Buffer.from(Buffer.from(text, 'utf8').map(byte => byte ^ 0x55)),
       decrypt: bytes => Buffer.from(bytes.map(byte => byte ^ 0x55)).toString('utf8'),
       discover: config => discoverAccounts(config, { home, env: {} })
@@ -177,7 +162,7 @@ test('merges normalized manual and current identities while routing reads to the
     })
     let current = Buffer.from(cli(' SAME@Example.COM ', 'active-fixture'))
     const service = createAccountService({
-      userData, pickDirectory: async () => undefined, pickCredential: async () => undefined,
+      userData, pickDirectory: async () => undefined,
       encrypt: text => Buffer.from(`encrypted:${text}`),
       decrypt: bytes => bytes.toString().slice('encrypted:'.length),
       discover: config => discoverAccounts(config, { home, env: {} }),
@@ -214,7 +199,7 @@ test('caches learned email across service restarts and reads nested Codex JWT em
     const jwt = Buffer.from(JSON.stringify({ 'https://api.openai.com/profile': { email: 'EXAMPLE@example.com' } })).toString('base64url')
     await writeFile(join(dir, 'auth.json'), JSON.stringify({ tokens: { id_token: `x.${jwt}.x`, access_token: 'fixture' } }))
     const options = {
-      userData: join(home, 'app'), pickDirectory: async () => undefined, pickCredential: async () => undefined,
+      userData: join(home, 'app'), pickDirectory: async () => undefined,
       encrypt: (text: string) => Buffer.from(text), decrypt: (bytes: Buffer) => bytes.toString(),
       discover: (config: Parameters<typeof discoverAccounts>[0]) => discoverAccounts(config, { home, env: { CODEX_HOME: dir } })
     }
@@ -241,7 +226,7 @@ test('encrypts new automatic Codex snapshots and updates existing managed profil
       tokens: { access_token: marker, id_token: `x.${Buffer.from(JSON.stringify({ email })).toString('base64url')}.x` }
     })
     const service = createAccountService({
-      userData, pickDirectory: async () => undefined, pickCredential: async () => undefined,
+      userData, pickDirectory: async () => undefined,
       encrypt: text => Buffer.from(Buffer.from(text).map(byte => byte ^ 0x55)),
       decrypt: bytes => Buffer.from(bytes.map(byte => byte ^ 0x55)).toString(),
       discover: config => discoverAccounts(config, { home, env: {} })
@@ -262,6 +247,41 @@ test('encrypts new automatic Codex snapshots and updates existing managed profil
     await service.snapshotCurrentCredential('codex', auth('managed@example.com', 'updated-fixture'))
     expect(await readFile(join(profile, 'auth.json'), 'utf8')).toBe(auth('managed@example.com', 'updated-fixture'))
     expect((await readConfig(userData)).accounts).toHaveLength(2)
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('updateCredential performs a semantic CAS write-back and skips externally changed files', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'usage-codex-cas-'))
+  try {
+    const userData = join(home, 'app')
+    const service = createAccountService({
+      userData, pickDirectory: async () => undefined,
+      encrypt: text => Buffer.from(Buffer.from(text).map(byte => byte ^ 0x55)),
+      decrypt: bytes => Buffer.from(bytes.map(byte => byte ^ 0x55)).toString(),
+      discover: config => discoverAccounts(config, { home, env: {} })
+    })
+    const auth = (marker: string) => JSON.stringify({ tokens: { access_token: marker, refresh_token: `r-${marker}`, account_id: 'me' } })
+    await service.snapshotCurrentCredential('codex', auth('before'))
+    const [auto] = await service.listInternal()
+    const encryptedPath = auto.switchSource?.credentialPaths?.[0]!
+    // A differently formatted but semantically identical expectedRaw must still CAS-hit.
+    const reformatted = JSON.stringify(JSON.parse(auth('before')), null, 2)
+    const rotated = JSON.stringify({ tokens: { access_token: 'after', refresh_token: 'r-after', account_id: 'me' } })
+    expect(await service.updateCredential(encryptedPath, reformatted, rotated)).toBe(true)
+    expect(await service.readCredential(encryptedPath)).toEqual(JSON.parse(rotated))
+    expect(await readFile(encryptedPath, 'utf8')).not.toContain('r-after')
+    // The disk moved on: a stale expectation must be rejected without overwriting.
+    expect(await service.updateCredential(encryptedPath, auth('before'), auth('newer'))).toBe(false)
+    expect(await service.readCredential(encryptedPath)).toEqual(JSON.parse(rotated))
+    // A next payload without usable tokens is refused.
+    expect(await service.updateCredential(encryptedPath, rotated, '{"tokens":{}}')).toBe(false)
+    // A sibling account identity must never receive a foreign credential.
+    const foreign = JSON.stringify({ tokens: { access_token: 'x', refresh_token: 'y', account_id: 'other-account' } })
+    expect(await service.updateCredential(encryptedPath, rotated, foreign)).toBe(false)
+    // Unsafe paths (~/.t3 and aliases) are rejected outright.
+    await expect(service.updateCredential(join(homedir(), '.t3', 'auth.json'), rotated, rotated)).rejects.toThrow()
   } finally {
     await rm(home, { recursive: true, force: true })
   }

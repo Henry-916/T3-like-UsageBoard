@@ -1,19 +1,20 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { mkdir, mkdtemp, realpath, rm, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, parse, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
 import type { DiscoveredAccount } from '../../shared/types'
 import { antigravityFamilyKey } from '../../shared/usageLimits'
+import { antigravityTokenKey, type AntigravityTokenCache } from '../limits/antigravityTokenCache'
+import { cliToken } from '../accounts/antigravityToken'
 import {
-  antigravityTokenKey, createAntigravityTokenCache,
-  type AntigravityTokenCache
-} from '../limits/antigravityTokenCache'
-import { cliToken, renewAgyCliToken, type CliRenewParams, type CliRenewOutcome } from '../limits/probes/agyRenewal'
-import { isolatedCliEnvironment, pathWithin, record, resolveAgyCli, resolveCli, text } from '../limits/probes/cli'
+  serializeAntigravityCredential, trackAntigravityJob
+} from '../limits/probes/antigravity'
+import { isolatedCliEnvironment, pathWithin, record, resolveAgyCli, resolveCli } from '../limits/probes/cli'
+import { readCodexOAuthSource, withCodexAuthSandbox, type UpdateCredential } from '../limits/probes/codexSandbox'
 import { killWindowsTree } from '../processTree'
 
-export type WakeupProvider = 'antigravity' | 'codex' | 'claude'
+export type WakeupProvider = 'antigravity' | 'codex'
 
 /** Deliberately fixed, credential-free failure reasons. Never surface CLI output or tokens. */
 export type WakeupFailureReason =
@@ -45,13 +46,15 @@ export interface WakeupExecutorDeps {
   now?: () => number
   home?: string
   tempRoot?: string
-  resolveCli?: (command: 'codex' | 'claude') => Promise<string | undefined>
+  resolveCli?: (command: 'codex') => Promise<string | undefined>
   resolveAgyCli?: typeof resolveAgyCli
-  renewAgyToken?: (params: CliRenewParams) => Promise<CliRenewOutcome>
-  tokenCache?: AntigravityTokenCache
   timeoutMs?: number
   terminate?: (child: ChildProcess) => Promise<void>
   modelCache?: Map<string, string>
+  /** Compare-and-swap write-back for a sandbox-rotated `auth.json` (SPEC 018 §2.1.5). */
+  updateCredential?: UpdateCredential
+  /** Shared with the Antigravity probes so a rotated sandbox token survives the wakeup (SPEC 018 §2.3.2). */
+  tokenCache?: AntigravityTokenCache
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000
@@ -62,12 +65,6 @@ const processModelCache = new Map<string, string>()
 const CODEX_ARGS = [
   'exec', '--ephemeral', '--skip-git-repo-check', '-s', 'read-only',
   '-c', 'model_reasoning_effort="low"', 'hi'
-]
-
-const CLAUDE_ARGS = [
-  '-p', 'hi', '--no-session-persistence', '--tools', '', '--max-turns', '1',
-  '--strict-mcp-config', '--setting-sources', '', '--settings', '{"disableAllHooks":true}',
-  '--model', 'haiku'
 ]
 
 const AGY_FALLBACK_MODEL: Record<string, string> = {
@@ -85,12 +82,6 @@ interface Sandbox {
   secrets: string[]
 }
 
-interface AgyCredential {
-  stored: Record<string, unknown>
-  token: { access_token: string; refresh_token?: string; expiry?: string }
-  authMethod: 'oauth-personal' | 'oauth-business'
-}
-
 interface ExecutorContext {
   account: DiscoveredAccount
   signal: AbortSignal
@@ -102,12 +93,12 @@ interface ExecutorContext {
   timeoutMs: number
   spawn: typeof spawn
   readCredential: (path: string) => Promise<unknown>
-  resolveCli: (command: 'codex' | 'claude') => Promise<string | undefined>
+  resolveCli: (command: 'codex') => Promise<string | undefined>
   resolveAgyCli: typeof resolveAgyCli
-  renewAgyToken: (params: CliRenewParams) => Promise<CliRenewOutcome>
-  tokenCache: AntigravityTokenCache
   terminate: (child: ChildProcess) => Promise<void>
   modelCache: Map<string, string>
+  updateCredential?: UpdateCredential
+  tokenCache?: AntigravityTokenCache
 }
 
 type CommandResult =
@@ -122,7 +113,6 @@ export function createWakeupExecutor(deps: WakeupExecutorDeps): WakeupExecutor {
   const home = deps.home ?? homedir()
   const tempRoot = deps.tempRoot ?? tmpdir()
   const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS
-  const tokenCache = deps.tokenCache ?? createAntigravityTokenCache()
   const modelCache = deps.modelCache ?? processModelCache
 
   return async (request: WakeupRequest): Promise<WakeupResult> => {
@@ -146,10 +136,10 @@ export function createWakeupExecutor(deps: WakeupExecutorDeps): WakeupExecutor {
       readCredential: deps.readCredential,
       resolveCli: deps.resolveCli ?? resolveCli,
       resolveAgyCli: deps.resolveAgyCli ?? resolveAgyCli,
-      renewAgyToken: deps.renewAgyToken ?? renewAgyCliToken,
-      tokenCache,
       terminate: deps.terminate ?? terminateProcess,
-      modelCache
+      modelCache,
+      ...(deps.updateCredential ? { updateCredential: deps.updateCredential } : {}),
+      ...(deps.tokenCache ? { tokenCache: deps.tokenCache } : {})
     }
     try {
       // Guard the home/temp roots (including physical junction targets) before resolvers or
@@ -162,7 +152,7 @@ export function createWakeupExecutor(deps: WakeupExecutorDeps): WakeupExecutor {
         return await runAntigravity(request, context)
       }
       if (request.provider === 'codex') return await runCodex(context)
-      return await runClaude(context)
+      return { ok: false, reason: 'failed' }
     } catch (error) {
       return { ok: false, reason: error instanceof UnsafeWakeupPathError ? 'unsafe_path' : 'failed' }
     } finally {
@@ -171,42 +161,45 @@ export function createWakeupExecutor(deps: WakeupExecutorDeps): WakeupExecutor {
   }
 }
 
+function agyEnvironment(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: '1' }
+  for (const key of Object.keys(env)) {
+    if (/^(?:GEMINI_API_KEY|GOOGLE_API_KEY)$/i.test(key)) delete env[key]
+  }
+  return env
+}
+
 async function runAntigravity(request: WakeupRequest, context: ExecutorContext): Promise<WakeupResult> {
   const executable = await context.resolveAgyCli()
   if (!executable) return { ok: false, reason: 'cli_missing' }
-  // The renewal path also launches this binary, so guard it before any credential work.
   await assertSafeExecutable(executable, context.home)
   const aborted = abortOutcome(context)
   if (aborted) return aborted
-  const credential = await resolveAntigravityCredential(context, executable)
-  if (!credential.ok) return credential
+  const active = request.account.current === true || Boolean(request.account.currentCredential)
+  return active
+    ? await runActiveAntigravity(request, executable, context)
+    : await runInactiveAntigravity(request, executable, context)
+}
+
+/**
+ * Active Antigravity login (SPEC 017): native host environment, no credential sandbox and no
+ * CredMan access, so the official CLI refreshes and stores the live login entirely on its own.
+ */
+async function runActiveAntigravity(
+  request: WakeupRequest, executable: string, context: ExecutorContext
+): Promise<WakeupResult> {
   const sandbox = await createSandbox(context)
   let result: WakeupResult = { ok: false, reason: 'failed' }
   try {
-    const appDir = join(sandbox.root, 'antigravity-acp')
-    assertInside(sandbox.root, appDir)
-    await writeSecret(sandbox, join(appDir, 'settings.json'),
-      `${JSON.stringify({ auth: { type: credential.credential.authMethod } })}\n`)
-    // Preserve extra fields (`auth_method`, `id_token_email`, ...) exactly as the probe does.
-    await writeSecret(sandbox, join(appDir, 'antigravity-oauth-token'),
-      JSON.stringify({ ...credential.credential.stored, token: credential.credential.token }))
-
-    const env = isolatedCliEnvironment('GEMINI_HOME', sandbox.root, {
-      SSH_CONNECTION: '127.0.0.1 0 127.0.0.1 0',
-      AGY_ACP_FORCE_FILE_STORAGE: '1',
-      AGY_CLI_DISABLE_AUTO_UPDATE: '1'
-    })
+    const env = agyEnvironment()
     const family = antigravityFamilyKey(request.windowId ?? '')
-    const model = await selectAgyModel(family, executable, sandbox, env, context)
+    const model = await selectAgyModel(family, executable, sandbox.cwd, env, context)
     if (model === undefined) {
       result = abortOutcome(context) ?? { ok: false, reason: 'timeout' }
     } else if (context.remaining() <= 0) {
       result = abortOutcome(context) ?? { ok: false, reason: 'timeout' }
     } else {
-      result = commandOutcome(await runCommand(executable, [
-        '-p', 'hi', '--model', model, '--effort', 'low', '--disable-slash-commands',
-        '--print-timeout', '30s'
-      ], {
+      result = commandOutcome(await runCommand(executable, agyWakeupArgs(model), {
         cwd: sandbox.cwd,
         env,
         timeoutMs: context.remaining(),
@@ -214,10 +207,106 @@ async function runAntigravity(request: WakeupRequest, context: ExecutorContext):
       }, context))
     }
   } finally {
-    // Never report success if credential/directory cleanup could not be completed.
+    // Never report success if directory cleanup could not be completed.
     if (!await removeSandbox(sandbox)) result = { ok: false, reason: 'failed' }
   }
   return result
+}
+
+interface InactiveAntigravityCredential {
+  original: cliTokenShape
+  path: string
+  cacheKey?: string
+  sourceRefreshToken?: string
+}
+
+type cliTokenShape = ReturnType<typeof cliToken.parse>
+
+/**
+ * Inactive managed Antigravity account (SPEC 018 §2.3.2): the same isolated `GEMINI_HOME`
+ * sandbox as `probes/antigravity.ts`, sharing the probe's per-credential queue so a rotated
+ * token is merged back into `antigravityTokenCache` and never raced by a switch or quit.
+ */
+async function runInactiveAntigravity(
+  request: WakeupRequest, executable: string, context: ExecutorContext
+): Promise<WakeupResult> {
+  const credential = await resolveInactiveAntigravityCredential(context)
+  if (!credential) return { ok: false, reason: 'credential_missing' }
+  const serialKey = await antigravityTokenKey(
+    credential.path, credential.sourceRefreshToken ?? credential.original.token.access_token
+  )
+  if (context.remaining() <= 0) return abortOutcome(context) ?? { ok: false, reason: 'timeout' }
+  try {
+    return await trackAntigravityJob(serializeAntigravityCredential(serialKey,
+      () => runAntigravitySandbox(request, executable, context, credential)))
+  } catch {
+    return abortOutcome(context) ?? { ok: false, reason: 'failed' }
+  }
+}
+
+async function runAntigravitySandbox(
+  request: WakeupRequest, executable: string, context: ExecutorContext,
+  credential: InactiveAntigravityCredential
+): Promise<WakeupResult> {
+  const { original } = credential
+  const authMethod = original.auth_method === 'oauth-business' ? 'oauth-business' : 'oauth-personal'
+  let token = original.token
+  if (credential.cacheKey && context.tokenCache) {
+    const cached = await context.tokenCache.getEntry(credential.cacheKey)
+    const rotated = cached?.refreshToken !== undefined && cached.refreshToken !== credential.sourceRefreshToken
+    // A rotation that landed after this credential was read is still the newest usable token.
+    if (cached && (rotated || laterExpiry(cached.expiry, token.expiry))) {
+      token = {
+        ...token,
+        access_token: cached.accessToken,
+        ...(cached.refreshToken ?? credential.sourceRefreshToken
+          ? { refresh_token: cached.refreshToken ?? credential.sourceRefreshToken }
+          : {}),
+        expiry: cached.expiry
+      }
+    }
+  }
+  if (context.remaining() <= 0) return abortOutcome(context) ?? { ok: false, reason: 'timeout' }
+
+  let sandbox: Sandbox | undefined
+  let tokenPath: string | undefined
+  let result: WakeupResult = { ok: false, reason: 'failed' }
+  try {
+    sandbox = await createSandbox(context)
+    const app = join(sandbox.root, 'antigravity-acp')
+    await writeSecret(sandbox, join(app, 'settings.json'), `${JSON.stringify({ auth: { type: authMethod } })}\n`)
+    tokenPath = join(app, 'antigravity-oauth-token')
+    await writeSecret(sandbox, tokenPath, JSON.stringify({ ...original, token }))
+    const env = isolatedCliEnvironment('GEMINI_HOME', sandbox.root, {
+      AGY_ACP_FORCE_FILE_STORAGE: '1',
+      AGY_CLI_DISABLE_AUTO_UPDATE: '1',
+      SSH_CONNECTION: '127.0.0.1 0 127.0.0.1 0'
+    })
+    const family = antigravityFamilyKey(request.windowId ?? '')
+    const model = await selectAgyModel(family, executable, sandbox.cwd, env, context)
+    if (model === undefined) {
+      result = abortOutcome(context) ?? { ok: false, reason: 'timeout' }
+    } else if (context.remaining() <= 0) {
+      result = abortOutcome(context) ?? { ok: false, reason: 'timeout' }
+    } else {
+      result = commandOutcome(await runCommand(executable, agyWakeupArgs(model), {
+        cwd: sandbox.cwd,
+        env,
+        timeoutMs: context.remaining(),
+        capture: false
+      }, context))
+    }
+  } finally {
+    // Persist a rotation before cleanup: it stays useful for a later switch even after abort.
+    if (tokenPath) await writeBackAntigravityToken(tokenPath, token, credential, context)
+    // Remove the secret first, then reject success if the directory could not be deleted.
+    if (!sandbox || !await removeSandbox(sandbox)) result = { ok: false, reason: 'failed' }
+  }
+  return result
+}
+
+function agyWakeupArgs(model: string): string[] {
+  return ['-p', 'hi', '--model', model, '--effort', 'low', '--disable-slash-commands', '--print-timeout', '30s']
 }
 
 async function runCodex(context: ExecutorContext): Promise<WakeupResult> {
@@ -226,64 +315,27 @@ async function runCodex(context: ExecutorContext): Promise<WakeupResult> {
   await assertSafeExecutable(executable, context.home)
   const aborted = abortOutcome(context)
   if (aborted) return aborted
-  const credential = await resolveCodexCredential(context)
-  if (!credential) return { ok: false, reason: 'credential_missing' }
-  const sandbox = await createSandbox(context)
-  let result: WakeupResult = { ok: false, reason: 'failed' }
+  const { source } = await readCodexOAuthSource(context.account, context.readCredential)
+  if (!source) return { ok: false, reason: 'credential_missing' }
+  if (context.remaining() <= 0) return abortOutcome(context) ?? { ok: false, reason: 'timeout' }
   try {
-    await writeSecret(sandbox, join(sandbox.root, 'auth.json'), JSON.stringify(credential))
-    // Keep the isolated home on file auth; never fall back to the native credential store.
-    await writeSecret(sandbox, join(sandbox.root, 'config.toml'), 'cli_auth_credentials_store = "file"\n')
-    const env = isolatedCliEnvironment('CODEX_HOME', sandbox.root)
-    if (context.remaining() <= 0) {
-      result = abortOutcome(context) ?? { ok: false, reason: 'timeout' }
-    } else {
-      result = commandOutcome(await runCommand(executable, CODEX_ARGS, {
-        cwd: sandbox.cwd,
+    // The shared sandbox seeds an isolated CODEX_HOME and CAS-writes a refreshed/rotated
+    // `auth.json` back to the account before it is destroyed (SPEC 018 §2.1.5).
+    return await withCodexAuthSandbox(source, {
+      ...(context.updateCredential ? { updateCredential: context.updateCredential } : {}),
+      withEmptyCwd: true
+    }, async ({ cwd, env }) => {
+      if (context.remaining() <= 0) return abortOutcome(context) ?? { ok: false, reason: 'timeout' }
+      return commandOutcome(await runCommand(executable, CODEX_ARGS, {
+        cwd,
         env,
         timeoutMs: context.remaining(),
         capture: false
       }, context))
-    }
-  } finally {
-    if (!await removeSandbox(sandbox)) result = { ok: false, reason: 'failed' }
-  }
-  return result
-}
-
-async function runClaude(context: ExecutorContext): Promise<WakeupResult> {
-  const executable = await context.resolveCli('claude')
-  if (!executable) return { ok: false, reason: 'cli_missing' }
-  await assertSafeExecutable(executable, context.home)
-  const aborted = abortOutcome(context)
-  if (aborted) return aborted
-  const credential = await resolveClaudeCredential(context)
-  if (!credential) return { ok: false, reason: 'credential_missing' }
-  const sandbox = await createSandbox(context)
-  let result: WakeupResult = { ok: false, reason: 'failed' }
-  try {
-    await writeSecret(sandbox, join(sandbox.root, '.credentials.json'), JSON.stringify(credential))
-    const env = isolatedCliEnvironment('CLAUDE_CONFIG_DIR', sandbox.root, {
-      DISABLE_AUTOUPDATER: '1',
-      ENABLE_CLAUDEAI_MCP_SERVERS: 'false',
-      CLAUDE_CODE_AUTO_CONNECT_IDE: '0',
-      CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL: '1',
-      CLAUDE_CODE_ENTRYPOINT: 'sdk-ts'
     })
-    if (context.remaining() <= 0) {
-      result = abortOutcome(context) ?? { ok: false, reason: 'timeout' }
-    } else {
-      result = commandOutcome(await runCommand(executable, CLAUDE_ARGS, {
-        cwd: sandbox.cwd,
-        env,
-        timeoutMs: context.remaining(),
-        capture: false
-      }, context))
-    }
-  } finally {
-    if (!await removeSandbox(sandbox)) result = { ok: false, reason: 'failed' }
+  } catch {
+    return abortOutcome(context) ?? { ok: false, reason: 'failed' }
   }
-  return result
 }
 
 function commandOutcome(result: CommandResult): WakeupResult {
@@ -296,136 +348,69 @@ function abortOutcome(context: ExecutorContext): WakeupResult | undefined {
   if (context.signal.aborted) return { ok: false, reason: 'timeout' }
 }
 
-async function resolveAntigravityCredential(
-  context: ExecutorContext, executable: string
-): Promise<{ ok: true; credential: AgyCredential } | { ok: false; reason: WakeupFailureReason }> {
-  const candidates = await credentialCandidates(context)
-  let reason: WakeupFailureReason = 'credential_missing'
-  for (const candidate of candidates) {
-    if (context.externalSignal?.aborted) return { ok: false, reason: 'cancelled' }
-    if (context.signal.aborted) return { ok: false, reason: 'timeout' }
-    const value = decodeCredential(candidate.value)
-    if (typeof value === 'string') {
-      if (!/^[A-Za-z0-9\-._~+/]+=*$/.test(value)) continue
-      return {
-        ok: true,
-        credential: {
-          stored: { token: { access_token: value } },
-          token: { access_token: value },
-          authMethod: 'oauth-personal'
-        }
-      }
-    }
-    const parsed = cliToken.safeParse(value)
-    if (!parsed.success) continue
-    const stored = parsed.data
-    const authMethod = text(stored.auth_method) === 'oauth-business' ? 'oauth-business' : 'oauth-personal'
-    const original = stored.token
-    const now = context.now()
-    const fresh = original.expiry !== undefined && Date.parse(original.expiry) > now + 60_000
-    if (fresh) {
-      return { ok: true, credential: { stored, token: original, authMethod } }
-    }
-    const refreshToken = text(original.refresh_token)
-    if (!refreshToken) {
-      reason = 'expired'
-      continue
-    }
-    const key = await antigravityTokenKey(candidate.path, refreshToken)
-    const cached = await context.tokenCache.getValid(key, now).catch(() => undefined)
-    if (cached) {
-      return {
-        ok: true,
-        credential: {
-          stored,
-          token: {
-            access_token: cached.accessToken,
-            refresh_token: cached.refreshToken ?? refreshToken,
-            expiry: cached.expiry
-          },
-          authMethod
-        }
-      }
-    }
-    if (context.externalSignal?.aborted) return { ok: false, reason: 'cancelled' }
-    if (context.signal.aborted) return { ok: false, reason: 'timeout' }
-    const remaining = context.remaining()
-    if (remaining <= 0) return { ok: false, reason: 'timeout' }
-    let renewed: CliRenewOutcome
-    try {
-      renewed = await context.renewAgyToken({
-        executable,
-        stored,
-        authMethod,
-        refreshToken,
-        signal: AbortSignal.any([context.signal, AbortSignal.timeout(remaining)]),
-        now: context.now
-      })
-    } catch {
-      renewed = { kind: 'failed' }
-    }
-    if (renewed.kind !== 'ok') {
-      if (context.externalSignal?.aborted) return { ok: false, reason: 'cancelled' }
-      if (context.signal.aborted) return { ok: false, reason: 'timeout' }
-      reason = 'expired'
-      continue
-    }
-    await context.tokenCache.set(key, renewed.token).catch(() => undefined)
-    return {
-      ok: true,
-      credential: {
-        stored,
-        token: {
-          access_token: renewed.token.accessToken,
-          refresh_token: renewed.token.refreshToken ?? refreshToken,
-          expiry: renewed.token.expiry
-        },
-        authMethod
-      }
-    }
-  }
-  return { ok: false, reason }
-}
-
-async function resolveCodexCredential(context: ExecutorContext): Promise<Record<string, unknown> | undefined> {
-  for (const candidate of await credentialCandidates(context)) {
-    const value = decodeCredential(candidate.value)
-    const root = record(value)
-    const tokens = record(root?.tokens)
-    if (root && tokens && (text(tokens.access_token) || text(tokens.refresh_token))) return root
-  }
-}
-
-async function resolveClaudeCredential(context: ExecutorContext): Promise<Record<string, unknown> | undefined> {
-  for (const candidate of await credentialCandidates(context)) {
-    const value = decodeCredential(candidate.value)
-    const root = record(value)
-    const oauth = record(root?.claudeAiOauth)
-    if (root && oauth && (text(oauth.accessToken) || text(oauth.refreshToken))) return root
-  }
-}
-
-async function credentialCandidates(
+async function resolveInactiveAntigravityCredential(
   context: ExecutorContext
-): Promise<{ value: unknown; path?: string }[]> {
-  const candidates: { value: unknown; path?: string }[] = []
-  if (context.account.currentCredential) {
-    try {
-      candidates.push({
-        value: JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(context.account.currentCredential))
-      })
-    } catch { /* fall through to on-disk credential files */ }
-  }
-  for (const path of context.account.credentialPaths ?? []) {
-    if (typeof path !== 'string' || !path) continue
+): Promise<InactiveAntigravityCredential | undefined> {
+  const paths = (context.account.credentialPaths ?? [])
+    .filter(path => typeof path === 'string' && path && basename(path).toLowerCase() !== 'acp_token.json')
+  for (const path of paths) {
     // Reject `~/.t3` and physical aliases (junctions/symlinks) there before reading contents.
     await assertSafeCredentialPath(path, context.home)
-    try {
-      const value = await context.readCredential(path)
-      if (value != null) candidates.push({ value, path })
-    } catch { /* a missing or unreadable credential is equivalent to no credential */ }
+    const value = await context.readCredential(path).catch(() => undefined)
+    if (value == null) continue
+    const parsed = cliToken.safeParse(decodeCredential(value))
+    if (!parsed.success) return undefined
+    const original = parsed.data
+    const storedMethod = original.auth_method === 'consumer' ? 'oauth-personal' : original.auth_method
+    if (storedMethod != null && storedMethod !== 'oauth-personal' && storedMethod !== 'oauth-business') return undefined
+    const sourceRefreshToken = original.token.refresh_token
+    const cacheKey = sourceRefreshToken
+      ? await antigravityTokenKey(path, sourceRefreshToken)
+      : undefined
+    return {
+      original,
+      path,
+      ...(cacheKey ? { cacheKey } : {}),
+      ...(sourceRefreshToken ? { sourceRefreshToken } : {})
+    }
   }
-  return candidates
+}
+
+const laterExpiry = (cachedExpiry: string, current: string | undefined): boolean => {
+  const cachedAt = Date.parse(cachedExpiry)
+  const currentAt = Date.parse(current ?? '')
+  return Number.isFinite(cachedAt) && (!Number.isFinite(currentAt) || cachedAt > currentAt)
+}
+
+/** Mirror `probes/antigravity.ts` `writeBackToken`: merge a sandbox rotation into the shared cache. */
+async function writeBackAntigravityToken(
+  tokenPath: string,
+  written: cliTokenShape['token'],
+  credential: InactiveAntigravityCredential,
+  context: ExecutorContext
+): Promise<void> {
+  if (!credential.cacheKey || !context.tokenCache) return
+  const raw = await readFile(tokenPath, 'utf8').catch(() => undefined)
+  if (raw === undefined) return
+  let parsed: unknown
+  try { parsed = JSON.parse(raw) } catch { return }
+  const next = cliToken.safeParse(parsed)
+  if (!next.success) return
+  const token = next.data.token
+  const changed = token.access_token !== written.access_token
+    || (token.refresh_token ?? undefined) !== (written.refresh_token ?? undefined)
+    || (token.expiry ?? undefined) !== (written.expiry ?? undefined)
+  if (!changed) return
+  const expiry = token.expiry ?? written.expiry
+  if (!expiry || !Number.isFinite(Date.parse(expiry))) return
+  await context.tokenCache.set(credential.cacheKey, {
+    accessToken: token.access_token,
+    ...(token.refresh_token ?? written.refresh_token ?? credential.sourceRefreshToken
+      ? { refreshToken: token.refresh_token ?? written.refresh_token ?? credential.sourceRefreshToken }
+      : {}),
+    expiry,
+    updatedAt: context.now()
+  }).catch(() => undefined)
 }
 
 function decodeCredential(value: unknown): unknown {
@@ -440,14 +425,14 @@ function decodeCredential(value: unknown): unknown {
 }
 
 async function selectAgyModel(
-  family: string, executable: string, sandbox: Sandbox, env: NodeJS.ProcessEnv, context: ExecutorContext
+  family: string, executable: string, cwd: string, env: NodeJS.ProcessEnv, context: ExecutorContext
 ): Promise<string | undefined> {
   const cached = context.modelCache.get(family)
   if (cached) return cached
   const remaining = context.remaining()
   if (remaining > 0) {
     const listing = await runCommand(executable, ['models'], {
-      cwd: sandbox.cwd,
+      cwd,
       env,
       timeoutMs: remaining,
       capture: true

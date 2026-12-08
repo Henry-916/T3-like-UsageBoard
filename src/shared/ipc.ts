@@ -1,5 +1,5 @@
 import type { AppPreferencesPatch, AppPreferencesSnapshot, PricePreset, PricingSettings, UiPreferences, UsageProviderKind, UsageSummary, UsageSummaryInput } from './types'
-import type { AccountChanges, AccountLoginState, AccountsReport, AddManualAccount, ConsumeResetCreditResult, LimitsReport, StartAccountLoginInput } from './limitsTypes'
+import type { AccountChanges, AccountLoginState, AccountsReport, AddManualAccount, ClaudeStatusLineStatus, ConsumeResetCreditResult, LimitsRefreshOptions, LimitsReport, StartAccountLoginInput } from './limitsTypes'
 import type { UpdateState } from './updateTypes'
 import type { AutomationSettings, AutomationSnapshot } from './automationTypes'
 
@@ -29,6 +29,10 @@ export const usageChannels = {
   submitAccountLoginCode: 'usage:submit-account-login-code',
   cancelAccountLogin: 'usage:cancel-account-login',
   accountLoginUpdated: 'usage:account-login-updated',
+  pickAccountDirectory: 'usage:pick-account-directory',
+  claudeStatusLineStatus: 'usage:claude-statusline-status',
+  enableClaudeStatusLine: 'usage:claude-statusline-enable',
+  disableClaudeStatusLine: 'usage:claude-statusline-disable',
   openExternalUrl: 'usage:open-external-url',
   copyText: 'usage:copy-text',
   getUpdateState: 'usage:get-update-state',
@@ -69,7 +73,7 @@ export interface UsageApi {
   savePricingSettings(settings: PricingSettings): Promise<void>
   onRefreshRequested(listener: () => void): () => void
   getLimits(): Promise<LimitsReport>
-  refreshLimits(): Promise<LimitsReport>
+  refreshLimits(options?: LimitsRefreshOptions): Promise<LimitsReport>
   consumeResetCredit(accountId: string): Promise<ConsumeResetCreditResult>
   onLimitsUpdated(listener: (report: LimitsReport) => void): () => void
   getAccounts(): Promise<AccountsReport>
@@ -84,6 +88,10 @@ export interface UsageApi {
   submitAccountLoginCode(flowId: string, code: string): Promise<AccountLoginState>
   cancelAccountLogin(flowId: string): Promise<AccountLoginState>
   onAccountLoginUpdated(listener: (state: AccountLoginState) => void): () => void
+  pickAccountDirectory(): Promise<string | null>
+  getClaudeStatusLineStatus(accountId: string): Promise<ClaudeStatusLineStatus>
+  enableClaudeStatusLine(accountId: string): Promise<ClaudeStatusLineStatus>
+  disableClaudeStatusLine(accountId: string): Promise<ClaudeStatusLineStatus>
   openExternalUrl(url: string): Promise<void>
   copyText(text: string): Promise<void>
   getUpdateState(): Promise<UpdateState>

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test, vi } from 'vitest'
 import { createLimitsService } from '../src/main/limits/service'
-import type { LimitsProbeResult, LimitsReport } from '../src/shared/limitsTypes'
+import type { LimitsProbeContext, LimitsProbeResult, LimitsReport } from '../src/shared/limitsTypes'
 import type { DiscoveredAccount } from '../src/shared/types'
 
 test('deduplicates identities, keeps last-good on failure and removes disabled accounts immediately', async () => {
@@ -26,14 +26,14 @@ test('deduplicates identities, keeps last-good on failure and removes disabled a
     readCredential: async () => undefined, getManualApiKey: async () => undefined,
     onUpdate: data => updates.push(data), now: () => now
   })
-  const first = await service.refresh()
+  const first = await service.refresh({ includeInactiveAntigravity: true })
   expect(first.accounts.map(a => a.id)).toEqual(['legacy', 'codex'])
   expect(updates[0].refreshing).toBe(true)
   nativeExpired = true
-  expect((await service.refresh()).issues).toBeUndefined()
+  expect((await service.refresh({ includeInactiveAntigravity: true })).issues).toBeUndefined()
   offline = true
   now += 10_000
-  const recovered = await service.refresh()
+  const recovered = await service.refresh({ includeInactiveAntigravity: true })
   expect(recovered.accounts).toMatchObject(first.accounts.map(item => ({ id: item.id, stale: true })))
   expect(recovered.checkedAt).not.toEqual(first.checkedAt)
   expect(recovered.issues).toEqual([
@@ -210,13 +210,13 @@ test('suppresses only issues with a healthy same-provider name or known identity
       codex: async () => ({ kind: 'failed', reason: 'cli_missing' }), claude: unsupported, opencode: unsupported
     }
   })
-  expect((await service.refresh()).issues?.map(issue => issue.id)).toEqual(['codex'])
+  expect((await service.refresh({ includeInactiveAntigravity: true })).issues?.map(issue => issue.id)).toEqual(['codex'])
   fail = true
-  expect((await service.refresh()).issues).toEqual([
+  expect((await service.refresh({ includeInactiveAntigravity: true })).issues).toEqual([
     { id: 'codex', provider: 'codex', displayName: 'Google', origin: 'native', cached: false, reason: 'cli_missing' }
   ])
   fallback = { kind: 'unsupported' }
-  const report = await service.refresh()
+  const report = await service.refresh({ includeInactiveAntigravity: true })
   expect(report.issues?.map(issue => issue.id)).toEqual(['codex'])
   expect(report.accounts.map(account => account.id)).toEqual(['native'])
 })
@@ -235,9 +235,9 @@ test('restores stale readings before probing and persists disabled or removed ro
       probes: { antigravity: async () => result, codex: unsupported, claude: unsupported, opencode: unsupported }
     }
     const original = createLimitsService(options)
-    await original.refresh()
+    await original.refresh({ includeInactiveAntigravity: true })
     now += 10_000
-    await original.refresh()
+    await original.refresh({ includeInactiveAntigravity: true })
     original.stop()
     expect(JSON.parse(await readFile(path, 'utf8'))).toEqual([
       expect.objectContaining({ id: 'native', identity: 'antigravity:fp:same-account' }),
@@ -256,7 +256,7 @@ test('restores stale readings before probing and persists disabled or removed ro
     expect(JSON.parse(await readFile(path, 'utf8'))).toEqual([
       { id: 'native', identity: 'antigravity:fp:same-account', data: expect.not.objectContaining({ stale: expect.anything() }) }
     ])
-    expect((await restored.refresh()).issues).toEqual([
+    expect((await restored.refresh({ includeInactiveAntigravity: true })).issues).toEqual([
       { id: 'native', provider: 'antigravity', displayName: 'Google', origin: 'native', cached: true, reason: 'expired' }
     ])
     discovered = []
@@ -308,7 +308,7 @@ test('restores stale display-only cache and persists removal across hydration an
   })
   try {
     const initial = create()
-    await initial.refresh()
+    await initial.refresh({ includeInactiveAntigravity: true })
     const persisted = JSON.parse(await readFile(path, 'utf8'))
     expect(persisted).toHaveLength(2)
     expect(persisted[0].data).not.toHaveProperty('stale')
@@ -412,8 +412,7 @@ test('progressive pushes keep the discovery-order dedupe winner for equal-rank d
   service.stop()
 })
 
-test('aborting a refresh stops progressive pushes without leaking a pending timer', async () => {
-  const fast: DiscoveredAccount = { id: 'fast', provider: 'opencode', displayName: 'Fast', enabled: true, origin: 'manual' }
+test('aborting a refresh stops progressive pushes without leaking a pending timer', async () => {  const fast: DiscoveredAccount = { id: 'fast', provider: 'opencode', displayName: 'Fast', enabled: true, origin: 'manual' }
   const slow: DiscoveredAccount = { id: 'slow', provider: 'claude', displayName: 'Slow', enabled: true, origin: 'native' }
   let fastDone!: () => void
   const fastFinished = new Promise<void>(resolve => { fastDone = resolve })
@@ -440,4 +439,242 @@ test('aborting a refresh stops progressive pushes without leaking a pending time
   await new Promise(resolve => setTimeout(resolve, 150))
   expect(updates).toHaveLength(publishedAtStop)
   expect(service.get().refreshing).toBe(true)
+})
+
+const activeAgy: DiscoveredAccount = {
+  id: 'agy-active', provider: 'antigravity', displayName: 'Active', enabled: true, origin: 'native', current: true
+}
+const managedAgy: DiscoveredAccount = {
+  id: 'agy-managed', provider: 'antigravity', displayName: 'Managed', enabled: true, origin: 'manual'
+}
+
+function agyProbe(): (account: DiscoveredAccount) => Promise<LimitsProbeResult> {
+  return async account => ({
+    kind: 'ok', fingerprint: account.id,
+    windows: [{ id: 'weekly', kind: 'weekly', label: 'Weekly', usedPercent: account.id === activeAgy.id ? 10 : 20 }]
+  })
+}
+
+test('background refresh skips inactive Antigravity accounts and keeps their cached reading', async () => {
+  let now = Date.parse('2026-12-07T00:00:00Z')
+  const probe = vi.fn(agyProbe())
+  const service = createLimitsService({
+    discover: async () => [activeAgy, managedAgy],
+    probes: { antigravity: probe, codex: unsupported, claude: unsupported, opencode: unsupported },
+    readCredential: async () => undefined, getManualApiKey: async () => undefined,
+    onUpdate: () => undefined, now: () => now
+  })
+  const full = await service.refresh({ includeInactiveAntigravity: true })
+  expect(probe.mock.calls.map(([account]) => account.id)).toEqual([activeAgy.id, managedAgy.id])
+  const before = full.accounts.find(account => account.id === managedAgy.id)!
+
+  now += 10 * 60_000
+  probe.mockClear()
+  const report = await service.refresh()
+  expect(probe.mock.calls.map(([account]) => account.id)).toEqual([activeAgy.id])
+  const after = report.accounts.find(account => account.id === managedAgy.id)!
+  expect(after).toMatchObject({
+    checkedAt: before.checkedAt, windows: before.windows, stale: before.stale, displayName: 'Managed'
+  })
+  expect(after.previous).toEqual(before.previous)
+  expect(report.accounts.find(account => account.id === activeAgy.id)?.checkedAt)
+    .not.toBe(before.checkedAt)
+  service.stop()
+})
+
+test('upgrades an in-flight background refresh when inactive accounts are requested', async () => {
+  let entered!: () => void
+  let release!: () => void
+  const enteredPromise = new Promise<void>(resolve => { entered = resolve })
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let backgroundSignal: AbortSignal | undefined
+  const probe = vi.fn(async (account: DiscoveredAccount, ctx: { signal: AbortSignal }): Promise<LimitsProbeResult> => {
+    if (account.id === activeAgy.id && !backgroundSignal) {
+      backgroundSignal = ctx.signal
+      entered()
+      await gate
+    }
+    return agyProbe()(account)
+  })
+  const service = createLimitsService({
+    discover: async () => [activeAgy, managedAgy],
+    probes: { antigravity: probe, codex: unsupported, claude: unsupported, opencode: unsupported },
+    readCredential: async () => undefined, getManualApiKey: async () => undefined, onUpdate: () => undefined
+  })
+  const background = service.refresh()
+  await enteredPromise
+  const full = service.refresh({ includeInactiveAntigravity: true })
+  expect(backgroundSignal?.aborted).toBe(true)
+  release()
+  await background
+  const report = await full
+  expect(report.accounts.map(account => account.id).sort()).toEqual([activeAgy.id, managedAgy.id])
+  expect(probe.mock.calls.some(([account]) => account.id === managedAgy.id)).toBe(true)
+  service.stop()
+})
+
+test('a targeted includeAccountIds request probes only those inactive accounts', async () => {
+  const second: DiscoveredAccount = { ...managedAgy, id: 'agy-managed-2', displayName: 'Managed 2' }
+  const probe = vi.fn(agyProbe())
+  const service = createLimitsService({
+    discover: async () => [activeAgy, managedAgy, second],
+    probes: { antigravity: probe, codex: unsupported, claude: unsupported, opencode: unsupported },
+    readCredential: async () => undefined, getManualApiKey: async () => undefined, onUpdate: () => undefined
+  })
+  await service.refresh()
+  expect(probe.mock.calls.map(([account]) => account.id)).toEqual([activeAgy.id])
+
+  probe.mockClear()
+  const report = await service.refresh({ includeAccountIds: [managedAgy.id] })
+  // Neither the whole inactive set nor a different inactive account is pulled in.
+  expect(probe.mock.calls.map(([account]) => account.id).sort()).toEqual([activeAgy.id, managedAgy.id].sort())
+  expect(report.accounts.map(account => account.id).sort()).toEqual([activeAgy.id, managedAgy.id].sort())
+  expect(report.accounts.find(account => account.id === managedAgy.id)?.stale).toBe(false)
+  service.stop()
+})
+
+test('a targeted request supersedes a narrower background refresh and keeps the union', async () => {
+  let entered!: () => void
+  let release!: () => void
+  const enteredPromise = new Promise<void>(resolve => { entered = resolve })
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let backgroundSignal: AbortSignal | undefined
+  const probe = vi.fn(async (account: DiscoveredAccount, ctx: { signal: AbortSignal }): Promise<LimitsProbeResult> => {
+    if (account.id === activeAgy.id && !backgroundSignal) {
+      backgroundSignal = ctx.signal
+      entered()
+      await gate
+    }
+    return agyProbe()(account)
+  })
+  const service = createLimitsService({
+    discover: async () => [activeAgy, managedAgy],
+    probes: { antigravity: probe, codex: unsupported, claude: unsupported, opencode: unsupported },
+    readCredential: async () => undefined, getManualApiKey: async () => undefined, onUpdate: () => undefined
+  })
+  const background = service.refresh()
+  await enteredPromise
+  const targeted = service.refresh({ includeAccountIds: [managedAgy.id] })
+  expect(backgroundSignal?.aborted).toBe(true)
+  release()
+  const report = await targeted
+  await background
+  expect(report.accounts.map(account => account.id).sort()).toEqual([activeAgy.id, managedAgy.id].sort())
+  expect(probe.mock.calls.some(([account]) => account.id === managedAgy.id)).toBe(true)
+  service.stop()
+})
+
+test('passes the credential write-back hook into every probe context', async () => {
+  const updateCredential = vi.fn(async () => true)
+  const seen: LimitsProbeContext['updateCredential'][] = []
+  const service = createLimitsService({
+    discover: async () => [activeAgy],
+    probes: {
+      antigravity: async (_account, ctx) => {
+        seen.push(ctx.updateCredential)
+        return { kind: 'ok', windows: [{ id: 'weekly', kind: 'weekly', label: 'Weekly', usedPercent: 5 }] }
+      },
+      codex: unsupported, claude: unsupported, opencode: unsupported
+    },
+    readCredential: async () => undefined, getManualApiKey: async () => undefined,
+    onUpdate: () => undefined, updateCredential
+  })
+  await service.refresh()
+  expect(seen).toEqual([updateCredential])
+  service.stop()
+})
+
+test('refreshClaudeSnapshots re-reads only Claude snapshots without touching inactive Antigravity', async () => {
+  const claude: DiscoveredAccount = {
+    id: 'claude-a', provider: 'claude', displayName: 'Claude', enabled: true, origin: 'native'
+  }
+  const disabledClaude: DiscoveredAccount = { ...claude, id: 'claude-off', displayName: 'Claude off', enabled: false }
+  let reads = 0
+  const claudeProbe = vi.fn(async (account: DiscoveredAccount): Promise<LimitsProbeResult> => {
+    reads += 1
+    return {
+      kind: 'ok', fingerprint: account.id,
+      windows: [{ id: 'five_hour', kind: 'session', label: '5-Hour', usedPercent: reads * 10 }]
+    }
+  })
+  const agy = vi.fn(agyProbe())
+  const service = createLimitsService({
+    discover: async () => [claude, disabledClaude, managedAgy],
+    probes: { claude: claudeProbe, antigravity: agy, codex: unsupported, opencode: unsupported },
+    readCredential: async () => undefined, getManualApiKey: async () => undefined, onUpdate: () => undefined
+  })
+
+  const first = await service.refreshClaudeSnapshots()
+  expect(claudeProbe).toHaveBeenCalledTimes(1)
+  expect(claudeProbe.mock.calls[0][0].id).toBe('claude-a')
+  expect(agy).not.toHaveBeenCalled()
+  expect(first.refreshing).toBe(false)
+  expect(first.accounts).toMatchObject([{ id: 'claude-a', windows: [{ usedPercent: 10 }] }])
+
+  const second = await service.refreshClaudeSnapshots()
+  expect(second.accounts).toMatchObject([{ id: 'claude-a', windows: [{ usedPercent: 20 }] }])
+  expect(agy).not.toHaveBeenCalled()
+  service.stop()
+})
+
+test('refreshClaudeSnapshots waits for a running full refresh instead of aborting it', async () => {
+  const claude: DiscoveredAccount = {
+    id: 'claude-a', provider: 'claude', displayName: 'Claude', enabled: true, origin: 'native'
+  }
+  let entered!: () => void
+  let release!: () => void
+  const enteredPromise = new Promise<void>(resolve => { entered = resolve })
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let fullSignal: AbortSignal | undefined
+  const probe = vi.fn(async (_account: DiscoveredAccount, ctx: { signal: AbortSignal }): Promise<LimitsProbeResult> => {
+    if (!fullSignal) {
+      fullSignal = ctx.signal
+      entered()
+      await gate
+    }
+    return { kind: 'ok', windows: [{ id: 'five_hour', kind: 'session', label: '5-Hour', usedPercent: 12 }] }
+  })
+  const service = createLimitsService({
+    discover: async () => [claude],
+    probes: { claude: probe, antigravity: unsupported, codex: unsupported, opencode: unsupported },
+    readCredential: async () => undefined, getManualApiKey: async () => undefined, onUpdate: () => undefined
+  })
+  const full = service.refresh()
+  await enteredPromise
+  const snapshots = service.refreshClaudeSnapshots()
+  expect(fullSignal?.aborted).toBe(false)
+  release()
+  await full
+  const report = await snapshots
+  expect(report.accounts).toMatchObject([{ id: 'claude-a', windows: [{ usedPercent: 12 }] }])
+  expect(probe).toHaveBeenCalledTimes(2)
+  service.stop()
+})
+
+test('automation deferral preserves the include-inactive request for the follow-up refresh', async () => {
+  let entered!: () => void
+  let release!: () => void
+  const enteredPromise = new Promise<void>(resolve => { entered = resolve })
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const probe = vi.fn(agyProbe())
+  const service = createLimitsService({
+    discover: async () => [managedAgy],
+    probes: { antigravity: probe, codex: unsupported, claude: unsupported, opencode: unsupported },
+    readCredential: async () => undefined, getManualApiKey: async () => undefined, onUpdate: () => undefined
+  })
+  await service.refresh()
+  expect(probe).not.toHaveBeenCalled()
+
+  const automation = service.exclusiveAutomation(async () => {
+    entered()
+    await gate
+  })
+  await enteredPromise
+  await service.refresh({ includeInactiveAntigravity: true })
+  expect(probe).not.toHaveBeenCalled()
+  release()
+  await automation
+  await vi.waitFor(() => expect(probe).toHaveBeenCalledTimes(1))
+  expect(probe.mock.calls[0][0].id).toBe(managedAgy.id)
+  service.stop()
 })

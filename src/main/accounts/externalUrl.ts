@@ -1,6 +1,5 @@
 const allowedHosts = new Set([
-  'accounts.google.com', 'antigravity.google', 'auth.openai.com', 'chatgpt.com',
-  'claude.ai', 'claude.com', 'platform.claude.com', 'console.anthropic.com', 'github.com'
+  'accounts.google.com', 'antigravity.google', 'auth.openai.com', 'chatgpt.com', 'github.com'
 ])
 
 export function validateExternalUrl(raw: string): URL {

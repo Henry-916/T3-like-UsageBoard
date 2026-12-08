@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { access, constants, open, readdir, realpath, stat } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { killWindowsTree } from '../../processTree'
 import type { DiscoveredAccount } from '../../../shared/types'
 
 export function credentialCandidates(account: DiscoveredAccount): string[] {
@@ -14,7 +15,7 @@ export async function safeCliHome(account: DiscoveredAccount): Promise<string | 
   return safeCliDirectory(account.dataDir)
 }
 
-async function safeCliDirectory(path: string): Promise<string | undefined> {
+export async function safeCliDirectory(path: string): Promise<string | undefined> {
   if (!isAbsolute(path)) return
   const t3 = join(homedir(), '.t3')
   const within = (root: string, path: string) => {
@@ -122,7 +123,7 @@ export function isolatedCliEnvironment(
   return Object.assign(env, extra)
 }
 
-export async function resolveCli(command: 'codex' | 'claude'): Promise<string | undefined> {
+export async function resolveCli(command: 'codex'): Promise<string | undefined> {
   if (process.platform === 'win32') return resolveWindowsCli(command, process.env, process.arch)
   for (const dir of (process.env.PATH ?? '').split(delimiter).map(entry => entry.replace(/^"|"$/g, ''))) {
     if (!isAbsolute(dir)) continue
@@ -145,7 +146,7 @@ async function nativeWindowsExecutable(path: string): Promise<string | undefined
     // Reject protected physical targets before stat/read, so no bytes are examined inside ~/.t3.
     if (!await safeCliDirectory(dirname(target))) return
     if (!(await stat(target)).isFile()) return
-    // Claude's npm wrapper can ship a text placeholder at bin/claude.exe until postinstall runs.
+    // npm installers can leave a text placeholder or shim at a path that claims to be an executable.
     if (await hasPeHeader(target)) return target
   } catch { /* missing or unreadable candidate */ }
 }
@@ -162,29 +163,23 @@ async function hasPeHeader(path: string): Promise<boolean> {
   } finally { await file.close() }
 }
 
-async function packageExecutable(root: string, command: 'codex' | 'claude', arch: string) {
-  const scope = command === 'claude' ? '@anthropic-ai' : '@openai'
-  const name = command === 'claude' ? 'claude-code' : 'codex'
-  const wrapper = join(root, scope, name)
-  if (command === 'claude') {
-    const installed = await nativeWindowsExecutable(join(wrapper, 'bin', 'claude.exe'))
-    if (installed) return installed
-  }
+async function packageExecutable(root: string, arch: string) {
   if (arch !== 'x64' && arch !== 'arm64') return
-  const platform = `${name}-win32-${arch}`
+  const wrapper = join(root, '@openai', 'codex')
+  const platform = `codex-win32-${arch}`
   const vendor = arch === 'x64' ? 'x86_64-pc-windows-msvc' : 'aarch64-pc-windows-msvc'
-  const bin = command === 'claude' ? ['claude.exe'] : ['vendor', vendor, 'bin', 'codex.exe']
+  const bin = ['vendor', vendor, 'bin', 'codex.exe']
   const roots = [join(wrapper, 'node_modules'), root]
   // A pnpm wrapper is linked into the virtual store, where its dependencies are siblings.
   const linked = await realpath(wrapper).catch(() => undefined)
   if (linked && linked !== wrapper) roots.unshift(dirname(dirname(linked)))
   for (const modules of roots) {
-    const installed = await nativeWindowsExecutable(join(modules, scope, platform, ...bin))
+    const installed = await nativeWindowsExecutable(join(modules, '@openai', platform, ...bin))
     if (installed) return installed
   }
 }
 
-export async function resolveWindowsCli(command: 'codex' | 'claude', env: NodeJS.ProcessEnv, arch: string) {
+export async function resolveWindowsCli(command: 'codex', env: NodeJS.ProcessEnv, arch: string) {
   const absolute = (value: string | undefined): value is string => !!value && isAbsolute(value)
   const path = (env.PATH ?? '').split(';').map(entry => entry.replace(/^"|"$/g, '')).filter(absolute)
   const pnpmHomes = [env.PNPM_HOME, absolute(env.LOCALAPPDATA) ? join(env.LOCALAPPDATA, 'pnpm') : undefined]
@@ -196,18 +191,13 @@ export async function resolveWindowsCli(command: 'codex' | 'claude', env: NodeJS
       const native = await nativeWindowsExecutable(join(dir, `${command}.exe`))
       if (native) return native
     }
-    const packaged = await packageExecutable(join(dir, 'node_modules'), command, arch)
+    const packaged = await packageExecutable(join(dir, 'node_modules'), arch)
     if (packaged) return packaged
-  }
-  if (command === 'claude') {
-    const home = absolute(env.USERPROFILE) ? env.USERPROFILE : homedir()
-    const native = await nativeWindowsExecutable(join(home, '.local', 'bin', 'claude.exe'))
-    if (native) return native
   }
   const npmHomes = [env.npm_config_prefix ?? env.NPM_CONFIG_PREFIX,
     absolute(env.APPDATA) ? join(env.APPDATA, 'npm') : undefined].filter(absolute)
   for (const dir of new Set(npmHomes)) {
-    const packaged = await packageExecutable(join(dir, 'node_modules'), command, arch)
+    const packaged = await packageExecutable(join(dir, 'node_modules'), arch)
     if (packaged) return packaged
   }
   for (const global of new Set([env.pnpm_config_global_dir ?? env.PNPM_CONFIG_GLOBAL_DIR,
@@ -222,7 +212,7 @@ export async function resolveWindowsCli(command: 'codex' | 'claude', env: NodeJS
           .filter(entry => entry.isSymbolicLink()).map(entry => join(dir, entry.name))
         : [dir]
       for (const install of installs) {
-        const packaged = await packageExecutable(join(install, 'node_modules'), command, arch)
+        const packaged = await packageExecutable(join(install, 'node_modules'), arch)
         if (packaged) return packaged
       }
     }
@@ -300,11 +290,21 @@ export async function resolveAgyCli({
 
 type Exchange<T> = (frame: Record<string, unknown>, send: (frame: object) => void) => T | undefined
 
+export interface ExchangeOptions {
+  /** Trusted working directory, such as one of our own validated sandboxes. */
+  cwd?: string
+  /**
+   * When set, a settled exchange closes stdin and waits this long for the child to exit on its
+   * own before a forced kill, so a CLI can flush state (e.g. a refreshed Codex `auth.json`).
+   */
+  gracefulCloseMs?: number
+}
+
 export async function exchangeCli<T>(
-  executable: string, args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal,
-  start: object, receive: Exchange<T>
+  executable: string, args: readonly string[], env: NodeJS.ProcessEnv, signal: AbortSignal,
+  start: object, receive: Exchange<T>, options: ExchangeOptions = {}
 ): Promise<T | undefined> {
-  const cwd = await safeCliDirectory(tmpdir())
+  const cwd = options.cwd ?? await safeCliDirectory(tmpdir())
   if (!cwd || signal.aborted) return
   return new Promise(resolve => {
     const group = process.platform !== 'win32'
@@ -312,22 +312,52 @@ export async function exchangeCli<T>(
       shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] })
     let output = ''
     let result: T | undefined
+    let settled = false
     let stopping = false
+    let grace: NodeJS.Timeout | undefined
+    const clearGrace = () => {
+      if (!grace) return
+      clearTimeout(grace)
+      grace = undefined
+    }
     const stop = () => {
       if (stopping) return
       stopping = true
+      clearGrace()
       child.stdin.destroy()
       child.stdout.destroy()
       if (group && child.pid) {
         // POSIX npm shims may start a native grandchild. Stop their isolated group.
         try { process.kill(-child.pid, 'SIGKILL'); return } catch { /* process already gone */ }
       }
+      if (process.platform === 'win32' && child.pid) {
+        // Windows CLIs spawn their own tree; a bare SIGKILL leaves grandchildren behind.
+        void killWindowsTree(child.pid, () => child.exitCode === null && child.signalCode === null)
+          .catch(() => undefined)
+          .then(() => {
+            if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+          })
+        return
+      }
       child.kill('SIGKILL')
     }
-    const abort = () => { result = undefined; stop() }
+    const finish = () => {
+      if (settled) return
+      settled = true
+      const wait = options.gracefulCloseMs
+      if (wait !== undefined && wait > 0) {
+        // Let the child flush its own state and exit on its own; kill only after the grace period.
+        child.stdin.end()
+        grace = setTimeout(stop, wait)
+        return
+      }
+      stop()
+    }
+    const abort = () => { result = undefined; settled = true; stop() }
     signal.addEventListener('abort', abort, { once: true })
     child.once('error', stop)
     child.once('close', () => {
+      clearGrace()
       signal.removeEventListener('abort', abort)
       resolve(result)
     })
@@ -337,18 +367,18 @@ export async function exchangeCli<T>(
       if (!stopping) child.stdin.write(`${JSON.stringify(frame)}\n`)
     }
     child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
-      if (stopping) return
+      if (stopping || settled) return
       output += chunk
       if (output.length > 1024 * 1024) { stop(); return }
       let newline: number
-      while (!stopping && (newline = output.indexOf('\n')) >= 0) {
+      while (!stopping && !settled && (newline = output.indexOf('\n')) >= 0) {
         const line = output.slice(0, newline)
         output = output.slice(newline + 1)
         let frame
         try { frame = record(JSON.parse(line)) } catch { continue }
         if (!frame) continue
         result = receive(frame, send)
-        if (result !== undefined) stop()
+        if (result !== undefined) finish()
       }
     })
     send(start)

@@ -11,12 +11,13 @@ import { createPanelWindow } from './panelWindow'
 import { createUsageClient } from './usage/client'
 import { createAccountService } from './accounts/service'
 import { createAccountLoginManager } from './accounts/loginManager'
+import { createClaudeStatusLineService } from './accounts/claudeStatusLine'
 import { validateExternalUrl } from './accounts/externalUrl'
 import { createUpdater } from './updater'
 import { createLimitsService } from './limits/service'
 import { createAntigravityProbe, waitForAntigravityRenewals } from './limits/probes/antigravity'
 import { antigravityTokenKey, createAntigravityTokenCache } from './limits/antigravityTokenCache'
-import { probeClaude } from './limits/probes/claude'
+import { createClaudeProbe } from './limits/probes/claude'
 import { probeCodex } from './limits/probes/codex'
 import { createCodexResetCreditConsumer } from './limits/codexResetCredit'
 import { probeOpenCode } from './limits/probes/opencode'
@@ -126,20 +127,21 @@ if (!app.requestSingleInstanceLock()) {
     }
     const decrypt = async (bytes: Buffer) => (await safeStorage.decryptStringAsync(bytes)).result
     const tokenCache = createAntigravityTokenCache({ userData, encrypt, decrypt })
+    const claudeStatusLine = createClaudeStatusLineService({ userData })
+    void claudeStatusLine.ensureBridge().catch(() => undefined)
     async function openExternal(url: string): Promise<void> {
       try { await shell.openExternal(validateExternalUrl(url).toString()) }
       catch { throw new Error('无法打开此链接。') }
     }
     const accounts = createAccountService({
       userData,
+      hasClaudeStatusLineSnapshot: async dataDir => {
+        const status = await claudeStatusLine.getStatus(dataDir).catch(() => undefined)
+        return status?.hasSnapshot === true
+      },
       async pickDirectory() {
         if (!panel) return undefined
         const result = await dialog.showOpenDialog(panel, { title: '选择数据目录', properties: ['openDirectory'] })
-        return result.canceled ? undefined : result.filePaths[0]
-      },
-      async pickCredential() {
-        if (!panel) return undefined
-        const result = await dialog.showOpenDialog(panel, { title: '选择 Antigravity 凭证文件', properties: ['openFile'] })
         return result.canceled ? undefined : result.filePaths[0]
       },
       encrypt,
@@ -155,11 +157,7 @@ if (!app.requestSingleInstanceLock()) {
         }
       }
     })
-    const antigravity = createAntigravityProbe({
-      tokenCache,
-      readCurrentCredential: readAntigravityCredential,
-      compareAndWriteCurrentCredential: compareAndWriteAntigravityCredential
-    })
+    const antigravity = createAntigravityProbe({ tokenCache })
     let automation: ReturnType<typeof createAutomationService> | undefined
     const limits = createLimitsService({
       userData,
@@ -167,8 +165,9 @@ if (!app.requestSingleInstanceLock()) {
       discover: accounts.listInternal,
       recordIdentity: accounts.recordIdentity,
       readCredential: accounts.readCredential,
+      updateCredential: accounts.updateCredential,
       getManualApiKey: accounts.getManualApiKey,
-      probes: { antigravity, opencode: probeOpenCode, codex: probeCodex, claude: probeClaude },
+      probes: { antigravity, opencode: probeOpenCode, codex: probeCodex, claude: createClaudeProbe({ statusLine: claudeStatusLine }) },
       onUpdate: (report) => {
         if (panel && !panel.webContents.isDestroyed()) panel.webContents.send(usageChannels.limitsUpdated, report)
         trayPanel.send(usageChannels.limitsUpdated, report)
@@ -177,7 +176,11 @@ if (!app.requestSingleInstanceLock()) {
     })
     let automationSettings = (await readConfig(userData)).automation
     const stopWakeups = new AbortController()
-    const wakeup = createWakeupExecutor({ readCredential: accounts.readCredential, tokenCache })
+    const wakeup = createWakeupExecutor({
+      readCredential: accounts.readCredential,
+      updateCredential: accounts.updateCredential,
+      tokenCache
+    })
     const scheduler = automation = createAutomationService({
       userData,
       getSettings: () => automationSettings,
@@ -197,7 +200,10 @@ if (!app.requestSingleInstanceLock()) {
           throw new Error('cancelled')
         }
         const result = await wakeup({
-          provider: target.provider, account: account.credentialSource ?? account,
+          provider: target.provider,
+          // Active Antigravity accounts run natively; inactive ones resolve their own managed
+          // credential inside a temporary sandbox. Codex/Claude merged accounts keep their newest credential on credentialSource.
+          account: account.credentialSource ?? account,
           windowId: window.id, signal: stopWakeups.signal
         })
         if (!result.ok) throw new Error(result.reason)
@@ -316,6 +322,11 @@ if (!app.requestSingleInstanceLock()) {
       void prepareQuitForUpdate().then(() => app.quit())
     })
     app.on('will-quit', updater.stop)
+    async function statusLineDirectory(accountId: string): Promise<string> {
+      const account = (await accounts.listInternal()).find(item => item.id === accountId && item.provider === 'claude')
+      if (!account?.dataDir) throw new Error('未找到该 Claude 账号的本地配置目录。')
+      return account.dataDir
+    }
     registerIpc(() => panel, userData, usage.getSummary, accounts, limits, login, updater, openExternal, trayPanel, switchAccount,
       usage.getPricePresets, {
         getSnapshot: scheduler.getSnapshot,
@@ -328,8 +339,30 @@ if (!app.requestSingleInstanceLock()) {
         getSnapshot: appPreferences.getSnapshot,
         save: appPreferences.save,
         refreshRate: appPreferences.refreshRate
+      }, {
+        getStatus: async id => claudeStatusLine.getStatus(await statusLineDirectory(id)),
+        enable: async id => {
+          const status = await claudeStatusLine.enable(await statusLineDirectory(id))
+          void limits.refreshClaudeSnapshots().catch(() => undefined)
+          return status
+        },
+        disable: async id => {
+          const status = await claudeStatusLine.disable(await statusLineDirectory(id))
+          void limits.refreshClaudeSnapshots().catch(() => undefined)
+          return status
+        }
+      }, async () => {
+        if (!panel) return null
+        const result = await dialog.showOpenDialog(panel, {
+          title: '选择 Claude Code 配置目录', properties: ['openDirectory']
+        })
+        return result.canceled ? null : result.filePaths[0] ?? null
       })
     createPanel(startToTray)
+    const unwatchSnapshots = claudeStatusLine.watchSnapshots(() => {
+      void limits.refreshClaudeSnapshots().catch(() => undefined)
+    })
+    app.on('will-quit', unwatchSnapshots)
     tray = createTray(trayIconPath, {
       show: trayPanel.openMain,
       togglePanel: trayPanel.toggle

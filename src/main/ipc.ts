@@ -1,3 +1,4 @@
+import { z } from 'zod'
 import { clipboard, ipcMain } from 'electron'
 import type { BrowserWindow, IpcMainInvokeEvent } from 'electron'
 import { usageChannels } from '../shared/ipc'
@@ -6,7 +7,7 @@ import type { AutomationSettings, AutomationSnapshot } from '../shared/automatio
 import { pricingSettingsSchema, providerSchema, uiPreferencesSchema, usageSummaryInputSchema, appPreferencesPatchSchema } from '../shared/types'
 import type { AppPreferencesPatch, AppPreferencesSnapshot, PricePreset, UsageProviderKind, UsageSummary, UsageSummaryInput } from '../shared/types'
 import { accountChangesSchema, addManualAccountSchema, startAccountLoginSchema } from '../shared/limitsTypes'
-import type { AccountsReport } from '../shared/limitsTypes'
+import type { AccountsReport, ClaudeStatusLineStatus } from '../shared/limitsTypes'
 import { markWhatsNewSeen, readConfig, readWhatsNewStatus, updateConfig } from './configStore'
 import type { createAccountService } from './accounts/service'
 import type { createLimitsService } from './limits/service'
@@ -29,6 +30,12 @@ interface AppPreferencesIpc {
   refreshRate(): Promise<AppPreferencesSnapshot>
 }
 
+export interface ClaudeStatusLineIpc {
+  getStatus(accountId: string): Promise<ClaudeStatusLineStatus>
+  enable(accountId: string): Promise<ClaudeStatusLineStatus>
+  disable(accountId: string): Promise<ClaudeStatusLineStatus>
+}
+
 export function registerIpc(
   getWindow: () => BrowserWindow | undefined,
   userData: string,
@@ -42,7 +49,9 @@ export function registerIpc(
   switchAccount: (id: string) => Promise<AccountsReport>,
   getPricePresets: () => Promise<PricePreset[]>,
   automation: AutomationIpc,
-  appPreferences: AppPreferencesIpc
+  appPreferences: AppPreferencesIpc,
+  statusLine?: ClaudeStatusLineIpc,
+  pickAccountDirectory?: () => Promise<string | null>
 ): void {
   function matches(event: IpcMainInvokeEvent, window: BrowserWindow | undefined): window is BrowserWindow {
     return !!window && !window.isDestroyed() && event.sender === window.webContents
@@ -144,7 +153,15 @@ export function registerIpc(
     await limits.ready
     return limits.get()
   })
-  ipcMain.handle(usageChannels.refreshLimits, event => { mainOrTray(event); return limits.refresh() })
+  ipcMain.handle(usageChannels.refreshLimits, (event, input: unknown) => {
+    const options = z.object({
+      includeInactiveAntigravity: z.boolean().optional(),
+      includeAccountIds: z.array(z.string().trim().min(1).max(512)).max(200).optional()
+    }).optional().safeParse(input)
+    if (!options.success) throw new Error('Invalid limits refresh options')
+    mainOrTray(event)
+    return limits.refresh(options.data)
+  })
   ipcMain.handle(usageChannels.consumeResetCredit, (event, accountId: unknown) => {
     ownWindow(event)
     if (typeof accountId !== 'string' || !accountId.trim() || accountId.length > 512) throw new Error('账号无效')
@@ -205,6 +222,28 @@ export function registerIpc(
     ownWindow(event)
     if (typeof url !== 'string' || url.length > 8192) throw new Error('链接无效。')
     return openExternal(url)
+  })
+  const validAccountId = (value: unknown): value is string =>
+    typeof value === 'string' && Boolean(value.trim()) && value.length <= 512
+  ipcMain.handle(usageChannels.pickAccountDirectory, async event => {
+    ownWindow(event)
+    if (!pickAccountDirectory) throw new Error('无法选择目录。')
+    return pickAccountDirectory()
+  })
+  ipcMain.handle(usageChannels.claudeStatusLineStatus, async (event, accountId: unknown) => {
+    ownWindow(event)
+    if (!statusLine || !validAccountId(accountId)) throw new Error('账号无效。')
+    return statusLine.getStatus(accountId)
+  })
+  ipcMain.handle(usageChannels.enableClaudeStatusLine, async (event, accountId: unknown) => {
+    ownWindow(event)
+    if (!statusLine || !validAccountId(accountId)) throw new Error('账号无效。')
+    return statusLine.enable(accountId)
+  })
+  ipcMain.handle(usageChannels.disableClaudeStatusLine, async (event, accountId: unknown) => {
+    ownWindow(event)
+    if (!statusLine || !validAccountId(accountId)) throw new Error('账号无效。')
+    return statusLine.disable(accountId)
   })
   ipcMain.handle(usageChannels.copyText, (event, text: unknown) => {
     ownWindow(event)

@@ -1,212 +1,209 @@
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { readFile } from 'node:fs/promises'
+import { access, readFile, writeFile } from 'node:fs/promises'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { createCodexResetCreditConsumer } from '../src/main/limits/codexResetCredit'
-import type { LimitsProbeContext } from '../src/shared/limitsTypes'
+import type { ConsumeResetCreditOutcome, LimitsProbeContext } from '../src/shared/limitsTypes'
 import type { DiscoveredAccount } from '../src/shared/types'
 
 const mocks = vi.hoisted(() => ({
-  exchange: vi.fn(), realpath: vi.fn(), resolveCli: vi.fn()
+  exchange: vi.fn(), realpath: vi.fn(), stat: vi.fn(), resolveCli: vi.fn()
 }))
 vi.mock('node:fs/promises', async importActual => ({
   ...await importActual<typeof import('node:fs/promises')>(),
-  realpath: mocks.realpath, stat: vi.fn(async () => ({ isDirectory: () => true }))
+  realpath: mocks.realpath, stat: mocks.stat
 }))
 vi.mock('../src/main/limits/probes/cli', async importActual => ({
   ...await importActual<typeof import('../src/main/limits/probes/cli')>(),
   exchangeCli: mocks.exchange, resolveCli: mocks.resolveCli
 }))
 
-const url = 'https://chatgpt.com/backend-api/wham/rate-limit-reset-credits'
+const APP_SERVER = ['-c', 'cli_auth_credentials_store="file"', 'app-server']
+const LOGIN = '请在 T3 Code 中重新登录'
+const credits = [
+  { id: 'later', resetType: 'codexRateLimits', status: 'available', expiresAt: 32_473_353_600 },
+  { id: 'first', resetType: 'codexRateLimits', status: 'available', expiresAt: 1_900_000_000 }
+]
+
 const account = (id: string, origin: DiscoveredAccount['origin'] = 'native'): DiscoveredAccount => ({
   id, origin, provider: 'codex', enabled: true, displayName: id,
   dataDir: join(process.cwd(), id), credentialPaths: [join(process.cwd(), id, 'auth.json')]
 })
+
 const context = (id?: string, token = 'fixture') => ({
   signal: new AbortController().signal,
   fetch: vi.fn<LimitsProbeContext['fetch']>(),
   readCredential: vi.fn<LimitsProbeContext['readCredential']>()
-    .mockResolvedValue(token ? { tokens: { access_token: token, chatgpt_account_id: id } } : {})
+    .mockResolvedValue(token ? { tokens: { access_token: token, chatgpt_account_id: id } } : {}),
+  updateCredential: vi.fn<NonNullable<LimitsProbeContext['updateCredential']>>().mockResolvedValue(true)
 })
-const body = (ctx: ReturnType<typeof context>, i: number) => JSON.parse(String(ctx.fetch.mock.calls[i][1]?.body))
-const credit = (id: string, expires_at: string) => ({ id, expires_at, reset_type: 'codex_rate_limits', status: 'available' })
+
+type Frame = Record<string, unknown>
+type Receive = (frame: object, send: (frame: object) => void) => unknown
+
+/** Plays the app-server side of one exchange and records what the consumer sent. */
+function scriptCli(outcome: string | undefined,
+  options: { credits?: object[]; gate?: Promise<void>; rotate?: string } = {}) {
+  const frames: Frame[] = []
+  let env: NodeJS.ProcessEnv | undefined
+  let args: string[] | undefined
+  let seeded: unknown
+  let resolveStarted!: () => void
+  const started = new Promise<void>(resolve => { resolveStarted = resolve })
+  mocks.exchange.mockImplementationOnce(async (
+    _executable: string, sentArgs: string[], sentEnv: NodeJS.ProcessEnv, _signal: AbortSignal,
+    start: object, receive: Receive
+  ) => {
+    resolveStarted()
+    args = sentArgs
+    env = sentEnv
+    seeded = await readFile(join(String(sentEnv.CODEX_HOME), 'auth.json'), 'utf8')
+      .then(raw => JSON.parse(raw) as unknown).catch(() => undefined)
+    const send = (frame: object) => { frames.push(frame as Frame) }
+    frames.push(start as Frame)
+    receive({ id: 1, result: {} }, send)
+    if (frames.some(frame => frame.id === 3)) {
+      const lookup = receive({ id: 3, result: { rateLimitResetCredits: options.credits ?? credits } }, send)
+      if (lookup !== undefined) return lookup
+    }
+    if (options.gate) await options.gate
+    if (options.rotate) await writeFile(join(String(sentEnv.CODEX_HOME), 'auth.json'), options.rotate)
+    return outcome === undefined ? undefined : receive({ id: 2, result: { outcome } }, send)
+  })
+  return { frames, started, env: () => env, args: () => args, seeded: () => seeded }
+}
+
+const consumeFrame = (frames: Frame[]) => frames.find(frame => frame.id === 2) as
+  { params: { idempotencyKey: string; creditId: string } } | undefined
 
 beforeEach(() => {
   vi.resetAllMocks()
   mocks.realpath.mockImplementation(async (path: string) => path)
+  mocks.stat.mockResolvedValue({ isDirectory: () => true })
   mocks.resolveCli.mockResolvedValue(join(process.cwd(), 'fixture-codex.exe'))
 })
 
-it('uses fixed HTTP endpoints and submits the earliest eligible credit without redirects', async () => {
+it('submits the earliest eligible credit through an isolated app server sandbox', async () => {
   const ctx = context('fixture-account')
-  ctx.fetch.mockResolvedValueOnce(Response.json({ credits: [
-    credit('later', '2999-01-01'), credit('first', '2998-01-01'), credit('old', '2000-01-01')
-  ] })).mockResolvedValueOnce(Response.json({ code: 'reset' }))
+  const script = scriptCli('reset')
   await expect(createCodexResetCreditConsumer()(account('native'), ctx)).resolves.toBe('reset')
-  expect(ctx.fetch.mock.calls.map(([path]) => path)).toEqual([url, `${url}/consume`])
-  expect(ctx.fetch.mock.calls[1][1]).toMatchObject({
-    method: 'POST', redirect: 'error', signal: expect.any(AbortSignal),
-    headers: { Authorization: 'Bearer fixture', 'Content-Type': 'application/json',
-      'OpenAI-Beta': 'codex-1', Originator: 'Codex Desktop', 'Chatgpt-Account-Id': 'fixture-account' }
-  })
-  expect(body(ctx, 1)).toEqual({ credit_id: 'first', redeem_request_id: expect.stringMatching(/^[a-f0-9-]{36}$/) })
+  expect(script.args()).toEqual(APP_SERVER)
+  expect(script.env()).toMatchObject({ CODEX_HOME: expect.stringContaining('usage-codex-sandbox-') })
+  expect(script.env()!.USERPROFILE).toBe(script.env()!.CODEX_HOME)
+  expect(script.seeded()).toEqual({ tokens: { access_token: 'fixture', chatgpt_account_id: 'fixture-account' } })
+  expect(script.frames).toEqual([
+    { id: 1, method: 'initialize', params: { clientInfo: { name: 't3-like-usageboard', version: expect.any(String) } } },
+    { method: 'initialized' },
+    { id: 3, method: 'account/rateLimits/read', params: null },
+    { id: 2, method: 'account/rateLimitResetCredit/consume',
+      params: { idempotencyKey: expect.stringMatching(/^[a-f0-9-]{36}$/), creditId: 'first' } }
+  ])
+  expect(mocks.exchange).toHaveBeenCalledWith(expect.any(String), APP_SERVER, expect.any(Object),
+    expect.any(AbortSignal), expect.any(Object), expect.any(Function),
+    expect.objectContaining({ gracefulCloseMs: 1500, cwd: expect.stringContaining('usage-codex-sandbox-') }))
+  expect(ctx.fetch).not.toHaveBeenCalled()
+  expect(ctx.updateCredential).not.toHaveBeenCalled()
+  // The temporary auth copy never survives the call.
+  await expect(access(String(script.env()!.CODEX_HOME))).rejects.toMatchObject({ code: 'ENOENT' })
 })
 
-it.each(['network', 503, 408, 429, 'invalid-success'])('pins ID and key across an ambiguous %s response', async issue => {
-  const consume = createCodexResetCreditConsumer()
+it('uses an explicit ticket without asking for the rate limits first', async () => {
   const ctx = context('fixture-account')
-  if (issue === 'network') ctx.fetch.mockRejectedValueOnce(new TypeError('fixture network failure'))
-  else if (issue === 'invalid-success') ctx.fetch.mockResolvedValueOnce(Response.json({}))
-  else ctx.fetch.mockResolvedValueOnce(new Response(null, { status: Number(issue) }))
-  ctx.fetch.mockResolvedValueOnce(new Response(null, { status: 401 }))
-    .mockResolvedValueOnce(Response.json({ code: 'already_redeemed' }, { status: 409 }))
-    .mockResolvedValueOnce(Response.json({ code: 'nothing_to_reset' }))
-  await expect(consume(account('native'), ctx, 'first')).rejects.toThrow()
-  await expect(consume(account('alias', 'manual'), ctx, 'second')).rejects.toThrow()
-  await expect(consume(account('alias', 'manual'), ctx, 'second')).resolves.toBe('alreadyRedeemed')
-  await expect(consume(account('native'), ctx, 'second')).resolves.toBe('nothingToReset')
-  expect(body(ctx, 1)).toEqual(body(ctx, 0))
-  expect(body(ctx, 2)).toEqual(body(ctx, 0))
-  expect(body(ctx, 3)).toMatchObject({ credit_id: 'second' })
-  expect(body(ctx, 3).redeem_request_id).not.toBe(body(ctx, 0).redeem_request_id)
+  const script = scriptCli('nothing_to_reset')
+  await expect(createCodexResetCreditConsumer()(account('native'), ctx, 'first')).resolves
+    .toBe('nothingToReset')
+  expect(script.frames.map(frame => frame.id)).toEqual([1, undefined, 2])
+  expect(consumeFrame(script.frames)?.params.creditId).toBe('first')
+})
+
+it('reports noCredit without submitting when the lookup finds no eligible ticket', async () => {
+  const script = scriptCli(undefined, { credits: [] })
+  await expect(createCodexResetCreditConsumer()(account('native'), context('fixture-account')))
+    .resolves.toBe('noCredit')
+  expect(script.frames.some(frame => frame.id === 2)).toBe(false)
+})
+
+it('rejects an unknown consume outcome', async () => {
+  scriptCli('something_new' as ConsumeResetCreditOutcome)
+  await expect(createCodexResetCreditConsumer()(account('native'), context('fixture-account'), 'first'))
+    .rejects.toThrow('暂时无法确认')
+})
+
+it('replays an ambiguous submission with the same key and ticket', async () => {
+  const consume = createCodexResetCreditConsumer()
+  const first = scriptCli(undefined)
+  await expect(consume(account('native'), context('fixture-account'), 'first')).rejects.toThrow()
+  const key = consumeFrame(first.frames)?.params.idempotencyKey
+
+  const second = scriptCli('already_redeemed')
+  await expect(consume(account('native'), context('fixture-account'), 'first', true))
+    .resolves.toBe('alreadyRedeemed')
+  expect(consumeFrame(second.frames)?.params).toEqual({ idempotencyKey: key, creditId: 'first' })
+})
+
+it('refuses to replay an ambiguous submission for another ticket or identity', async () => {
+  const consume = createCodexResetCreditConsumer()
+  scriptCli(undefined)
+  await expect(consume(account('native'), context('fixture-account'), 'first')).rejects.toThrow()
+
+  await expect(consume(account('native'), context('fixture-account'), 'second', true)).rejects.toThrow()
+  await expect(consume(account('native'), context('other-account'), 'first', true)).rejects.toThrow()
+  expect(mocks.exchange).toHaveBeenCalledTimes(1)
+})
+
+it('writes a rotated sandbox credential back and never touches the account file directly', async () => {
+  const ctx = context('fixture-account')
+  const rotated = JSON.stringify({ tokens: { access_token: 'rotated', chatgpt_account_id: 'fixture-account' } })
+  scriptCli('reset', { rotate: rotated })
+  await expect(createCodexResetCreditConsumer()(account('native'), ctx)).resolves.toBe('reset')
+  expect(ctx.updateCredential).toHaveBeenCalledWith(account('native').credentialPaths![0],
+    JSON.stringify({ tokens: { access_token: 'fixture', chatgpt_account_id: 'fixture-account' } }), rotated)
+})
+
+it('uses the account home for an OS-keyring login without a sandbox', async () => {
+  const ctx = context(undefined, '')
+  const script = scriptCli('reset')
+  await expect(createCodexResetCreditConsumer()(account('native'), ctx)).resolves.toBe('reset')
+  expect(script.args()).toEqual(['app-server'])
+  expect(script.env()!.CODEX_HOME).toBe(account('native').dataDir)
+  expect(script.env()!.USERPROFILE).not.toBe(script.env()!.CODEX_HOME)
+  expect(script.seeded()).toBeUndefined()
+  expect(script.frames).toHaveLength(4)
+  expect(mocks.exchange).toHaveBeenCalledWith(expect.any(String), ['app-server'], expect.any(Object),
+    expect.any(AbortSignal), expect.any(Object), expect.any(Function),
+    expect.not.objectContaining({ cwd: expect.anything() }))
+})
+
+it('throws a login error when neither a file token nor a safe home exists', async () => {
+  mocks.realpath.mockImplementation(async (path: string) => path === account('alias').dataDir
+    ? join(homedir(), '.t3', 'userdata', 'codex') : path)
+  await expect(createCodexResetCreditConsumer()(account('alias', 'manual'), context(undefined, ''), 'first'))
+    .rejects.toThrow(LOGIN)
+  expect(mocks.resolveCli).not.toHaveBeenCalled()
   expect(mocks.exchange).not.toHaveBeenCalled()
 })
 
-it('does not submit when no eligible ticket exists and clears the key after a definitive HTTP rejection', async () => {
-  const consume = createCodexResetCreditConsumer()
-  const ctx = context()
-  ctx.fetch.mockResolvedValueOnce(Response.json({ credits: [] }))
-    .mockResolvedValueOnce(Response.json({}, { status: 400 }))
-    .mockResolvedValueOnce(Response.json({ code: 'no_credit' }))
-  await expect(consume(account('native'), ctx)).resolves.toBe('noCredit')
-  await expect(consume(account('native'), ctx, 'first')).rejects.toThrow()
-  await expect(consume(account('native'), ctx, 'second')).resolves.toBe('noCredit')
-  expect(body(ctx, 2).redeem_request_id).not.toBe(body(ctx, 1).redeem_request_id)
-})
-
-it('does not replay an uncertain manual attempt for a different scheduled credit', async () => {
-  const consume = createCodexResetCreditConsumer()
-  const ctx = context('fixture-account')
-  ctx.fetch.mockRejectedValueOnce(new TypeError('fixture network failure'))
-    .mockResolvedValueOnce(Response.json({ code: 'already_redeemed' }, { status: 409 }))
-  await expect(consume(account('native'), ctx, 'first')).rejects.toThrow()
-  await expect(consume(account('alias'), ctx, 'second', true)).rejects.toThrow()
-  expect(ctx.fetch).toHaveBeenCalledTimes(1)
+it('reports a missing Codex CLI', async () => {
+  mocks.resolveCli.mockResolvedValue(undefined)
+  await expect(createCodexResetCreditConsumer()(account('native'), context('fixture-account'), 'first'))
+    .rejects.toThrow('未找到 Codex CLI。')
   expect(mocks.exchange).not.toHaveBeenCalled()
-  await expect(consume(account('alias'), ctx, 'first', true)).resolves.toBe('alreadyRedeemed')
-  expect(body(ctx, 1)).toEqual(body(ctx, 0))
 })
 
-it('blocks retry under a different token when no OAuth account ID can confirm the identity', async () => {
-  const consume = createCodexResetCreditConsumer()
-  const original = context()
-  const replacement = context(undefined, 'different-token')
-  original.fetch.mockRejectedValueOnce(new TypeError('fixture network failure'))
-    .mockResolvedValueOnce(Response.json({ code: 'reset' }))
-  await expect(consume(account('native'), original, 'first')).rejects.toThrow()
-  await expect(consume(account('native'), replacement, 'second')).rejects.toThrow()
-  expect(replacement.fetch).not.toHaveBeenCalled()
-  await expect(consume(account('native'), original, 'second')).resolves.toBe('reset')
-  expect(body(original, 1)).toEqual(body(original, 0))
-})
-
-it('serializes the same canonical directory across origins even if only one has an OAuth ID', async () => {
+it('serializes the same canonical directory across origins', async () => {
   mocks.realpath.mockImplementation(async (path: string) => path === account('alias').dataDir
     ? account('native').dataDir : path)
   const consume = createCodexResetCreditConsumer()
-  const ctx1 = context('fixture-account')
-  const ctx2 = context()
-  let finish!: (response: Response) => void
-  let started!: () => void
-  const firstStarted = new Promise<void>(resolve => { started = resolve })
-  ctx1.fetch.mockImplementationOnce(async () => {
-    started()
-    return new Promise<Response>(resolve => { finish = resolve })
-  })
-  ctx2.fetch.mockResolvedValueOnce(Response.json({ code: 'reset' }))
-  const first = consume(account('native'), ctx1, 'first')
-  await firstStarted
-  const second = consume(account('alias', 'manual'), ctx2, 'second')
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const first = scriptCli('reset', { gate })
+  const second = scriptCli('reset')
+  const running = consume(account('native'), context('fixture-account'), 'first')
+  await first.started
+  const queued = consume(account('alias', 'manual'), context('fixture-account'), 'second')
   await new Promise(resolve => setImmediate(resolve))
-  expect(ctx2.fetch).not.toHaveBeenCalled()
-  finish(Response.json({ code: 'reset' }))
-  await expect(Promise.all([first, second])).resolves.toEqual(['reset', 'reset'])
-})
-
-function scriptCli(reply: boolean) {
-  const frames: object[] = []
-  mocks.exchange.mockImplementationOnce(async (_executable, _args, _env, _signal, start, receive) => {
-    frames.push(start)
-    const send = (frame: object) => frames.push(frame)
-    receive({ id: 1, result: {} }, send)
-    if (frames.some(frame => 'id' in frame && frame.id === 3)) {
-      receive({ id: 3, result: { rateLimitResetCredits: [{ id: 'first',
-        resetType: 'codexRateLimits', status: 'available', expiresAt: 32_473_353_600 }] } }, send)
-    }
-    if (reply) return receive({ id: 2, result: { outcome: 'reset' } }, send)
-  })
-  return frames
-}
-
-it('only falls back on an initial 401 with the same key and exact ticket', async () => {
-  const ctx = context('fixture-account')
-  ctx.fetch.mockResolvedValueOnce(new Response(null, { status: 401 }))
-  const frames = scriptCli(true)
-  await expect(createCodexResetCreditConsumer()(account('native'), ctx, 'first')).resolves.toBe('reset')
-  expect(frames).toEqual([
-    { id: 1, method: 'initialize', params: { clientInfo: { name: 't3-like-usageboard', version: expect.any(String) } } },
-    { method: 'initialized' },
-    { id: 2, method: 'account/rateLimitResetCredit/consume',
-      params: { idempotencyKey: body(ctx, 0).redeem_request_id, creditId: 'first' } }
-  ])
-  expect(mocks.exchange).toHaveBeenCalledWith(expect.any(String), ['app-server'],
-    expect.objectContaining({ CODEX_HOME: account('native').dataDir }), expect.any(AbortSignal),
-    expect.any(Object), expect.any(Function))
-})
-
-it('gives the scheduled CLI fallback only a temporary copy of the account auth', async () => {
-  const ctx = context('fixture-account')
-  ctx.fetch.mockResolvedValueOnce(new Response(null, { status: 401 }))
-  let isolatedHome: string | undefined
-  const frames: object[] = []
-  mocks.exchange.mockImplementationOnce(async (_exe, args, env, _signal, _start, receive) => {
-    expect(args).toEqual(['-c', 'cli_auth_credentials_store="file"', 'app-server'])
-    isolatedHome = env.CODEX_HOME
-    expect(isolatedHome).toContain('usage-codex-credit-')
-    expect(isolatedHome).not.toBe(account('native').dataDir)
-    expect(env.USERPROFILE).toBe(isolatedHome)
-    expect(JSON.parse(await readFile(join(isolatedHome!, 'auth.json'), 'utf8'))).toEqual(await ctx.readCredential('fixture'))
-    const send = (frame: object) => frames.push(frame)
-    receive({ id: 1, result: {} }, send)
-    return receive({ id: 2, result: { outcome: 'reset' } }, send)
-  })
-  await expect(createCodexResetCreditConsumer()(account('native'), ctx, 'first', true)).resolves.toBe('reset')
-  expect(frames[1]).toMatchObject({ id: 2, params: { creditId: 'first', idempotencyKey: body(ctx, 0).redeem_request_id } })
-  await expect(readFile(join(isolatedHome!, 'auth.json'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
-})
-
-it('looks up the ticket on CLI-only accounts and stays on CLI after ambiguous submission', async () => {
-  const consume = createCodexResetCreditConsumer()
-  const ctx = context(undefined, '')
-  const first = scriptCli(false)
-  await expect(consume(account('native'), ctx)).rejects.toThrow()
-  expect(first[2]).toEqual({ id: 3, method: 'account/rateLimits/read', params: null })
-  const second = scriptCli(true)
-  const withOAuth = context('fixture-account')
-  await expect(consume(account('native'), withOAuth, 'different')).resolves.toBe('reset')
-  expect(second[2]).toEqual(first[3])
-  expect(second[2]).toMatchObject({ params: { creditId: 'first' } })
-  expect(withOAuth.fetch).not.toHaveBeenCalled()
-})
-
-it('never invokes CLI for a native/manual directory aliased into T3', async () => {
-  const consume = createCodexResetCreditConsumer()
-  const ctx = context(undefined, '')
-  mocks.realpath.mockImplementation(async (path: string) => path === account('alias').dataDir
-    ? join(homedir(), '.t3', 'userdata', 'codex') : path)
-  await expect(consume(account('alias', 'manual'), ctx, 'first')).rejects.toThrow('请在 T3 Code 中重新登录')
-  expect(mocks.resolveCli).not.toHaveBeenCalled()
-  expect(mocks.exchange).not.toHaveBeenCalled()
-  expect(ctx.fetch).not.toHaveBeenCalled()
+  expect(mocks.exchange).toHaveBeenCalledTimes(1)
+  release()
+  await expect(Promise.all([running, queued])).resolves.toEqual(['reset', 'reset'])
+  expect(consumeFrame(second.frames)?.params.creditId).toBe('second')
 })

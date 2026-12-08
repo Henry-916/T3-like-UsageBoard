@@ -53,6 +53,11 @@ describe('login external URLs', () => {
       expect(() => validateExternalUrl(url)).toThrow('不允许打开此链接。')
     }
   })
+  it.each([
+    { host: 'claude.ai' }, { host: 'claude.com' }, { host: 'platform.claude.com' }, { host: 'console.anthropic.com' }
+  ] as const)('rejects removed Claude login hosts ($host)', ({ host }) => {
+    expect(() => validateExternalUrl(`https://${host}/oauth/authorize`)).toThrow('不允许打开此链接。')
+  })
 })
 
 describe('mock account login', () => {
@@ -61,6 +66,7 @@ describe('mock account login', () => {
     const { flowId } = await f.manager.start({ provider: 'antigravity' })
     const [, args, cwd, env] = f.spawnProcess.mock.calls[0]
     expect(args).toContain('--login')
+    expect(args).not.toContain('--disable-telemetry')
     expect(env).toMatchObject({ GEMINI_HOME: cwd, SSH_CONNECTION: '127.0.0.1 0 127.0.0.1 0', HOME: cwd, LOCALAPPDATA: cwd })
     const acp = join(cwd, 'antigravity-acp')
     expect(JSON.parse(await readFile(join(acp, 'settings.json'), 'utf8'))).toEqual({ auth: { type: 'oauth-personal' } })
@@ -119,52 +125,12 @@ describe('mock account login', () => {
     expect(f.openExternal).not.toHaveBeenCalled()
   })
 
-  it.each([
-    { host: 'claude.ai', stream: 'stderr', valid: false },
-    { host: 'claude.com', stream: 'stdout', valid: true },
-    { host: 'platform.claude.com', stream: 'stderr', valid: true }
-  ] as const)('publishes a sanitized $host authorization URL without opening a browser', async ({ host, stream, valid }) => {
-    const f = await fixture()
-    const hostPaths = {
-      HOME: 'C:\\host\\home', USERPROFILE: 'C:\\host\\profile',
-      APPDATA: 'C:\\host\\roaming', LOCALAPPDATA: 'C:\\host\\local',
-      HOMEDRIVE: 'C:', HOMEPATH: '\\host\\profile',
-      TEMP: 'C:\\host\\temp', TMP: 'C:\\host\\tmp'
-    }
-    for (const [name, value] of Object.entries(hostPaths)) vi.stubEnv(name, value)
-    vi.stubEnv('ANTHROPIC_API_KEY', 'host-secret')
-    vi.stubEnv('ANTHROPIC_AUTH_TOKEN', 'host-secret')
-    vi.stubEnv('ANTHROPIC_BASE_URL', 'https://example.test')
-    vi.stubEnv('CLAUDECODE', '1')
-    vi.stubEnv('ELECTRON_RUN_AS_NODE', '1')
-    await f.manager.start({ provider: 'claude' })
-    const [, args, cwd, env] = f.spawnProcess.mock.calls[0]
-    expect(args).toEqual(['auth', 'login', '--claudeai'])
-    expect(env).toMatchObject({
-      ...hostPaths, CLAUDE_CONFIG_DIR: cwd, DISABLE_AUTOUPDATER: '1',
-      BROWSER: '__USAGE_DASHBOARD_NO_BROWSER__'
-    })
-    expect(Object.keys(env).some(name => /^ANTHROPIC_/i.test(name))).toBe(false)
-    expect(env.CLAUDECODE).toBeUndefined()
-    expect(env.ELECTRON_RUN_AS_NODE).toBeUndefined()
-    const url = `https://${host}/oauth/authorize`
-    f.child[stream].write(`\x1b[32m${url}?login_hint=hidden%40example.test\x1b[0m\n`)
-    expect(f.manager.getState().authorizationUrl).toBeNull()
-    f.child[stream].write(`\x1b[?25lOpen \x1b[1;32m${url}\x1b[0m\x1b[?25h\n`)
-    expect(f.manager.getState().authorizationUrl).toBe(url)
-    await writeFile(join(cwd, '.credentials.json'), valid ? '{"claudeAiOauth":{"refreshToken":"mock"}}' : '{}')
-    f.child.emit('close', 0)
-    await vi.waitFor(() => expect(f.manager.getState().phase).toBe(valid ? 'succeeded' : 'failed'))
-    expect(f.openExternal).not.toHaveBeenCalled()
-    if (!valid) await expect(lstat(cwd)).rejects.toMatchObject({ code: 'ENOENT' })
-  })
-
   it('refuses a redirected profiles directory without spawning a child', async () => {
     const f = await fixture()
     const external = join(f.root, 'external')
     await mkdir(external)
     await symlink(external, join(f.userData, 'profiles'), 'junction')
-    expect((await f.manager.start({ provider: 'claude' })).phase).toBe('failed')
+    expect((await f.manager.start({ provider: 'codex' })).phase).toBe('failed')
     expect(f.spawnProcess).not.toHaveBeenCalled()
   })
 
@@ -175,7 +141,7 @@ describe('mock account login', () => {
     expect((await noAgy.manager.start({ provider: 'antigravity' })).message)
       .toBe('未检测到 Antigravity CLI（agy），请先安装 Antigravity CLI 后再登录。')
     const f = await fixture()
-    await f.manager.start({ provider: 'claude' })
+    await f.manager.start({ provider: 'codex' })
     f.child.emit('error', new Error('private-token user@example.test'))
     await vi.waitFor(() => expect(f.manager.getState().phase).toBe('failed'))
     expect(JSON.stringify(f.onUpdate.mock.calls)).not.toMatch(/private-token|example\.test/)
@@ -185,7 +151,7 @@ describe('mock account login', () => {
     let complete!: () => void
     const terminated = new Promise<void>(resolve => { complete = resolve })
     const f = await fixture({ terminateProcess: () => terminated })
-    await f.manager.start({ provider: 'claude' })
+    await f.manager.start({ provider: 'codex' })
     const [, , cwd] = f.spawnProcess.mock.calls[0]
     const stopped = f.manager.stop()
     expect((await lstat(cwd)).isDirectory()).toBe(true)
@@ -197,7 +163,7 @@ describe('mock account login', () => {
 
   it('timing out terminates the mock child before reporting failure', async () => {
     const f = await fixture({ timeoutMs: 200 })
-    await f.manager.start({ provider: 'claude' })
+    await f.manager.start({ provider: 'codex' })
     const [, , cwd] = f.spawnProcess.mock.calls[0]
     await vi.waitFor(() => expect(f.manager.getState()).toMatchObject({ phase: 'failed', message: '登录已超时，请重试。' }))
     expect(f.terminateProcess).toHaveBeenCalledOnce()

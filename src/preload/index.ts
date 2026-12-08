@@ -1,7 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import { usageChannels } from '../shared/ipc'
 import type { UsageApi } from '../shared/ipc'
-import type { AccountLoginState, LimitsReport } from '../shared/limitsTypes'
+import type { AccountLoginState, ClaudeStatusLineStatus, LimitsRefreshOptions, LimitsReport } from '../shared/limitsTypes'
 import type { UpdateState } from '../shared/updateTypes'
 import type { UiPreferences, AppPreferencesPatch, AppPreferencesSnapshot } from '../shared/types'
 import type { AutomationSnapshot } from '../shared/automationTypes'
@@ -22,7 +22,7 @@ const usageApi: UsageApi = {
   getPricePresets: () => ipcRenderer.invoke(usageChannels.pricePresets),
   savePricingSettings: (settings) => ipcRenderer.invoke(usageChannels.savePricing, settings),
   getLimits: () => ipcRenderer.invoke(usageChannels.limits),
-  refreshLimits: () => ipcRenderer.invoke(usageChannels.refreshLimits),
+  refreshLimits: (options?: LimitsRefreshOptions) => ipcRenderer.invoke(usageChannels.refreshLimits, options),
   consumeResetCredit: accountId => ipcRenderer.invoke(usageChannels.consumeResetCredit, accountId),
   getAccounts: () => ipcRenderer.invoke(usageChannels.accounts),
   addManualAccount: input => ipcRenderer.invoke(usageChannels.addAccount, input),
@@ -46,6 +46,10 @@ const usageApi: UsageApi = {
     ipcRenderer.on(usageChannels.accountLoginUpdated, handler)
     return () => ipcRenderer.removeListener(usageChannels.accountLoginUpdated, handler)
   },
+  pickAccountDirectory: () => ipcRenderer.invoke(usageChannels.pickAccountDirectory),
+  getClaudeStatusLineStatus: accountId => ipcRenderer.invoke(usageChannels.claudeStatusLineStatus, accountId),
+  enableClaudeStatusLine: accountId => ipcRenderer.invoke(usageChannels.enableClaudeStatusLine, accountId),
+  disableClaudeStatusLine: accountId => ipcRenderer.invoke(usageChannels.disableClaudeStatusLine, accountId),
   onUpdateStateChanged(listener) {
     const handler = (_event: unknown, state: UpdateState) => listener(state)
     ipcRenderer.on(usageChannels.updateStateChanged, handler)

@@ -3,7 +3,7 @@ import {
   useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore,
   type FormEvent, type KeyboardEvent, type Ref
 } from 'react'
-import { accountProviderOrder as providers, type AccountLoginState, type AccountView } from '../../shared/limitsTypes'
+import { accountProviderOrder as providers, type AccountLoginState, type AccountView, type ClaudeStatusLineStatus } from '../../shared/limitsTypes'
 import type { UsageProviderKind } from '../../shared/types'
 import { createAccountLoginSession, loginFailureMessage, loginInProgress, missingCliMessages } from '../accountLoginSession'
 import { agyCliInstallUrl } from '../limitsPresentation'
@@ -183,6 +183,15 @@ export function AccountsPanel({ onChanged, guardRef, onLockedChange }: {
         </div>
         {showAdd && (
           <AddAccountForm busy={busy} onCancel={() => void closeAdd()} login={login} snapshot={loginSnapshot}
+            addDirectory={async (provider) => {
+              if (await mutate(
+                () => window.usageApi.addManualAccount({ provider, mode: 'directory' }),
+                '无法添加账号，请重新选择本地配置目录。'
+              )) {
+                setAdding(false)
+                setFocusTarget({})
+              }
+            }}
             addKey={async (apiKey) => {
               if (await mutate(
                 () => window.usageApi.addManualAccount({ provider: 'opencode', mode: 'apiKey', apiKey }),
@@ -266,6 +275,62 @@ export function SwitchAccountConfirmation({ account, busy, error, onCancel, onCo
   )
 }
 
+/**
+ * One-click Claude StatusLine binding for a config directory. Hidden until the main process
+ * reports a state; a failed enable/disable shows as the button's title.
+ */
+function ClaudeStatusLineControl({ accountId, displayName, busy }: {
+  accountId: string
+  displayName: string
+  busy: boolean
+}) {
+  const [status, setStatus] = useState<ClaudeStatusLineStatus | null>(null)
+  const [working, setWorking] = useState(false)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    let active = true
+    void (async () => {
+      try {
+        const next = await window.usageApi.getClaudeStatusLineStatus(accountId)
+        if (active) setStatus(next)
+      } catch { /* leave the action hidden while the status is unavailable */ }
+    })()
+    return () => { active = false }
+  }, [accountId])
+
+  if (!status) return null
+  const active = status.state === 'active'
+  const title = error || (active
+    ? '还原接入前的 Claude statusLine 配置'
+    : status.state === 'overridden'
+      ? '你已自定义 statusLine，重新接入会把当前命令作为上游原样透传'
+      : '接入 Claude Code StatusLine，只读同步额度并保留原有 HUD')
+
+  async function toggle() {
+    if (working) return
+    setWorking(true)
+    setError('')
+    try {
+      setStatus(active
+        ? await window.usageApi.disableClaudeStatusLine(accountId)
+        : await window.usageApi.enableClaudeStatusLine(accountId))
+    } catch {
+      setError('无法更新 StatusLine 监听，请稍后重试。')
+    } finally {
+      setWorking(false)
+    }
+  }
+
+  return (
+    <button className="action-button" type="button" disabled={busy || working} title={title}
+      aria-label={`${active ? '还原' : '开启'} ${displayName} 的 StatusLine 监听`}
+      onClick={() => void toggle()}>
+      {working ? '处理中…' : active ? '还原配置' : '开启监听'}
+    </button>
+  )
+}
+
 export function AccountRow({ account, busy, removing, setRemoving, onSwitch, switchBlocked = false, onToggle, onRemove }: {
   account: AccountView
   busy: boolean
@@ -297,6 +362,9 @@ export function AccountRow({ account, busy, removing, setRemoving, onSwitch, swi
           </div>
         </div>
         <div className="account-actions">
+          {account.provider === 'claude' && (
+            <ClaudeStatusLineControl accountId={account.id} displayName={account.displayName} busy={busy} />
+          )}
           {switchable && <button className="action-button account-switch" type="button" disabled={busy || switchBlocked}
             aria-haspopup="dialog" aria-label={`设为当前：${account.displayName}`} onClick={onSwitch}>设为当前</button>}
           <label className="account-toggle">
@@ -464,12 +532,13 @@ function ProviderSelect({ value, disabled, onChange }: {
   )
 }
 
-function AddAccountForm({ busy, onCancel, login, snapshot, addKey }: {
+function AddAccountForm({ busy, onCancel, login, snapshot, addKey, addDirectory }: {
   busy: boolean
   onCancel: () => void
   login: LoginSession
   snapshot: ReturnType<LoginSession['getSnapshot']>
   addKey: (apiKey: string) => Promise<void>
+  addDirectory: (provider: UsageProviderKind) => Promise<void>
 }) {
   const { state, cancelling, submitting, error } = snapshot
   const active = loginInProgress(state)
@@ -513,7 +582,10 @@ function AddAccountForm({ busy, onCancel, login, snapshot, addKey }: {
     }
     if (active || state.phase === 'succeeded') return
     setLinkError('')
-    if (provider === 'opencode') {
+    if (provider === 'claude') {
+      // The main process opens the directory picker itself, so cancel stays a no-op.
+      void addDirectory('claude')
+    } else if (provider === 'opencode') {
       const input = keyField.current
       const apiKey = input?.value.trim()
       if (input && apiKey) {
@@ -543,6 +615,9 @@ function AddAccountForm({ busy, onCancel, login, snapshot, addKey }: {
         setLinkError('')
         login.clearFeedback()
       }} />
+      {provider === 'claude' && <p className="text-subtle">
+        选择本机 Claude 配置目录（通常为 ~/.claude）。额度由 Claude Code 的 StatusLine 只读同步，不会联网请求，也不再提供浏览器登录。
+      </p>}
       {provider === 'opencode' && <label>Go API Key
         <input ref={keyField} className="price-field" type="password" autoComplete="off"
           spellCheck={false} maxLength={8192} required disabled={busy} />
@@ -584,7 +659,7 @@ function AddAccountForm({ busy, onCancel, login, snapshot, addKey }: {
         {!waitingBrowser && <button className="action-button primary-action" type="submit"
           disabled={busy || cancelling || verifying || state.phase === 'starting' || state.phase === 'succeeded'}>
           {verifying ? '正在保存凭证…' : state.phase === 'starting' ? '正在启动登录…' : waitingCode ? '完成登录'
-            : busy ? '正在处理…' : provider === 'opencode' ? '添加账号' : '浏览器登录'}
+            : busy ? '正在处理…' : provider === 'opencode' ? '添加账号' : provider === 'claude' ? '选择配置目录…' : '浏览器登录'}
         </button>}
       </div>
     </form>

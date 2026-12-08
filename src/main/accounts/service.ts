@@ -7,18 +7,19 @@ import { readConfig, updateConfig, type AppConfig } from '../configStore'
 import { hasOpenCodeDbCredential } from '../limits/probes/opencode'
 import { discoverAccounts, pathKey, providerNames } from './discovery'
 import { createIdentityStore, credentialEmail, field, identityKey, normalizeEmail } from './identities'
-import { cliToken } from '../limits/probes/agyRenewal'
+import { cliToken } from './antigravityToken'
 import { credentialCandidates } from '../limits/probes/cli'
 import { assertSwitchPath } from './switchAccount'
 
 interface AccountServiceOptions {
   userData: string
   pickDirectory: () => Promise<string | undefined>
-  pickCredential: () => Promise<string | undefined>
   encrypt: (text: string) => Buffer | Promise<Buffer>
   decrypt: (value: Buffer) => string | Promise<string>
   discover?: typeof discoverAccounts
   readAntigravityCredential?: () => Promise<{ blob: Buffer } | undefined>
+  /** True when a Claude StatusLine snapshot already exists for this config directory. */
+  hasClaudeStatusLineSnapshot?: (dataDir: string) => Promise<boolean>
   onAccountRemoved?: (account: AccountConfig) => Promise<void> | void
 }
 
@@ -37,8 +38,8 @@ async function readSmallFile(path: string): Promise<Buffer> {
 }
 
 export function createAccountService({
-  userData, pickDirectory, pickCredential, encrypt, decrypt, discover = discoverAccounts, onAccountRemoved,
-  readAntigravityCredential
+  userData, pickDirectory, encrypt, decrypt, discover = discoverAccounts, onAccountRemoved,
+  readAntigravityCredential, hasClaudeStatusLineSnapshot
 }: AccountServiceOptions) {
   const credentialRoot = join(userData, 'accounts')
   const profileRoot = join(userData, 'profiles')
@@ -92,6 +93,12 @@ export function createAccountService({
         const oauth = field(credential, 'claudeAiOauth')
         if (isNonempty(field(oauth, 'accessToken')) || isNonempty(field(oauth, 'refreshToken'))) return true
       } else if (isNonempty(field(field(credential, 'opencode-go'), 'key'))) return true
+    }
+    if (provider === 'claude' && account.dataDir) {
+      // A native Claude Code install may have no stored OAuth snapshot yet, but its settings.json
+      // or an already captured StatusLine snapshot still proves the local directory is in use.
+      if ((await stat(join(account.dataDir, 'settings.json')).catch(() => undefined))?.isFile()) return true
+      if (await hasClaudeStatusLineSnapshot?.(account.dataDir)) return true
     }
     return false
   }
@@ -220,6 +227,79 @@ export function createAccountService({
     try { return JSON.parse(payload) as unknown } catch { return payload }
   }
 
+  function withinCredentialRoot(file: string): boolean {
+    const rel = relative(resolve(credentialRoot), resolve(file))
+    return Boolean(rel && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+  }
+
+  /** Canonical JSON text: key order and whitespace independent, so CAS compares semantics. */
+  function canonicalJson(value: unknown): string {
+    if (value === null || typeof value !== 'object') return JSON.stringify(value)
+    if (Array.isArray(value)) return `[${value.map(item => canonicalJson(item)).join(',')}]`
+    return `{${Object.entries(value as Record<string, unknown>)
+      .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
+      .map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(',')}}`
+  }
+
+  function parseJsonText(raw: string): unknown | undefined {
+    try { return JSON.parse(raw.replace(/^\uFEFF/, '').trim()) as unknown } catch { return undefined }
+  }
+
+  /** Extracts a stable account identifier so a credential never lands in a sibling slot. */
+  function credentialAccountId(raw: string): string | undefined {
+    const value = parseJsonText(raw)
+    if (value === undefined) return
+    const tokens = field(value, 'tokens')
+    const id = field(tokens, 'account_id') ?? field(tokens, 'chatgpt_account_id')
+    if (isNonempty(id)) return `account:${id}`
+    const email = credentialEmail('codex', value)
+    return email ? `email:${email}` : undefined
+  }
+
+  const updateQueues = new Map<string, Promise<unknown>>()
+
+  /**
+   * Compare-and-swap write-back for a managed credential (SPEC 018 §2.1.1). The disk content is
+   * compared semantically against `expectedRaw` (the CLI re-serializes JSON), so an external
+   * writer — account switch or external Codex client — always wins and the write is silently skipped.
+   */
+  async function updateCredential(filePath: string, expectedRaw: string, nextRaw: string): Promise<boolean> {
+    await assertSwitchPath(filePath)
+    const next = parseJsonText(nextRaw)
+    const nextTokens = field(next, 'tokens')
+    if (!isNonempty(field(nextTokens, 'access_token')) && !isNonempty(field(nextTokens, 'refresh_token'))) {
+      return false
+    }
+    const expectedId = credentialAccountId(expectedRaw)
+    const nextId = credentialAccountId(nextRaw)
+    if (expectedId && nextId && expectedId !== nextId) return false
+    const key = pathKey(resolve(filePath))
+    const previous = updateQueues.get(key) ?? Promise.resolve()
+    const job = previous.catch(() => undefined).then(async (): Promise<boolean> => {
+      const stored = withinCredentialRoot(filePath)
+      const bytes = await readSmallFile(filePath)
+      const currentRaw = (stored ? await decrypt(bytes) : bytes.toString('utf8')).replace(/^\uFEFF/, '').trim()
+      const current = parseJsonText(currentRaw)
+      const expected = parseJsonText(expectedRaw)
+      const matches = current !== undefined && expected !== undefined
+        ? canonicalJson(current) === canonicalJson(expected)
+        : currentRaw === expectedRaw
+      if (!matches) return false
+      const tmp = `${filePath}.${randomUUID()}.tmp`
+      try {
+        await writeFile(tmp, stored ? await encrypt(nextRaw) : nextRaw, { flag: 'wx', mode: 0o600 })
+        await rename(tmp, filePath)
+      } finally {
+        await rm(tmp, { force: true }).catch(() => undefined)
+      }
+      return true
+    })
+    updateQueues.set(key, job)
+    try { return await job } finally {
+      if (updateQueues.get(key) === job) updateQueues.delete(key)
+    }
+  }
+
   async function snapshotCurrentCredential(provider: 'codex' | 'antigravity', text: string): Promise<void> {
     if (Buffer.byteLength(text) > MAX_CREDENTIAL_BYTES) throw new Error('无法保存当前账号凭证。')
     let value: unknown
@@ -276,6 +356,7 @@ export function createAccountService({
     list,
     listInternal,
     readCredential,
+    updateCredential,
     snapshotCurrentCredential,
     async recordIdentity(account: DiscoveredAccount, email?: string): Promise<void> {
       const binding = accountKeys.get(account)
@@ -300,14 +381,6 @@ export function createAccountService({
           if (!picked) return null
           account.dataDir = await realpath(picked)
           if (!(await stat(account.dataDir)).isDirectory()) throw new Error('Invalid account directory')
-        } else if (input.mode === 'credential') {
-          const picked = await pickCredential()
-          if (!picked) return null
-          const name = basename(picked).toLowerCase()
-          if (!antigravityCredential(name)) throw new Error('Unsupported Antigravity credential')
-          const text = (await readSmallFile(picked)).toString('utf8').replace(/^\uFEFF/, '').trim()
-          if (!text) throw new Error('Empty credential')
-          account.credentialPath = await writeEncrypted(account.id, name, text)
         } else {
           account.credentialPath = await writeEncrypted(account.id, 'opencode-go-key', input.apiKey!)
         }
@@ -327,7 +400,7 @@ export function createAccountService({
       const { id, provider, dataDir } = account
       if (!manualId.test(id)) throw new Error('Invalid manual account')
       let profileDir: string | undefined
-      if (provider === 'codex' || provider === 'claude') {
+      if (provider === 'codex') {
         profileDir = resolve(profileRoot, id)
         if (!dataDir || credential || pathKey(resolve(dataDir)) !== pathKey(profileDir)) {
           throw new Error('Invalid account directory')

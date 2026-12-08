@@ -44,7 +44,7 @@ const SAFE_FAILURE_SUMMARIES: Record<string, string> = {
   rate_limited: '请求受限，请稍后重试'
 }
 
-const WAKEUP_PROVIDERS = ['antigravity', 'codex', 'claude'] as const
+const WAKEUP_PROVIDERS = ['antigravity', 'codex'] as const
 type WakeupProvider = typeof WAKEUP_PROVIDERS[number]
 
 export interface AutomationAccount {
@@ -71,8 +71,8 @@ export interface AutomationServiceOptions {
   stateFile?: string
   getSettings: () => AutomationSettings | Promise<AutomationSettings>
   getReport?: () => LimitsReport | undefined
-  /** `limits.refreshForAutomation()`: waits any in-flight refresh, then starts a fresh one. */
-  refresh: () => Promise<LimitsReport>
+  /** `limits.refreshForAutomation(includeAccountIds?)`: waits any in-flight refresh, then starts a fresh one. */
+  refresh: (includeAccountIds?: string[]) => Promise<LimitsReport>
   /** `limits.exclusiveAutomation()`: waits switches/manual redemptions without blocking refresh. */
   exclusive?: <T>(operation: () => Promise<T>) => Promise<T>
   /** `limits.consumeResetCredit(accountId, expectedCreditId)`. */
@@ -104,7 +104,7 @@ export interface AutomationService {
 
 const DEFAULT_SETTINGS: AutomationSettings = {
   resetWakeup: {
-    providers: { antigravity: false, codex: false, claude: false },
+    providers: { antigravity: false, codex: false },
     excludedAccountIds: []
   },
   codexAutoRedeem: { enabled: false, leadMinutes: 180, excludedAccountIds: [] }
@@ -125,8 +125,7 @@ const cloneSettings = (settings: AutomationSettings): AutomationSettings => ({
   resetWakeup: {
     providers: {
       antigravity: settings.resetWakeup.providers.antigravity === true,
-      codex: settings.resetWakeup.providers.codex === true,
-      claude: settings.resetWakeup.providers.claude === true
+      codex: settings.resetWakeup.providers.codex === true
     },
     excludedAccountIds: [...settings.resetWakeup.excludedAccountIds]
   },
@@ -311,6 +310,7 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
 
   function wakeupEnabled(account: LimitAccountReading): boolean {
     if (!isWakeupProvider(account.provider)) return false
+    // Inactive Antigravity accounts participate again: their wakeup runs in an isolated sandbox.
     return settings.resetWakeup.providers[account.provider] === true
       && !excluded(settings.resetWakeup.excludedAccountIds, account)
   }
@@ -491,7 +491,7 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
 
   function scheduleResetRefresh(report: LimitsReport, nowMs: number): void {
     clearTimer('reset-refresh')
-    let earliest = Number.POSITIVE_INFINITY
+    const pending: { accountId: string; target: number }[] = []
     for (const account of report.accounts) {
       if (account.stale || !wakeupEnabled(account)) continue
       for (const window of account.windows) {
@@ -502,13 +502,18 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
         // Keep the supplemental check when a periodic report lands inside [resetsAt, resetsAt+15s]
         // and the window still shows usage; do not let the re-arm drop it.
         if (target <= nowMs) continue
-        earliest = Math.min(earliest, target)
+        pending.push({ accountId: account.id, target })
       }
     }
-    if (!Number.isFinite(earliest)) return
+    if (!pending.length) return
+    const earliest = Math.min(...pending.map(entry => entry.target))
+    // Targeted recheck: only the accounts due at the earliest boundary (an inactive Antigravity
+    // account must be probed at its own boundary); later windows keep their own batch.
+    const dueAccountIds = [...new Set(pending.filter(entry => entry.target <= earliest + 1000)
+      .map(entry => entry.accountId))]
     armTimer('reset-refresh', earliest, async () => {
       try {
-        const reportAfter = await options.refresh()
+        const reportAfter = await options.refresh(dueAccountIds)
         observe(reportAfter)
       } catch { /* the regular polling interval still retries. */ }
     })
@@ -577,7 +582,8 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
 
       if (mode === 'retry') {
         // A delayed retry must re-probe instead of trusting the report that scheduled it.
-        try { await refreshForDecision() } catch {
+        const knownId = liveAccounts.get(accountKey)?.id
+        try { await refreshForDecision(knownId ? [knownId] : undefined) } catch {
           retryEpisodes.delete(key)
           clearTimer(`wakeup-retry:${key}`)
           return
@@ -664,7 +670,7 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
         try {
           await Promise.race([delay(WAKEUP_REFRESH_DELAY), stoppedSignal])
           if (stopped) return
-          observe(await options.refresh())
+          observe(await options.refresh([launch.id]))
         } catch { /* the next regular poll re-evaluates the window. */ }
         return
       }
@@ -829,8 +835,8 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
     await remindCredit(key)
   }
 
-  async function refreshForDecision(): Promise<LimitsReport> {
-    const report = await options.refresh()
+  async function refreshForDecision(includeAccountIds?: string[]): Promise<LimitsReport> {
+    const report = await options.refresh(includeAccountIds)
     observe(report)
     return report
   }

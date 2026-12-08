@@ -7,7 +7,7 @@ import { poolUsageLimits, type PooledLimitAccount, type PooledLimitWindow } from
 import {
   formatLimitPercent, limitDateTime, limitIssueGuidance, limitTimeLeft,
   resetBadgeDuration, resetCreditText, resetDetailTime, visibleLimitIssues,
-  type LimitIssueReason
+  type LimitIssueAction, type LimitIssueReason
 } from '../limitsPresentation'
 import { providerInfo } from '../usagePresentation'
 import { accountSwitchErrorMessage, SwitchAccountConfirmation } from './AccountsDialog'
@@ -533,6 +533,41 @@ function LimitAccountPill({ account, provider, issue, refreshing, interaction, o
   )
 }
 
+/** Hookful wrapper for the StatusLine enable/disable action on a Claude issue card. */
+function StatusLineActions({ issue, action, refreshing, onRefresh }: {
+  issue: LimitAccountIssue
+  action: LimitIssueAction
+  refreshing: boolean
+  onRefresh: () => void
+}) {
+  const [statusLine, setStatusLine] = useState<{ busy: boolean; error: string }>({ busy: false, error: '' })
+
+  async function runStatusLineAction() {
+    if (statusLine.busy) return
+    setStatusLine({ busy: true, error: '' })
+    try {
+      if (action === 'enableStatusLine') await window.usageApi.enableClaudeStatusLine(issue.id)
+      else await window.usageApi.disableClaudeStatusLine(issue.id)
+    } catch {
+      setStatusLine({ busy: false, error: '无法更新 StatusLine 监听，请稍后重试。' })
+      return
+    }
+    setStatusLine({ busy: false, error: '' })
+    onRefresh()
+  }
+
+  return (
+    <>
+      <button type="button" className="limit-reset-action"
+        disabled={statusLine.busy || refreshing} aria-busy={statusLine.busy}
+        onClick={() => void runStatusLineAction()}>
+        {statusLine.busy ? '处理中…' : action === 'enableStatusLine' ? '启用监听' : '关闭监听'}
+      </button>
+      {statusLine.error && <p className="limit-issue-guidance" role="alert">{statusLine.error}</p>}
+    </>
+  )
+}
+
 export function LimitIssueGuide({ id, issue, account, refreshing, onRefresh, onOpenAccounts }: {
   id: string
   issue: LimitAccountIssue
@@ -563,13 +598,16 @@ export function LimitIssueGuide({ id, issue, account, refreshing, onRefresh, onO
         </button>
       )}
       <div className="limit-detail-group limit-issue-actions">
+        {guidance.action && <StatusLineActions issue={issue} action={guidance.action} refreshing={refreshing}
+          onRefresh={onRefresh} />}
         {guidance.accountManagement && <button type="button" className="limit-reset-action" onClick={onOpenAccounts}>账号管理</button>}
-        <button type="button" className="limit-reset-action" aria-disabled={refreshing} aria-busy={refreshing}
+        {guidance.action !== 'disableStatusLine' && <button type="button" className="limit-reset-action"
+          aria-disabled={refreshing} aria-busy={refreshing}
           onClick={() => { if (!refreshing) onRefresh() }}>
           {refreshing
             ? <><LoaderCircle size={13} className="motion-safe:animate-spin" aria-hidden="true" />重试中…</>
             : '重试'}
-        </button>
+        </button>}
       </div>
     </>
   )

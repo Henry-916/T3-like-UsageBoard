@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events'
 import { readFileSync } from 'node:fs'
-import { mkdir, mkdtemp, rm, stat, symlink } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -9,8 +9,6 @@ import { spawn } from 'node:child_process'
 import {
   createWakeupExecutor, type WakeupExecutorDeps, type WakeupProvider, type WakeupRequest
 } from '../src/main/automation/wakeup'
-import type { CachedAntigravityToken } from '../src/main/limits/antigravityTokenCache'
-import type { CliRenewParams } from '../src/main/limits/probes/agyRenewal'
 import type { DiscoveredAccount } from '../src/shared/types'
 
 vi.mock('node:child_process', () => ({ spawn: vi.fn() }))
@@ -78,7 +76,7 @@ function fakeChild(): FakeChild {
   return child
 }
 
-function account(provider: WakeupProvider, paths: string[]): DiscoveredAccount {
+function account(provider: WakeupProvider, paths: string[], current?: boolean): DiscoveredAccount {
   return {
     id: `${provider}-fixture`,
     provider,
@@ -86,12 +84,14 @@ function account(provider: WakeupProvider, paths: string[]): DiscoveredAccount {
     dataDir: join(tmpdir(), 'wakeup-fixture-data'),
     credentialPaths: paths,
     origin: 'native',
-    enabled: true
+    enabled: true,
+    ...(current === undefined ? {} : { current })
   }
 }
 
-function request(provider: WakeupProvider, paths: string[], windowId?: string): WakeupRequest {
-  return { provider, account: account(provider, paths), ...(windowId ? { windowId } : {}) }
+function request(provider: WakeupProvider, paths: string[], windowId?: string, current?: boolean): WakeupRequest {
+  const active = current ?? (provider === 'antigravity' ? true : undefined)
+  return { provider, account: account(provider, paths, active), ...(windowId ? { windowId } : {}) }
 }
 
 function sandboxRoot(call: SpawnCall): string {
@@ -107,10 +107,12 @@ describe('createWakeupExecutor', () => {
   const fakeHome = join(tmpdir(), 'wakeup-fixture-home')
   const bin = join(tmpdir(), 'wakeup-fixture-bin')
 
-  beforeEach(() => {
+  beforeEach(async () => {
     calls = []
     credentials = new Map()
     behavior = (_call, child) => child.finish(0)
+    // `readCodexOAuthSource` refuses a candidate whose directory is not a safe real directory.
+    await mkdir(join(tmpdir(), 'wakeup-fixture-credentials'), { recursive: true })
     spawnMock.mockReset()
     spawnMock.mockImplementation(((executable: string, args: readonly string[], options: SpawnCall['options']) => {
       const call: SpawnCall = { executable, args: [...args], options }
@@ -157,18 +159,15 @@ describe('createWakeupExecutor', () => {
       tempRoot: tmpdir(),
       resolveCli: vi.fn(async command => join(bin, `${command}.exe`)),
       resolveAgyCli: vi.fn(async () => join(bin, 'agy.exe')),
-      renewAgyToken: vi.fn(async () => ({ kind: 'failed' as const })),
       terminate: vi.fn(async () => undefined),
       modelCache: new Map(),
       ...overrides
     }
   }
 
-  it.each(['codex', 'claude'] as const)('runs %s in an isolated sandbox and removes all secrets', async provider => {
-    const credentialPath = join(tmpdir(), 'wakeup-fixture-credentials', `${provider}.json`)
-    const credential = provider === 'codex'
-      ? { tokens: { access_token: 'fixture-access', refresh_token: 'fixture-refresh' } }
-      : { claudeAiOauth: { accessToken: 'fixture-access', refreshToken: 'fixture-refresh' } }
+  it('runs codex in the shared isolated sandbox and removes all secrets', async () => {
+    const credentialPath = join(tmpdir(), 'wakeup-fixture-credentials', 'codex.json')
+    const credential = { tokens: { access_token: 'fixture-access', refresh_token: 'fixture-refresh' } }
     credentials.set(credentialPath, credential)
     let createdRoot = ''
 
@@ -181,38 +180,60 @@ describe('createWakeupExecutor', () => {
       child.finish(0)
     }
 
-    const result = await createWakeupExecutor(deps())(request(provider, [credentialPath]))
+    const result = await createWakeupExecutor(deps())(request('codex', [credentialPath]))
     expect(result).toEqual({ ok: true })
     expect(calls).toHaveLength(1)
     const call = calls[0]
-    expect(call.executable).toBe(join(bin, `${provider}.exe`))
-    if (provider === 'codex') {
-      expect(call.options.env.CODEX_HOME).toBe(call.root)
-      expect(call.config).toBe('cli_auth_credentials_store = "file"\n')
-      expect(call.args).toEqual([
-        'exec', '--ephemeral', '--skip-git-repo-check', '-s', 'read-only',
-        '-c', 'model_reasoning_effort="low"', 'hi'
-      ])
-    } else {
-      expect(call.options.env.CLAUDE_CONFIG_DIR).toBe(call.root)
-      expect(call.args).toEqual([
-        '-p', 'hi', '--no-session-persistence', '--tools', '', '--max-turns', '1',
-        '--strict-mcp-config', '--setting-sources', '', '--settings', '{"disableAllHooks":true}',
-        '--model', 'haiku'
-      ])
-      expect(call.options.env.DISABLE_AUTOUPDATER).toBe('1')
-      expect(call.options.env.ENABLE_CLAUDEAI_MCP_SERVERS).toBe('false')
-    }
+    expect(call.executable).toBe(join(bin, 'codex.exe'))
+    expect(call.options.env.CODEX_HOME).toBe(call.root)
+    expect(call.config).toBe('cli_auth_credentials_store = "file"\n')
+    expect(call.args).toEqual([
+      'exec', '--ephemeral', '--skip-git-repo-check', '-s', 'read-only',
+      '-c', 'model_reasoning_effort="low"', 'hi'
+    ])
     expect(call.options.env.HOME).toBe(call.root)
     expect(call.options.env.USERPROFILE).toBe(call.root)
     expect(call.options.env.TEMP).toBe(call.root)
     for (const key of AUTH_KEYS) expect(call.options.env[key]).toBeUndefined()
     expect(call.options.cwd).not.toContain('.t3')
-    expect(createdRoot).toContain(`usage-wakeup-`)
+    expect(createdRoot).toContain('usage-codex-sandbox-')
     await expect(stat(createdRoot)).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
-  it('runs agy with a family model, isolated GEMINI_HOME, and one-shot flags', async () => {
+  it('writes a sandbox-refreshed codex auth.json back through the CAS hook', async () => {
+    const credentialPath = join(tmpdir(), 'wakeup-fixture-credentials', 'codex-rotate.json')
+    const credential = { tokens: { access_token: 'old-access', refresh_token: 'old-refresh' } }
+    credentials.set(credentialPath, credential)
+    const rotated = { tokens: {
+      access_token: 'new-access', refresh_token: 'new-refresh', last_refresh: '2030-01-01T00:00:00.000Z'
+    } }
+    const updateCredential = vi.fn(async () => true)
+    behavior = (call, child) => {
+      // The official CLI refreshes auth.json inside the sandbox before exiting.
+      void writeFile(join(call.root!, 'auth.json'), JSON.stringify(rotated)).then(() => child.finish(0))
+    }
+
+    const result = await createWakeupExecutor(deps({ updateCredential }))(
+      request('codex', [credentialPath])
+    )
+    expect(result).toEqual({ ok: true })
+    expect(updateCredential).toHaveBeenCalledWith(
+      credentialPath, JSON.stringify(credential), JSON.stringify(rotated)
+    )
+  })
+
+  it('does not write back a codex credential that the sandbox never rotated', async () => {
+    const credentialPath = join(tmpdir(), 'wakeup-fixture-credentials', 'codex-stable.json')
+    credentials.set(credentialPath, { tokens: { access_token: 'stable-access' } })
+    const updateCredential = vi.fn(async () => true)
+    const result = await createWakeupExecutor(deps({ updateCredential }))(
+      request('codex', [credentialPath])
+    )
+    expect(result).toEqual({ ok: true })
+    expect(updateCredential).not.toHaveBeenCalled()
+  })
+
+  it('runs native agy with a family model and inherits the host environment', async () => {
     const credentialPath = join(tmpdir(), 'wakeup-fixture-credentials', 'antigravity-oauth-token')
     credentials.set(credentialPath, {
       auth_method: 'oauth-personal',
@@ -233,28 +254,28 @@ describe('createWakeupExecutor', () => {
     const result = await createWakeupExecutor(deps())(request('antigravity', [credentialPath], 'gemini-argon-5h'))
     expect(result).toEqual({ ok: true })
     expect(calls.map(call => call.args[0])).toEqual(['models', '-p'])
+    for (const call of calls) {
+      expect(call.executable).toBe(join(bin, 'agy.exe'))
+      expect(call.options.shell).toBe(false)
+      expect(call.options.windowsHide).toBe(true)
+      expect(call.options.env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('1')
+      expect(call.options.env.GEMINI_HOME).toBeUndefined()
+      expect(call.options.env.AGY_ACP_FORCE_FILE_STORAGE).toBeUndefined()
+      expect(call.options.env.SSH_CONNECTION).toBeUndefined()
+      expect(call.credential).toBeUndefined()
+      expect(call.settings).toBeUndefined()
+      expect(call.options.env.GEMINI_API_KEY).toBeUndefined()
+      expect(call.options.env.GOOGLE_API_KEY).toBeUndefined()
+    }
     const models = calls[0]
-    expect(models.options.shell).toBe(false)
-    expect(models.options.windowsHide).toBe(true)
-    expect(models.options.env.GEMINI_HOME).toBe(models.root)
-    expect(models.options.env.AGY_ACP_FORCE_FILE_STORAGE).toBe('1')
-    expect(models.options.env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('1')
-    expect(models.options.env.SSH_CONNECTION).toBe('127.0.0.1 0 127.0.0.1 0')
-    expect(JSON.parse(models.credential!)).toMatchObject({
-      auth_method: 'oauth-personal',
-      id_token_email: 'fixture@example.com',
-      token: { access_token: 'fixture-access', refresh_token: 'fixture-refresh', expiry: FUTURE }
-    })
-    expect(JSON.parse(models.settings!)).toEqual({ auth: { type: 'oauth-personal' } })
     const wakeup = calls[1]
     expect(wakeup.args).toEqual([
       '-p', 'hi', '--model', 'gemini-4-argon', '--effort', 'low', '--disable-slash-commands',
       '--print-timeout', '30s'
     ])
     expect(wakeup.options.cwd).toBe(join(wakeup.root!, 'empty-cwd'))
-    expect(wakeup.options.env.HOME).toBe(wakeup.root)
-    for (const key of AUTH_KEYS) expect(wakeup.options.env[key]).toBeUndefined()
     await expect(stat(createdRoot)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(models.options.cwd).toBe(wakeup.options.cwd)
   })
 
   it.each([
@@ -277,76 +298,87 @@ describe('createWakeupExecutor', () => {
     expect(wakeup?.args[wakeup.args.indexOf('--model') + 1]).toBe(expected)
   })
 
-  it('refreshes an expired agy token once and caches the rotated credential', async () => {
+  it('refuses to wake an inactive account without a usable credential', async () => {
     const credentialPath = join(tmpdir(), 'wakeup-fixture-credentials', 'antigravity-oauth-token')
-    const stored = {
-      auth_method: 'oauth-business',
-      token: { access_token: 'expired-access', refresh_token: 'fixture-refresh', expiry: '2020-01-01T00:00:00.000Z' }
+    credentials.set(credentialPath, { auth_method: 'oauth-personal', foo: 'bar' })
+    const result = await createWakeupExecutor(deps())(
+      request('antigravity', [credentialPath], 'gemini-5h', false)
+    )
+    expect(result).toEqual({ ok: false, reason: 'credential_missing' })
+    expect(calls).toHaveLength(0)
+  })
+
+  it('runs an inactive Antigravity account in the isolated GEMINI_HOME sandbox and caches the rotation', async () => {
+    const credentialPath = join(tmpdir(), 'wakeup-fixture-credentials', 'antigravity-oauth-token')
+    const original = {
+      auth_method: 'oauth-personal',
+      token: { access_token: 'fixture-access', refresh_token: 'fixture-refresh', expiry: FUTURE }
     }
-    credentials.set(credentialPath, stored)
-    const renewAgyToken = vi.fn(async (_params: CliRenewParams) => ({
-      kind: 'ok' as const,
-      token: {
-        accessToken: 'renewed-access', refreshToken: 'rotated-refresh',
-        expiry: FUTURE, updatedAt: Date.parse('2029-01-01T00:00:00.000Z')
-      }
-    }))
+    credentials.set(credentialPath, original)
+    const rotated = {
+      ...original,
+      token: { ...original.token, access_token: 'rotated-access', expiry: '2030-06-01T00:00:00.000Z' }
+    }
     const tokenCache = {
       getEntry: vi.fn(async () => undefined),
       getValid: vi.fn(async () => undefined),
-      set: vi.fn(async (_key: string, _entry: CachedAntigravityToken) => undefined),
+      set: vi.fn(async () => undefined),
       invalidate: vi.fn(async () => undefined)
     }
+    let createdRoot = ''
     behavior = (call, child) => {
-      if (call.args[0] === 'models') child.print(MODELS)
-      if (call.args[0] === '-p') {
-        expect(JSON.parse(call.credential!)).toMatchObject({
-          auth_method: 'oauth-business',
-          token: { access_token: 'renewed-access', refresh_token: 'rotated-refresh', expiry: FUTURE }
-        })
+      if (call.args[0] === 'models') {
+        child.print(MODELS)
+        child.finish(0)
+        return
       }
-      child.finish(0)
+      createdRoot = call.root!
+      void writeFile(join(call.root!, 'antigravity-acp', 'antigravity-oauth-token'), JSON.stringify(rotated))
+        .then(() => child.finish(0))
     }
 
-    const result = await createWakeupExecutor(deps({ renewAgyToken, tokenCache }))(
-      request('antigravity', [credentialPath], 'gemini-5h')
+    const result = await createWakeupExecutor(deps({ tokenCache }))(
+      request('antigravity', [credentialPath], 'gemini-argon-5h', false)
     )
-    expect(result).toEqual({ ok: true })
-    expect(renewAgyToken).toHaveBeenCalledOnce()
-    expect(renewAgyToken.mock.calls[0][0]).toMatchObject({
-      executable: join(bin, 'agy.exe'),
-      stored,
-      authMethod: 'oauth-business',
-      refreshToken: 'fixture-refresh'
-    })
-    expect(tokenCache.set).toHaveBeenCalledOnce()
-    expect(tokenCache.set.mock.calls[0][1]).toMatchObject({ accessToken: 'renewed-access' })
-    // Renewal was fully mocked; only the isolated listing and wakeup commands were spawned.
-    expect(calls).toHaveLength(2)
-    expect(calls.every(call => call.executable === join(bin, 'agy.exe'))).toBe(true)
-  })
 
-  it('returns expired without spawning when the agy refresh fails', async () => {
-    const credentialPath = join(tmpdir(), 'wakeup-fixture-credentials', 'antigravity-oauth-token')
-    credentials.set(credentialPath, {
-      token: { access_token: 'expired-access', refresh_token: 'fixture-refresh', expiry: '2020-01-01T00:00:00.000Z' }
-    })
-    const result = await createWakeupExecutor(deps())(request('antigravity', [credentialPath], 'gemini-5h'))
-    expect(result).toEqual({ ok: false, reason: 'expired' })
-    expect(calls).toHaveLength(0)
+    expect(result).toEqual({ ok: true })
+    expect(calls.map(call => call.args[0])).toEqual(['models', '-p'])
+    for (const call of calls) {
+      expect(call.executable).toBe(join(bin, 'agy.exe'))
+      expect(call.options.env.GEMINI_HOME).toBe(call.root)
+      expect(call.options.env.AGY_ACP_FORCE_FILE_STORAGE).toBe('1')
+      expect(call.options.env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('1')
+      expect(call.options.env.SSH_CONNECTION).toBe('127.0.0.1 0 127.0.0.1 0')
+      expect(call.options.env.GEMINI_API_KEY).toBeUndefined()
+      expect(call.options.env.GOOGLE_API_KEY).toBeUndefined()
+      expect(call.settings).toBe(JSON.stringify({ auth: { type: 'oauth-personal' } }) + '\n')
+      expect(call.options.cwd).toBe(join(call.root!, 'empty-cwd'))
+      // No separate renewal command: the official CLI handles the refresh itself.
+      expect(call.args).not.toContain('acp')
+    }
+    expect(JSON.parse(calls[0].credential!)).toEqual(original)
+    const wakeup = calls[1]
+    expect(wakeup.args).toEqual([
+      '-p', 'hi', '--model', 'gemini-4-argon', '--effort', 'low', '--disable-slash-commands',
+      '--print-timeout', '30s'
+    ])
+    expect(tokenCache.getEntry).toHaveBeenCalledWith(expect.stringMatching(/^[a-f0-9]{64}$/))
+    expect(tokenCache.set).toHaveBeenCalledWith(expect.stringMatching(/^[a-f0-9]{64}$/), expect.objectContaining({
+      accessToken: 'rotated-access',
+      refreshToken: 'fixture-refresh',
+      expiry: '2030-06-01T00:00:00.000Z'
+    }))
+    await expect(stat(createdRoot)).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
   it.each([
     ['codex', 'codex'],
-    ['claude', 'claude'],
     ['antigravity', 'agy']
   ] as const)('reports cli_missing for %s without touching the credential/process', async (provider, command) => {
     const credentialPath = join(tmpdir(), 'wakeup-fixture-credentials', `${provider}.json`)
     credentials.set(credentialPath, provider === 'codex'
       ? { tokens: { access_token: 'fixture' } }
-      : provider === 'claude'
-        ? { claudeAiOauth: { accessToken: 'fixture' } }
-        : { token: { access_token: 'fixture', expiry: FUTURE } })
+      : { token: { access_token: 'fixture', expiry: FUTURE } })
     const overrides: Partial<WakeupExecutorDeps> = command === 'agy'
       ? { resolveAgyCli: vi.fn(async () => undefined) }
       : { resolveCli: vi.fn(async name => name === command ? undefined : join(bin, `${name}.exe`)) }
@@ -366,14 +398,14 @@ describe('createWakeupExecutor', () => {
   })
 
   it('cleans the sandbox after a failed child process', async () => {
-    const credentialPath = join(tmpdir(), 'wakeup-fixture-credentials', 'claude.json')
-    credentials.set(credentialPath, { claudeAiOauth: { accessToken: 'fixture' } })
+    const credentialPath = join(tmpdir(), 'wakeup-fixture-credentials', 'codex.json')
+    credentials.set(credentialPath, { tokens: { access_token: 'fixture' } })
     let createdRoot = ''
     behavior = (call, child) => {
       createdRoot = call.root!
       child.finish(1)
     }
-    const result = await createWakeupExecutor(deps())(request('claude', [credentialPath]))
+    const result = await createWakeupExecutor(deps())(request('codex', [credentialPath]))
     expect(result).toEqual({ ok: false, reason: 'failed' })
     await expect(stat(createdRoot)).rejects.toMatchObject({ code: 'ENOENT' })
   })
@@ -455,7 +487,7 @@ describe('createWakeupExecutor', () => {
     }
   })
 
-  it('rejects an agy executable inside ~/.t3 before renewal can spawn it', async () => {
+  it('rejects an agy executable inside ~/.t3 before spawning it', async () => {
     const home = await mkdtemp(join(tmpdir(), 'wakeup-home-'))
     const target = await mkdtemp(join(tmpdir(), 'wakeup-target-'))
     try {
@@ -468,14 +500,11 @@ describe('createWakeupExecutor', () => {
       credentials.set(credentialPath, {
         token: { access_token: 'expired', refresh_token: 'fixture-refresh', expiry: '2020-01-01T00:00:00.000Z' }
       })
-      const renewAgyToken = vi.fn(async (_params: CliRenewParams) => ({ kind: 'failed' as const }))
       const result = await createWakeupExecutor(deps({
         home,
-        resolveAgyCli: vi.fn(async () => join(target, 'bin', 'agy.exe')),
-        renewAgyToken
+        resolveAgyCli: vi.fn(async () => join(target, 'bin', 'agy.exe'))
       }))(request('antigravity', [credentialPath], 'gemini-5h'))
       expect(result).toEqual({ ok: false, reason: 'unsafe_path' })
-      expect(renewAgyToken).not.toHaveBeenCalled()
       expect(calls).toHaveLength(0)
     } finally {
       await rm(home, { recursive: true, force: true })

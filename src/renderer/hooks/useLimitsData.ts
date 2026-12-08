@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { LimitsReport } from '../../shared/limitsTypes'
+import type { LimitsRefreshOptions, LimitsReport } from '../../shared/limitsTypes'
 
 export function useLimitsData() {
   const [report, setReport] = useState<LimitsReport | null>(null)
@@ -34,7 +34,7 @@ export function useLimitsData() {
     return () => { session.current++; unsubscribe() }
   }, [])
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (options?: LimitsRefreshOptions) => {
     if (inFlight.current) return
     inFlight.current = true
     const active = session.current
@@ -42,7 +42,7 @@ export function useLimitsData() {
     setManualRefresh(true)
     setFailed(false)
     try {
-      const next = await window.usageApi.refreshLimits()
+      const next = await window.usageApi.refreshLimits(options)
       if (session.current === active && updates.current === before) setReport(next)
     } catch {
       if (session.current === active && updates.current === before) setFailed(true)

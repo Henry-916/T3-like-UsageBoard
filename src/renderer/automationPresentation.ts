@@ -1,6 +1,6 @@
 import type { AutomationHistoryEntry, CodexLeadMinutes, PendingAutoRedeem, WakeupProvider } from '../shared/automationTypes'
 
-export const wakeupProviders = ['antigravity', 'codex', 'claude'] as const satisfies readonly WakeupProvider[]
+export const wakeupProviders = ['antigravity', 'codex'] as const satisfies readonly WakeupProvider[]
 
 export const codexLeadOptions: readonly { value: CodexLeadMinutes; label: string }[] = [
   { value: 0, label: '无' },

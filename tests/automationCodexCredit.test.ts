@@ -48,7 +48,7 @@ function createHarness(start = T0) {
 
 const creditSettings = (overrides: Partial<AutomationSettings['codexAutoRedeem']> = {}): AutomationSettings => ({
   resetWakeup: {
-    providers: { antigravity: false, codex: false, claude: false },
+    providers: { antigravity: false, codex: false },
     excludedAccountIds: []
   },
   codexAutoRedeem: { enabled: true, leadMinutes: 30, excludedAccountIds: [], ...overrides }

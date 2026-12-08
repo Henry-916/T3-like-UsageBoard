@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { pathKey } from '../accounts/discovery'
 import { identityKey } from '../accounts/identities'
-import type { AccountView, ConsumeResetCreditOutcome, ConsumeResetCreditResult, LimitAccountIssue, LimitAccountReading, LimitsProbeContext, LimitsProbeResult, LimitsReport } from '../../shared/limitsTypes'
+import type { AccountView, ConsumeResetCreditOutcome, ConsumeResetCreditResult, LimitAccountIssue, LimitAccountReading, LimitsProbeContext, LimitsProbeResult, LimitsRefreshOptions, LimitsReport } from '../../shared/limitsTypes'
 import type { DiscoveredAccount, UsageProviderKind } from '../../shared/types'
 import { createLimitsCache } from './limitsCache'
 import { waitForAntigravityRenewals } from './probes/antigravity'
@@ -22,6 +22,8 @@ interface Options {
   consumeCodexCredit?: (account: DiscoveredAccount, context: LimitsProbeContext, creditId?: string, exact?: boolean) => Promise<ConsumeResetCreditOutcome>
   resetRecheckDelaysMs?: readonly number[]
   progressThrottleMs?: number
+  /** Compare-and-swap write-back for sandbox-rotated provider credentials (SPEC 018 §2.1.1). */
+  updateCredential?: LimitsProbeContext['updateCredential']
 }
 
 const rank = { native: 0, manual: 1 }
@@ -46,13 +48,19 @@ async function deadline<T>(signal: AbortSignal, run: () => Promise<T>): Promise<
 export function createLimitsService({
   discover, probes, readCredential, getManualApiKey, recordIdentity, onUpdate,
   fetch = globalThis.fetch, now = Date.now, timeoutMs = 60_000, intervalMs = 300_000, userData,
-  consumeCodexCredit, resetRecheckDelaysMs = [0, 1000, 2000, 4000], progressThrottleMs = 120
+  consumeCodexCredit, resetRecheckDelaysMs = [0, 1000, 2000, 4000], progressThrottleMs = 120,
+  updateCredential
 }: Options) {
   const readings = new Map<string, Reading>()
   const issues = new Map<string, LimitAccountIssue>()
   const cache = userData === undefined ? undefined : createLimitsCache(userData)
   let report: LimitsReport = { accounts: [], checkedAt: null, refreshing: false }
-  let inFlight: { controller: AbortController; result: Promise<LimitsReport> } | undefined
+  let inFlight: {
+    controller: AbortController
+    result: Promise<LimitsReport>
+    includeInactiveAntigravity: boolean
+    includeAccountIds: Set<string>
+  } | undefined
   let timer: ReturnType<typeof setInterval> | undefined
   let accountViews: Map<string, AccountView> | undefined
   const resetting = new Set<string>()
@@ -62,6 +70,9 @@ export function createLimitsService({
   let switchDone: Promise<void> | undefined
   let automationActive = false
   let refreshDeferred = false
+  let deferredIncludeInactiveAntigravity = false
+  let deferredIncludeAccountIds = new Set<string>()
+  let claudeSnapshots: Promise<LimitsReport> | undefined
   let automationTail: Promise<unknown> = Promise.resolve()
   const manualRedemptions = new Set<Promise<ConsumeResetCreditResult>>()
 
@@ -149,7 +160,30 @@ export function createLimitsService({
 
   const ready = hydrate()
 
-  async function run(controller: AbortController): Promise<LimitsReport> {
+  /** One provider probe under a timeout signal, tracked so switch/quit can drain it. */
+  function runProbe(account: DiscoveredAccount, timeout: AbortSignal): Promise<LimitsProbeResult> {
+    const source = account.credentialSource ?? account
+    const job = (async () => {
+      const manualApiKey = await getManualApiKey(source)
+      timeout.throwIfAborted()
+      return probes[account.provider](source, {
+        signal: timeout, fetch, readCredential, manualApiKey,
+        ...(updateCredential ? { updateCredential } : {}),
+        reportEmail: recordIdentity ? async email => {
+          timeout.throwIfAborted()
+          await recordIdentity(account, email)
+        } : undefined
+      })
+    })()
+    runningProbes.add(job)
+    const forget = () => { runningProbes.delete(job) }
+    void job.then(forget, forget)
+    return job
+  }
+
+  async function run(
+    controller: AbortController, includeInactiveAntigravity: boolean, includeAccountIds: ReadonlySet<string>
+  ): Promise<LimitsReport> {
     const signal = controller.signal
     publish(true)
     let progressTimer: ReturnType<typeof setTimeout> | undefined
@@ -202,34 +236,24 @@ export function createLimitsService({
         }
         return { readings: merge(readings, staged.readings), issues: merge(issues, staged.issues) }
       }
-      const results = await Promise.all(accounts.map(async (account): Promise<{ account: DiscoveredAccount; result: LimitsProbeResult }> => {
+      const skipsInactiveAntigravity = (account: DiscoveredAccount): boolean =>
+        account.provider === 'antigravity' && account.current !== true
+        && account.currentCredential === undefined && !includeInactiveAntigravity
+        && !includeAccountIds.has(account.id)
+      const results = await Promise.all(accounts.map(async (account): Promise<{ account: DiscoveredAccount; result: LimitsProbeResult | null }> => {
+        // Background polls keep a managed Antigravity account's cache and only the accounts page,
+        // tray button or a targeted automation recheck (`includeAccountIds`) asks for it.
+        if (skipsInactiveAntigravity(account)) return { account, result: null }
         const timeout = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
-        const source = account.credentialSource ?? account
         let result: LimitsProbeResult
         try {
-          result = await deadline(timeout, () => {
-            const job = (async () => {
-              const manualApiKey = await getManualApiKey(source)
-              timeout.throwIfAborted()
-              return probes[account.provider](source, {
-                signal: timeout, fetch, readCredential, manualApiKey,
-                reportEmail: recordIdentity ? async email => {
-                  timeout.throwIfAborted()
-                  await recordIdentity(account, email)
-                } : undefined
-              })
-            })()
-            runningProbes.add(job)
-            const forget = () => { runningProbes.delete(job) }
-            void job.then(forget, forget)
-            return job
-          })
+          result = await deadline(timeout, () => runProbe(account, timeout))
         } catch {
           result = { kind: 'failed' }
         }
         // Accounts with an already known identity can surface before slower probes finish;
         // accounts awaiting email reconciliation stay back so their identity remains final.
-        if (!signal.aborted && (account.email || account.provider === 'opencode')) {
+        if (result !== null && !signal.aborted && (account.email || account.provider === 'opencode')) {
           applyReading(staged, account, account, result, readings.get(account.id), new Date(now()).toISOString())
           touched.add(account.id)
           scheduleProgress()
@@ -239,8 +263,9 @@ export function createLimitsService({
       signal.throwIfAborted()
       cancelProgress()
       let reconciled: Map<string, DiscoveredAccount> | undefined
-      if (recordIdentity && accounts.some(account => !account.email && account.provider !== 'opencode')) {
-        await Promise.all(results.filter(({ account, result }) => !account.email && result.kind !== 'ok')
+      if (recordIdentity && accounts.some(account => !account.email && account.provider !== 'opencode'
+        && !skipsInactiveAntigravity(account))) {
+        await Promise.all(results.filter(({ account, result }) => result !== null && !account.email && result.kind !== 'ok')
           .map(({ account }) => recordIdentity(account)))
         reconciled = new Map((await discover()).filter(account => account.enabled).map(account => [account.id, account]))
         signal.throwIfAborted()
@@ -252,6 +277,22 @@ export function createLimitsService({
         if (!latest) {
           readings.delete(account.id)
           issues.delete(account.id)
+          continue
+        }
+        if (result === null) {
+          // A cached read keeps its checkedAt/windows/stale/previous; only labels and flags move.
+          const before = readings.get(account.id)
+          if (!before) continue
+          if (before.data.displayName !== latest.displayName || before.data.current !== latest.current
+            || before.data.canSwitch !== latest.canSwitch) {
+            readings.set(account.id, {
+              ...before,
+              data: {
+                ...before.data, displayName: latest.displayName,
+                current: latest.current, canSwitch: latest.canSwitch
+              }
+            })
+          }
           continue
         }
         applyReading(live, account, latest, result, readings.get(account.id), checkedAt)
@@ -267,18 +308,37 @@ export function createLimitsService({
     }
   }
 
-  function refresh(forAutomation = false): Promise<LimitsReport> {
+  function refresh(options: LimitsRefreshOptions & { forAutomation?: boolean } = {}): Promise<LimitsReport> {
+    let includeInactiveAntigravity = options.includeInactiveAntigravity === true
+    const includeAccountIds = new Set(options.includeAccountIds ?? [])
+    const forAutomation = options.forAutomation === true
     if (switching || lifetime.signal.aborted) return Promise.resolve(report)
-    if (inFlight) return inFlight.result
     if (automationActive && !forAutomation) {
       refreshDeferred = true
+      deferredIncludeInactiveAntigravity ||= includeInactiveAntigravity
+      for (const id of includeAccountIds) deferredIncludeAccountIds.add(id)
       return Promise.resolve(report)
     }
+    if (inFlight) {
+      // A request that needs nothing the running refresh already covers joins it; anything
+      // broader (all inactive accounts or new targeted ids) supersedes and re-runs the union.
+      const needsMore = (includeInactiveAntigravity && !inFlight.includeInactiveAntigravity)
+        || [...includeAccountIds].some(id => !inFlight!.includeAccountIds.has(id))
+      if (!needsMore) return inFlight.result
+      const superseded = inFlight
+      if (superseded.includeInactiveAntigravity) includeInactiveAntigravity = true
+      for (const id of superseded.includeAccountIds) includeAccountIds.add(id)
+      inFlight = undefined
+      superseded.controller.abort()
+    }
     const controller = new AbortController()
-    const result = ready.then(() => controller.signal.aborted ? report : run(controller)).finally(() => {
+    const targetIds = new Set(includeAccountIds)
+    const result = ready.then(() => controller.signal.aborted
+      ? report
+      : run(controller, includeInactiveAntigravity, targetIds)).finally(() => {
       if (inFlight?.controller === controller) inFlight = undefined
     })
-    inFlight = { controller, result }
+    inFlight = { controller, result, includeInactiveAntigravity, includeAccountIds: targetIds }
     return result
   }
 
@@ -303,7 +363,8 @@ export function createLimitsService({
     resetting.add(key)
     try {
       const context = {
-        signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(20_000)]), fetch, readCredential
+        signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(20_000)]), fetch, readCredential,
+        ...(updateCredential ? { updateCredential } : {})
       }
       const source = account.credentialSource ?? account
       const outcome = expectedCreditId === undefined
@@ -312,7 +373,7 @@ export function createLimitsService({
       if (outcome !== 'reset') {
         // Reconcile stale ticket information before the next confirmation is offered.
         if (inFlight) await inFlight.result
-        if (!lifetime.signal.aborted) await refresh(expectedCreditId !== undefined)
+        if (!lifetime.signal.aborted) await refresh()
         return { outcome, report }
       }
 
@@ -322,7 +383,7 @@ export function createLimitsService({
         if (lifetime.signal.aborted) break
         if (wait > 0) await delay(wait, undefined, { signal: lifetime.signal }).catch(() => undefined)
         if (lifetime.signal.aborted) break
-        await refresh(expectedCreditId !== undefined)
+        await refresh()
         const after = readings.get(accountId)?.data
         if (!after || after.stale || after.checkedAt <= before.data.checkedAt) continue
         const oldCredits = before.data.resetCredits
@@ -370,8 +431,12 @@ export function createLimitsService({
       } finally {
         automationActive = false
         if (refreshDeferred) {
+          const includeInactiveAntigravity = deferredIncludeInactiveAntigravity
+          const includeAccountIds = [...deferredIncludeAccountIds]
           refreshDeferred = false
-          void refresh()
+          deferredIncludeInactiveAntigravity = false
+          deferredIncludeAccountIds = new Set()
+          void refresh({ includeInactiveAntigravity, includeAccountIds })
         }
       }
     })
@@ -379,20 +444,83 @@ export function createLimitsService({
     return task
   }
 
-  async function refreshForAutomation(): Promise<LimitsReport> {
+  async function refreshForAutomation(includeAccountIds?: string[]): Promise<LimitsReport> {
     while (switchDone || inFlight) await Promise.allSettled([switchDone, inFlight?.result])
     lifetime.signal.throwIfAborted()
-    const result = await refresh(true)
+    const result = await refresh({
+      forAutomation: true,
+      ...(includeAccountIds?.length ? { includeAccountIds } : {})
+    })
     lifetime.signal.throwIfAborted()
     if (result.refreshing) throw new Error('额度复检被中断。')
     return result
   }
 
+  /**
+   * Light refresh for the Claude `statusLine` snapshot watcher: only local Claude snapshots are
+   * re-read (no network), other providers and inactive Antigravity accounts are left alone.
+   */
+  async function runClaudeSnapshots(): Promise<LimitsReport> {
+    const controller = new AbortController()
+    const abort = (): void => controller.abort()
+    lifetime.signal.addEventListener('abort', abort, { once: true })
+    const signal = controller.signal
+    try {
+      const accounts = (await discover()).filter(account => account.enabled && account.provider === 'claude')
+      if (!accounts.length) return report
+      const results = await Promise.all(accounts.map(async (account): Promise<{
+        account: DiscoveredAccount
+        result: LimitsProbeResult
+      }> => {
+        const timeout = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+        try {
+          return { account, result: await deadline(timeout, () => runProbe(account, timeout)) }
+        } catch {
+          return { account, result: { kind: 'failed' } }
+        }
+      }))
+      signal.throwIfAborted()
+      const checkedAt = new Date(now()).toISOString()
+      for (const { account, result } of results) {
+        if (signal.aborted) break
+        applyReading({ readings, issues }, account, account, result, readings.get(account.id), checkedAt)
+      }
+      if (signal.aborted) return report
+      publish(false, checkedAt)
+      await cache?.save(readings)
+      return report
+    } catch {
+      return report
+    } finally {
+      lifetime.signal.removeEventListener('abort', abort)
+    }
+  }
+
+  function refreshClaudeSnapshots(): Promise<LimitsReport> {
+    if (switching || lifetime.signal.aborted) return Promise.resolve(report)
+    if (automationActive) {
+      refreshDeferred = true
+      return Promise.resolve(report)
+    }
+    if (claudeSnapshots) return claudeSnapshots
+    const task = (async () => {
+      // Never abort a running full refresh: the local snapshot read waits for it instead.
+      if (inFlight) await inFlight.result.catch(() => undefined)
+      if (switching || lifetime.signal.aborted) return report
+      return runClaudeSnapshots()
+    })()
+    claudeSnapshots = task
+    const forget = (): void => { if (claudeSnapshots === task) claudeSnapshots = undefined }
+    void task.then(forget, forget)
+    return task
+  }
+
   return {
     ready,
     get: () => report,
-    refresh: () => refresh(),
+    refresh: (options?: LimitsRefreshOptions) => refresh(options),
     refreshForAutomation,
+    refreshClaudeSnapshots,
     exclusiveAutomation,
     consumeResetCredit,
     async exclusiveSwitch<T>(operation: () => Promise<T>): Promise<T> {

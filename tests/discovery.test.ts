@@ -3,7 +3,20 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vitest'
 import { discoverAccounts } from '../src/main/accounts/discovery'
+import { credentialEmail } from '../src/main/accounts/identities'
 import { readConfig, writeConfig } from '../src/main/configStore'
+
+test('reads an Antigravity email from a local ID token without a network request', () => {
+  const payload = Buffer.from(JSON.stringify({ email: ' Fixture@Example.COM ' })).toString('base64url')
+  expect(credentialEmail('antigravity', { token: { id_token: `header.${payload}.signature` } }))
+    .toBe('fixture@example.com')
+  expect(credentialEmail('antigravity', { id_token: `header.${payload}.signature` }))
+    .toBe('fixture@example.com')
+  expect(credentialEmail('antigravity', {
+    id_token_email: 'Direct@Example.com', token: { id_token: `header.${payload}.signature` }
+  })).toBe('direct@example.com')
+  expect(credentialEmail('antigravity', { token: { access_token: 'fixture' } })).toBeUndefined()
+})
 
 test('reads native and manual accounts and ignores residual T3 data', async () => {
   const home = await mkdtemp(join(tmpdir(), 'usage-discovery-'))
