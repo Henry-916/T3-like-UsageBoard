@@ -14,6 +14,36 @@ export interface ReleaseNote {
 export const releaseNote: ReleaseNote = {
   version: APP_VERSION,
   markdown: `
+### 刷新与流畅度
+- 大幅加快「费用」「token」和「账号」页面的刷新速度，无新数据时几乎秒回，顶栏刷新仅更新当前所在页面。
+- 优化冷启动、价格预设搜索与图表悬浮响应，后台静置时自动暂停无用计时。
+
+### 自动唤醒
+- 自动唤醒改为仅在周额度重置后触发，避免每 5 小时重复触发唤醒循环。
+
+### 执行记录
+- 全新改版执行记录：保留最近 100 条记录，按日期分组并支持单日收起/展开，点开单条记录即可查看模型、耗时与详细说明。
+- 默认展示成功记录，支持按状态与带图标的动作类型筛选，以及原地二次确认一键清空。
+`.trim(),
+  markdownEn: `
+### Refresh & Performance
+- Significantly faster refreshes on Cost, Token, and Account pages with near-instant no-change updates; toolbar refresh now targets only the active view.
+- Smoother cold startup, price preset search, and chart hover responsiveness, with background timers paused when hidden.
+
+### Auto Wakeup
+- Auto wakeup now triggers only when weekly quotas reset, eliminating the 5-hour repeated wakeup loop.
+
+### Execution History
+- Redesigned execution history retaining up to 100 runs, grouped by date with collapsible sections and single-row expandable details (model, duration, and notes).
+- Defaults to successful runs, with status and icon-labeled action filters plus inline two-step clearing.
+`.trim()
+}
+
+export const releaseNotes: readonly ReleaseNote[] = [
+  releaseNote,
+  {
+    version: '0.7.2', date: '2026-12-08',
+    markdown: `
 ### 托盘与刷新
 - 修复刷新额度时闪过黑框、托盘小面板自动收起的问题，刷新速度更快。
 
@@ -23,20 +53,7 @@ export const releaseNote: ReleaseNote = {
 ### 内存占用
 - 启动到托盘时不再预先加载隐藏主窗口，闲置后自动释放后台内存。
 `.trim(),
-  markdownEn: `
-### Tray & Refresh
-- Fixed flashing console windows and sudden tray dismissal during quota refresh, with faster refresh times.
-
-### Antigravity
-- Fixed inactive accounts falsely showing expired login and failing auto-wakeup; temporary errors now keep the last reading.
-
-### Memory Usage
-- Tray-only startup no longer preloads a hidden main window, and idle windows and background scanners release memory automatically.
-`.trim()
-}
-
-export const releaseNotes: readonly ReleaseNote[] = [
-  releaseNote,
+  },
   {
     version: '0.7.1', date: '2026-12-08',
     markdown: `
