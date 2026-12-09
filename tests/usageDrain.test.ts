@@ -375,7 +375,7 @@ describe('usage service drain', () => {
     vi.stubGlobal('fetch', catalogFetch)
     const service = createUsageService({ home, env: {}, userData, now, bundledSnapshot })
 
-    await service.getSummary(query)
+    await service.getSummary(query, true)
     await expect(service.drain()).rejects.toThrow('could not save its cache')
 
     await rm(join(userData, 'models-dev-cache.json'), { recursive: true, force: true })
@@ -404,7 +404,7 @@ describe('usage service drain', () => {
     const service = createUsageService({ home, env: {}, userData, now, bundledSnapshot })
 
     // The stale cache answers this frame; the catalog refresh keeps running.
-    await service.getSummary(query)
+    await service.getSummary(query, true)
     expect(calls).toBe(1)
 
     let drained = false

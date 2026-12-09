@@ -75,7 +75,7 @@ describe('usage cache write debounce', () => {
       // observable without relying on tight margins.
       writeDebounceMs: 400,
     })
-    await service.getSummary(query)
+    await service.getSummary(query, true)
     // An explicit drain flushes at once instead of waiting out the quiet window.
     await service.drain()
     writes.count = 0

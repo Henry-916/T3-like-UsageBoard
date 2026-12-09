@@ -41,8 +41,8 @@ export function App() {
   const autoReleaseShown = useRef(false)
   const maximizedRevision = useRef(0)
   const keepHourlyWindow = modal?.kind === 'period' || modal?.kind === 'model' || modal?.kind === 'prices'
-  const { summary, query, pending, refreshing, failed, refresh, refreshPeriod, reprice, refreshProvider } =
-    useUsageData(range, keepHourlyWindow, preferencesReady)
+  const { summary, query, pending, refreshing, failed, refresh, refreshPeriod, reprice, refreshProvider,
+    refreshForConfigChange } = useUsageData(range, keepHourlyWindow, preferencesReady)
   const limits = useLimitsData()
   const updates = useUpdates()
   const { preferences: appPreferences, currency, showCurrencySwitch, usdToCny, usdToCnyFractionDigits, manualExchangeRate,
@@ -269,7 +269,7 @@ export function App() {
         onSaveAppPreferences={saveAppPreferences}
         hiddenProviders={hiddenProviderSet} seenModels={seenModels} unpricedModels={unpricedModels}
         windowModelTokens={windowModelTokens} refreshPeriod={refreshPeriod}
-        refreshProvider={refreshProvider} reprice={reprice} onAccountsChanged={refresh} updates={updates} />
+        refreshProvider={refreshProvider} reprice={reprice} onAccountsChanged={refreshForConfigChange} updates={updates} />
       {modal?.kind === 'whatsNew' && <ReleaseNotesDialog note={modal.note} onClose={closeReleaseNotes} />}
     </div>
   )

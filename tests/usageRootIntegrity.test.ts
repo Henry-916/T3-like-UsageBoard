@@ -55,7 +55,7 @@ test('dedupes one transcript reached through a linked branch root', async () => 
   const summary = await createUsageService({
     home, env: {}, userData, now: () => Date.parse('2026-11-24T00:00:00Z'),
     bundledSnapshot: resolve('resources/models-dev-snapshot.json'),
-  }).getSummary(query)
+  }).getSummary(query, true)
 
   expect(summary.buckets.find(bucket => bucket.provider === 'claude')?.records).toBe(1)
   // The retained inventory sums provider rows without dedupe, so a second copy

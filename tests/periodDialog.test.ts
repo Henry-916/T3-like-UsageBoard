@@ -928,7 +928,8 @@ describe('useUsageData startup and period refresh', () => {
     await Promise.resolve()
     const ready = renderHook(() => useUsageData('24h', false, true))
     expect(ready.pending).toBe(false)
-    expect(getSummary).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ resolution: 'hour' }), undefined)
+    // SPEC 022 §4.2: the first effective sync is a panel refresh for the saved range.
+    expect(getSummary).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ resolution: 'hour' }), true)
   })
 
   it('keeps the rolling hour anchor, forces the scan once, and ignores reentry', async () => {
@@ -940,7 +941,8 @@ describe('useUsageData startup and period refresh', () => {
     const hook = renderHook(() => useUsageData('24h'))
     const firstQuery = getSummary.mock.calls[0]![0] as UsageSummaryInput
     expect(firstQuery.resolution).toBe('hour')
-    expect(getSummary.mock.calls[0]![1]).toBeUndefined()
+    // SPEC 022 §4.2: the mount sync is a refresh, not a cached revalidation.
+    expect(getSummary.mock.calls[0]![1]).toBe(true)
 
     const task = hook.refreshPeriod()
     void hook.refreshPeriod()

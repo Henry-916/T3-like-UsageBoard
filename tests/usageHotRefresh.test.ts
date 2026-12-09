@@ -117,7 +117,7 @@ describe('usage zero-change refresh', () => {
     let clock = Date.parse('2026-11-24T00:00:00Z')
     const service = createUsageService({ ...options, now: () => clock })
 
-    const first = await service.getSummary(query)
+    const first = await service.getSummary(query, true)
     await service.drain()
     expect(first.buckets.find(bucket => bucket.provider === 'claude')?.records).toBe(1)
     expect(first.buckets.find(bucket => bucket.provider === 'antigravity')?.records).toBe(1)

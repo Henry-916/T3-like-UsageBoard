@@ -106,7 +106,7 @@ describe('Claude byte-offset continuation', () => {
         checkpoint: checkpoint(10, 20, 'h1'),
       },
     ]
-    const first = await service.getSummary(query)
+    const first = await service.getSummary(query, true)
     expect(first.buckets[0].records).toBe(2)
     expect(tokens(first)).toBe(125)
     expect(claude.checkpoints).toEqual([undefined])

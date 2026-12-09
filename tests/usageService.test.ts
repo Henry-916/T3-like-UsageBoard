@@ -245,7 +245,7 @@ test('scans a shared root once, caches unchanged files, and retains auto-pruned 
       home, env: {}, userData, now: () => clock, bundledSnapshot: resolve('resources/models-dev-snapshot.json')
     })
     const query = { sinceDay: '2026-11-01', untilDay: '2026-11-24', timeZone: 'UTC' }
-    const first = await service.getSummary(query)
+    const first = await service.getSummary(query, true)
     expect(first.sources.find(s => s.provider === 'claude')).toMatchObject({ scannedFiles: 1, distinctSessions: 1 })
     expect(first.buckets).toHaveLength(1)
     expect(first.buckets[0]).toMatchObject({ model: 'claude-sonnet-4-6', records: 1, totals: { uncachedInputTokens: 100 } })
@@ -281,7 +281,7 @@ test.skipIf(!process.env.USAGE_SMOKE_SUMMARY)('exports real local usage into an 
   const isoDay = (date: Date) => date.toISOString().slice(0, 10)
   try {
     const summary = await testService({ userData, bundledSnapshot: resolve('resources/models-dev-snapshot.json') })
-      .getSummary({ timeZone: 'UTC', sinceDay: isoDay(since), untilDay: isoDay(now) })
+      .getSummary({ timeZone: 'UTC', sinceDay: isoDay(since), untilDay: isoDay(now) }, true)
     await writeFile(output, JSON.stringify(summary, null, 2))
     expect(summary.buckets.length).toBeGreaterThan(0)
     expect(summary.buckets.every(bucket => Number.isFinite(bucket.costUsd) && bucket.records > 0)).toBe(true)
@@ -313,7 +313,7 @@ test('reprices qualified OpenCode history from edited config without rescanning 
       home, env: { OPENCODE_DATA_DIR: openCode }, userData, bundledSnapshot: resolve('resources/models-dev-snapshot.json')
     })
     const query = { sinceDay: day, untilDay: day, timeZone: 'UTC' }
-    const first = await service.getSummary(query)
+    const first = await service.getSummary(query, true)
     expect(first.buckets).toMatchObject([
       { model: 'cpa/gpt-5.6-sol', costUsd: 0, costSource: 'unpriced' },
       { model: 'other/gpt-5.6-sol', costUsd: 0, costSource: 'unpriced' }
@@ -378,7 +378,7 @@ test('keeps a provider fast refresh independent from a concurrent full refresh',
       bundledSnapshot: resolve('resources/models-dev-snapshot.json')
     })
     const query = { sinceDay: '2026-11-01', untilDay: '2026-11-24', timeZone: 'UTC' }
-    const first = await service.getSummary(query)
+    const first = await service.getSummary(query, true)
     expect(first.buckets.find(bucket => bucket.provider === 'claude')?.records).toBe(1)
     expect(first.buckets.find(bucket => bucket.provider === 'codex')?.records).toBe(1)
 
@@ -431,7 +431,7 @@ test('scans a directly selected Antigravity conversations directory and keeps an
     const options = { userData, bundledSnapshot: resolve('resources/models-dev-snapshot.json'), home,
       env: { ANTIGRAVITY_DATA_DIR: join(home, 'missing'), OPENCODE_DATA_DIR: openCode } }
     const query = { sinceDay: day, untilDay: day, timeZone: 'UTC' }
-    const first = await testService(options).getSummary(query)
+    const first = await testService(options).getSummary(query, true)
     expect(first.buckets.find(bucket => bucket.provider === 'antigravity')).toMatchObject({
       records: 1, totals: { uncachedInputTokens: 15 }
     })
@@ -445,7 +445,7 @@ test('scans a directly selected Antigravity conversations directory and keeps an
       scannedFiles: 0, skippedFiles: 1, distinctSessions: 0
     })
     expect(cached.buckets).toEqual(first.buckets)
-    const withNative = await testService({ ...options, env: { ...options.env, ANTIGRAVITY_DATA_DIR: profile } }).getSummary(query)
+    const withNative = await testService({ ...options, env: { ...options.env, ANTIGRAVITY_DATA_DIR: profile } }).getSummary(query, true)
     expect(withNative.buckets.find(bucket => bucket.provider === 'antigravity')?.records).toBe(1)
   } finally {
     await drainServices()
@@ -480,7 +480,7 @@ test('scans disabled native Antigravity history but skips disabled manual direct
     config.accountPreferences = { [nativeAccount.id]: { enabled: false }, manual: { enabled: false } }
     await writeConfig(userData, config)
     const day = new Date().toISOString().slice(0, 10)
-    const summary = await testService(options).getSummary({ sinceDay: day, untilDay: day, timeZone: 'UTC' })
+    const summary = await testService(options).getSummary({ sinceDay: day, untilDay: day, timeZone: 'UTC' }, true)
     expect(summary.sources.find(source => source.provider === 'antigravity')).toMatchObject({ scannedFiles: 1 })
     expect(summary.buckets).toHaveLength(1)
     expect(summary.buckets[0]).toMatchObject({
@@ -553,7 +553,7 @@ test('inventories every retained model across providers and excludes priced ones
       bundledSnapshot: resolve('resources/models-dev-snapshot.json'),
     }
     const query = { sinceDay: '2026-11-22', untilDay: '2026-11-24', timeZone: 'UTC' }
-    const summary = await testService(options).getSummary(query)
+    const summary = await testService(options).getSummary(query, true)
     // The request window only sees the recent turn, but the inventory reaches the retained 92 days.
     expect(summary.buckets).toMatchObject([{ model: 'claude-sonnet-4-6', records: 1 }])
     expect(summary.seenModels).toEqual(['claude-sonnet-4-6', 'cpa/gpt-5.6-sol', 'gpt-5', 'retired-model-x'])
@@ -564,7 +564,7 @@ test('inventories every retained model across providers and excludes priced ones
 
     config.priceOverrides = { 'retired-model-x': { inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 2 } }
     await writeConfig(userData, config)
-    const partlyPriced = await testService(options).getSummary(query)
+    const partlyPriced = await testService(options).getSummary(query, true)
     expect(partlyPriced.seenModels).toEqual(summary.seenModels)
     expect(partlyPriced.unpricedModels).toEqual(['cpa/gpt-5.6-sol'])
 
@@ -573,7 +573,7 @@ test('inventories every retained model across providers and excludes priced ones
       'cpa/gpt-5.6-sol': { inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 2 },
     }
     await writeConfig(userData, config)
-    const fullyPriced = await testService(options).getSummary(query)
+    const fullyPriced = await testService(options).getSummary(query, true)
     expect(fullyPriced.seenModels).toEqual(summary.seenModels)
     expect(fullyPriced.unpricedModels).toEqual([])
     expect(fullyPriced.seenModelTokens).toEqual(summary.seenModelTokens)
@@ -623,7 +623,7 @@ test('warmup shares the first full scan with the first summary', async () => {
     const service = testService({ ...fixture.options, now: () => { scans++; return clock } })
     const query = { sinceDay: '2026-11-01', untilDay: '2026-11-24', timeZone: 'UTC' }
     const warm = service.warmup()
-    const summary = await service.getSummary(query)
+    const summary = await service.getSummary(query, true)
     expect(existsSync(monolith)).toBe(true)
     await warm
     // One scan served the prewarm and the first UI request.
@@ -648,7 +648,7 @@ test('returns before the background shard write and then persists only dirty pro
   try {
     const service = testService(fixture.options)
     const query = { sinceDay: '2026-11-01', untilDay: '2026-11-24', timeZone: 'UTC' }
-    const first = await service.getSummary(query)
+    const first = await service.getSummary(query, true)
     expect(first.buckets).toHaveLength(1)
     // The write is deferred behind a short quiet window so the worker can post
     // the summary first. A synchronous stat cannot observe it yet.
@@ -699,7 +699,7 @@ test('coalesces overlapping provider refreshes into one newest shard write', asy
   try {
     const service = testService(fixture.options)
     const query = { sinceDay: '2026-11-01', untilDay: '2026-11-24', timeZone: 'UTC' }
-    await service.getSummary(query)
+    await service.getSummary(query, true)
     await waitForShard(fixture.userData, 'claude', (files) => shardRecords(files) === 1)
 
     await writeFile(fixture.transcript, transcript([
@@ -735,7 +735,7 @@ test('keeps the snapshot and disk shard coherent when a stale full scan overlaps
       ['req-1', '2026-11-22T11:00:00Z'], ['req-2', '2026-11-22T11:01:00Z'],
     ]))
     const service = testService(fixture.options)
-    expect((await service.getSummary(query)).buckets.find(bucket => bucket.provider === 'claude')?.records).toBe(2)
+    expect((await service.getSummary(query, true)).buckets.find(bucket => bucket.provider === 'claude')?.records).toBe(2)
     await waitForShard(fixture.userData, 'claude', (files) => shardRecords(files) === 2)
 
     // Touch only the timestamp so the next full scan must re-read the same bytes.
@@ -810,7 +810,7 @@ test('assembles concurrently scanned providers in canonical order', async () => 
     const summary = await testService({
       home, env: {}, userData, now: () => Date.parse('2026-11-24T00:00:00Z'),
       bundledSnapshot: resolve('resources/models-dev-snapshot.json'),
-    }).getSummary({ sinceDay: '2026-11-01', untilDay: '2026-11-24', timeZone: 'UTC' })
+    }).getSummary({ sinceDay: '2026-11-01', untilDay: '2026-11-24', timeZone: 'UTC' }, true)
     expect(summary.sources.map(source => source.provider)).toEqual([
       'antigravity', 'opencode', 'codex', 'claude',
     ])

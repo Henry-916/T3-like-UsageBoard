@@ -1,6 +1,9 @@
 import { net } from 'electron'
 import type { Worker } from 'node:worker_threads'
-import type { PricePreset, UsageProviderKind, UsageSummary, UsageSummaryInput } from '../../shared/types'
+import type {
+  PricePreset, UsageProviderKind, UsageSummary, UsageSummaryInput,
+  UsageSummaryPanelOptions, UsageSummaryPanelResult,
+} from '../../shared/types'
 import startNodeWorker from './worker?nodeWorker'
 import type { UsageWorkerFetchAnswer, UsageWorkerFetchRequest, UsageWorkerMessage, UsageWorkerRequest } from './workerProtocol'
 
@@ -21,9 +24,16 @@ function unref(timer: Timer): void {
   (timer as unknown as { unref?: () => void }).unref?.()
 }
 
+export interface UsageWorkerData {
+  userData: string
+  bundledSnapshot: string
+  /** Bumped for every started worker; the service binds refresh ids to it. */
+  generation: number
+}
+
 export interface UsageClientOptions {
   /** Test seam for the `./worker?nodeWorker` factory. */
-  startWorker?: (workerData: { userData: string; bundledSnapshot: string }) => Worker
+  startWorker?: (workerData: UsageWorkerData) => Worker
   idleDrainMs?: number
   drainTimeoutMs?: number
   drainRetryMs?: number
@@ -34,7 +44,8 @@ type SendPayload = {
   query: UsageSummaryInput
   refresh: boolean
   refreshProvider?: UsageProviderKind
-} | { type: 'presets' } | { type: 'warmup' }
+  twoPhase?: boolean
+} | { type: 'presets' } | { type: 'warmup' } | { type: 'awaitRefresh'; refreshId: string }
 
 type DrainOutcome = 'drained' | 'cancelled' | 'timeout'
 
@@ -42,13 +53,20 @@ export function createUsageClient(userData: string, bundledSnapshot: string, opt
   const idleDrainMs = options.idleDrainMs ?? USAGE_IDLE_DRAIN_MS
   const drainTimeoutMs = options.drainTimeoutMs ?? USAGE_DRAIN_TIMEOUT_MS
   const drainRetryMs = options.drainRetryMs ?? USAGE_DRAIN_RETRY_MS
-  const factory = options.startWorker ?? ((data: { userData: string; bundledSnapshot: string }) =>
+  const factory = options.startWorker ?? ((data: UsageWorkerData) =>
     startNodeWorker({ workerData: data }))
 
   const pending = new Map<number, {
     resolve: (value: any) => void
     reject: (error: Error) => void
   }>()
+  /**
+   * Background refreshes the panel response already announced. Tracking one
+   * internal `awaitRefresh` per id keeps the hidden idle drain from reclaiming
+   * a worker whose 92-day task is still running, even when the renderer never
+   * calls `awaitUsageRefresh`; an explicit await joins the same promise.
+   */
+  const refreshWaits = new Map<string, Promise<void>>()
   const drainWaiters = new Map<number, (drained: boolean) => void>()
   let worker: Worker | undefined
   /** Bumped for every started worker; a drain echoes it back with its ack. */
@@ -102,8 +120,9 @@ export function createUsageClient(userData: string, bundledSnapshot: string, opt
   }
 
   function start(): Worker {
-    const instance = factory({ userData, bundledSnapshot })
-    generation++
+    const target = generation + 1
+    const instance = factory({ userData, bundledSnapshot, generation: target })
+    generation = target
     let closed = false
     const close = (): void => {
       if (closed) return
@@ -126,10 +145,24 @@ export function createUsageClient(userData: string, bundledSnapshot: string, opt
         waiter?.(result.generation === generation)
         return
       }
+      if ('refreshed' in result) {
+        const request = pending.get(result.id)
+        pending.delete(result.id)
+        request?.resolve(undefined)
+        return
+      }
       const request = pending.get(result.id)
       pending.delete(result.id)
-      if ('summary' in result) request?.resolve(result.summary)
-      else if ('presets' in result) request?.resolve(result.presets)
+      if ('summary' in result) {
+        const refreshId = typeof result.refreshId === 'string' && result.refreshId
+          ? result.refreshId : undefined
+        // Register the background wait before the summary reaches the caller, so
+        // an immediate hidden window can never drain the worker first.
+        if (refreshId) trackRefresh(refreshId)
+        request?.resolve(refreshId
+          ? { summary: result.summary, refreshId }
+          : { summary: result.summary })
+      } else if ('presets' in result) request?.resolve(result.presets)
       else if ('warmed' in result) request?.resolve(undefined)
       else request?.reject(new Error(result.error))
     })
@@ -283,12 +316,49 @@ export function createUsageClient(userData: string, bundledSnapshot: string, opt
     )
   }
 
+  /**
+   * Start (or join) the internal wait for one background refresh. The promise
+   * always resolves: a worker restart, a stale generation or a service error
+   * settles the await instead of leaving the renderer spinning forever.
+   */
+  function trackRefresh(refreshId: string): Promise<void> {
+    const held = refreshWaits.get(refreshId)
+    if (held) return held
+    const wait = send<void>({ type: 'awaitRefresh', refreshId }).then(
+      () => undefined,
+      () => undefined
+    )
+    refreshWaits.set(refreshId, wait)
+    void wait.then(() => {
+      if (refreshWaits.get(refreshId) === wait) refreshWaits.delete(refreshId)
+    })
+    return wait
+  }
+
   return {
     async warmup(): Promise<void> {
       return send({ type: 'warmup' })
     },
     getSummary(query: UsageSummaryInput, refresh = false, refreshProvider?: UsageProviderKind): Promise<UsageSummary> {
-      return send({ type: 'summary', query, refresh, ...(refreshProvider ? { refreshProvider } : {}) })
+      return send<UsageSummaryPanelResult>({ type: 'summary', query, refresh, ...(refreshProvider ? { refreshProvider } : {}) })
+        .then(result => result.summary)
+    },
+    getSummaryPanel(
+      query: UsageSummaryInput, options: UsageSummaryPanelOptions = {}
+    ): Promise<UsageSummaryPanelResult> {
+      return send<UsageSummaryPanelResult>({
+        type: 'summary', query, refresh: options.refresh === true,
+        ...(options.refreshProvider ? { refreshProvider: options.refreshProvider } : {}),
+        twoPhase: options.twoPhase === true,
+      })
+    },
+    /**
+     * Join the background wait the panel summary registered. An id that is
+     * already settled, belongs to another generation or never existed resolves
+     * at once, so the renderer can never hang on a stale id.
+     */
+    awaitUsageRefresh(refreshId: string): Promise<void> {
+      return refreshWaits.get(refreshId) ?? Promise.resolve()
     },
     getPricePresets(): Promise<PricePreset[]> {
       return send({ type: 'presets' })

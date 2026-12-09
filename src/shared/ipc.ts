@@ -1,4 +1,4 @@
-import type { AppPreferencesPatch, AppPreferencesSnapshot, PricePreset, PricingSettings, UiPreferences, UsageProviderKind, UsageSummary, UsageSummaryInput } from './types'
+import type { AppPreferencesPatch, AppPreferencesSnapshot, PricePreset, PricingSettings, UiPreferences, UsageProviderKind, UsageSummary, UsageSummaryInput, UsageSummaryPanelOptions, UsageSummaryPanelResult } from './types'
 import type { AccountChanges, AccountLoginState, AccountsReport, AddManualAccount, ClaudeStatusLineStatus, ConsumeResetCreditResult, LimitsRefreshOptions, LimitsReport, StartAccountLoginInput } from './limitsTypes'
 import type { UpdateState } from './updateTypes'
 import type { AutomationSettings, AutomationSnapshot } from './automationTypes'
@@ -13,6 +13,8 @@ export const usageChannels = {
   mainLoadFailure: 'usage:window-load-failure',
   refreshRequested: 'usage:refresh-requested',
   summary: 'usage:get-summary',
+  summaryPanel: 'usage:get-summary-panel',
+  awaitRefresh: 'usage:await-refresh',
   pricingSettings: 'usage:get-pricing-settings',
   pricePresets: 'usage:get-price-presets',
   savePricing: 'usage:save-pricing-settings',
@@ -74,6 +76,8 @@ export interface UsageApi {
   setMainSafeToEvict(safe: boolean): Promise<void>
   reportMainLoadFailure(): Promise<void>
   getSummary(query: UsageSummaryInput, refresh?: boolean, refreshProvider?: UsageProviderKind): Promise<UsageSummary>
+  getSummaryPanel(query: UsageSummaryInput, options?: UsageSummaryPanelOptions): Promise<UsageSummaryPanelResult>
+  awaitUsageRefresh(refreshId: string): Promise<void>
   getPricingSettings(): Promise<PricingSettings>
   getPricePresets(): Promise<PricePreset[]>
   savePricingSettings(settings: PricingSettings): Promise<void>

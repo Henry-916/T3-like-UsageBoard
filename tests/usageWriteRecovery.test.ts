@@ -140,7 +140,7 @@ describe('usage shard write recovery', () => {
     const { userData, transcript, firstLine, service } = await fixture()
 
     writer.failNext = 1
-    await service.getSummary(query)
+    await service.getSummary(query, true)
     await waitFor(() => writer.failures === 1 ? true : undefined, 'the failed write')
     expect(writer.calls).toBe(1)
     expect(await shardRecords(userData)).toHaveLength(0)
@@ -167,7 +167,7 @@ describe('usage shard write recovery', () => {
     writer.hold = new Promise<void>((resolve) => { releaseHold = resolve })
     writer.armed = true
     const started = new Promise<void>((resolve) => { writer.holdStarted = resolve })
-    await service.getSummary(query)
+    await service.getSummary(query, true)
     await started
 
     // The older one-row snapshot is still being written when new usage arrives.

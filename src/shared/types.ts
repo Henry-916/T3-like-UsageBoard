@@ -173,6 +173,30 @@ export interface UsageSummary {
   seenModelTokens?: Record<string, number>
 }
 
+/**
+ * Main-panel two-stage refresh request options (SPEC 022 §4.1). Strict on
+ * purpose: the IPC boundary only forwards this small whitelist.
+ */
+export const usageSummaryPanelOptionsSchema = z.object({
+  refresh: z.boolean().optional(),
+  refreshProvider: providerSchema.optional(),
+  twoPhase: z.boolean().optional()
+}).strict()
+export type UsageSummaryPanelOptions = z.infer<typeof usageSummaryPanelOptionsSchema>
+
+/**
+ * The `refreshId` stays outside `UsageSummary` so the renderer localStorage
+ * snapshot keeps storing a pure summary (SPEC 022 §4.1).
+ */
+export interface UsageSummaryPanelResult {
+  summary: UsageSummary
+  /** Background 92-day refresh still settling; await it with `awaitUsageRefresh`. */
+  refreshId?: string
+}
+
+/** A `refreshId` is `${generation}:${taskSeq}`; short and non-empty only. */
+export const usageRefreshIdSchema = z.string().trim().min(1).max(128)
+
 export interface UsageModelPriceTier {
   threshold: number
   inputCostPerMillionTokens: number

@@ -406,7 +406,8 @@ if (!app.requestSingleInstanceLock()) {
           void limits.refreshClaudeSnapshots().catch(() => undefined)
           return status
         }
-      }, async () => (await pickDirectory('选择 Claude Code 配置目录')) ?? null, mainPanel)
+      }, async () => (await pickDirectory('选择 Claude Code 配置目录')) ?? null, mainPanel,
+      usage.getSummaryPanel, usage.awaitUsageRefresh)
     let unwatchSnapshots: (() => void) | undefined
     app.on('will-quit', () => unwatchSnapshots?.())
     tray = createTray(trayIconPath, {

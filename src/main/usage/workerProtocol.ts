@@ -6,12 +6,19 @@ export type UsageWorkerRequest = {
   query: UsageSummaryInput
   refresh: boolean
   refreshProvider?: UsageProviderKind
+  /** Summary requests: run the two-stage windowed refresh (SPEC 022 §4.1). */
+  twoPhase?: boolean
 } | {
   id: number
   type: 'presets'
 } | {
   id: number
   type: 'warmup'
+} | {
+  id: number
+  type: 'awaitRefresh'
+  /** `${generation}:${taskSeq}` from the summary-panel response. */
+  refreshId: string
 } | {
   id: number
   type: 'drain'
@@ -39,12 +46,18 @@ export interface UsageWorkerFetchRequest {
 export type UsageWorkerMessage = {
   id: number
   summary: UsageSummary
+  /** Present only while a background 92-day refresh still has to settle. */
+  refreshId?: string
 } | {
   id: number
   presets: PricePreset[]
 } | {
   id: number
   warmed: true
+} | {
+  /** A requested background refresh has settled (or no longer applies). */
+  id: number
+  refreshed: true
 } | {
   /** Nothing is left to persist, so the main process may terminate this worker. */
   id: number

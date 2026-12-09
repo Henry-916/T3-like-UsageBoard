@@ -4,8 +4,8 @@ import type { BrowserWindow, IpcMainInvokeEvent } from 'electron'
 import { usageChannels } from '../shared/ipc'
 import { automationSettingsSchema, cancelAutoRedeemSchema } from '../shared/automationTypes'
 import type { AutomationSettings, AutomationSnapshot } from '../shared/automationTypes'
-import { pricingSettingsSchema, providerSchema, uiPreferencesSchema, usageSummaryInputSchema, appPreferencesPatchSchema } from '../shared/types'
-import type { AppPreferencesPatch, AppPreferencesSnapshot, PricePreset, UsageProviderKind, UsageSummary, UsageSummaryInput } from '../shared/types'
+import { pricingSettingsSchema, providerSchema, uiPreferencesSchema, usageRefreshIdSchema, usageSummaryInputSchema, usageSummaryPanelOptionsSchema, appPreferencesPatchSchema } from '../shared/types'
+import type { AppPreferencesPatch, AppPreferencesSnapshot, PricePreset, UsageProviderKind, UsageSummary, UsageSummaryInput, UsageSummaryPanelOptions, UsageSummaryPanelResult } from '../shared/types'
 import { accountChangesSchema, addManualAccountSchema, startAccountLoginSchema } from '../shared/limitsTypes'
 import type { AccountsReport, ClaudeStatusLineStatus } from '../shared/limitsTypes'
 import { markWhatsNewSeen, readConfig, readWhatsNewStatus, updateConfig } from './configStore'
@@ -59,7 +59,9 @@ export function registerIpc(
   appPreferences: AppPreferencesIpc,
   statusLine?: ClaudeStatusLineIpc,
   pickAccountDirectory?: () => Promise<string | null>,
-  mainWindow?: MainWindowIpc
+  mainWindow?: MainWindowIpc,
+  getSummaryPanel?: (input: UsageSummaryInput, options?: UsageSummaryPanelOptions) => Promise<UsageSummaryPanelResult>,
+  awaitUsageRefresh?: (refreshId: string) => Promise<void>
 ): void {
   function matches(event: IpcMainInvokeEvent, window: BrowserWindow | undefined): window is BrowserWindow {
     return !!window && !window.isDestroyed() && !window.webContents.isDestroyed() && event.sender === window.webContents
@@ -147,6 +149,26 @@ export function registerIpc(
     if (!parsed.success || (refresh !== undefined && typeof refresh !== 'boolean') ||
         (provider !== undefined && !provider.success)) throw new Error('Invalid usage query')
     return getSummary(parsed.data, refresh, provider?.data)
+  })
+  // Older callers (and tests) may omit the panel pair; legacy summary is the fallback.
+  const panelSummary = getSummaryPanel ?? (async (input: UsageSummaryInput, options?: UsageSummaryPanelOptions) => ({
+    summary: await getSummary(input, options?.refresh, options?.refreshProvider),
+  }))
+  const awaitPanelRefresh = awaitUsageRefresh ?? (async () => {})
+  ipcMain.handle(usageChannels.summaryPanel, (event, input: unknown, options: unknown) => {
+    ownWindow(event)
+    const parsed = usageSummaryInputSchema.safeParse(input)
+    // `{}` and omission are both valid; the schema is strict so only the three
+    // documented keys may cross the boundary.
+    const panelOptions = usageSummaryPanelOptionsSchema.optional().safeParse(options)
+    if (!parsed.success || !panelOptions.success) throw new Error('Invalid usage query')
+    return panelSummary(parsed.data, panelOptions.data)
+  })
+  ipcMain.handle(usageChannels.awaitRefresh, (event, refreshId: unknown) => {
+    ownWindow(event)
+    const parsed = usageRefreshIdSchema.safeParse(refreshId)
+    if (!parsed.success) throw new Error('Invalid refresh id')
+    return awaitPanelRefresh(parsed.data)
   })
   ipcMain.handle(usageChannels.pricingSettings, async (event) => {
     ownWindow(event)

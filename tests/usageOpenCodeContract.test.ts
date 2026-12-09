@@ -9,6 +9,7 @@ import { OPENCODE_READER_VERSION } from '../src/main/usage/readerContract'
 import { fileFingerprint } from '../src/main/usage/scanCache'
 import { resetModelsDevState } from '../src/main/usage/modelsDev'
 import { createUsageService } from '../src/main/usage/service'
+import type { OpenCodeWindowReader } from '../src/main/usage/service'
 
 interface QueuedRead {
   mode: 'replace' | 'delta'
@@ -17,38 +18,31 @@ interface QueuedRead {
   readerVersion?: number
 }
 
-/** Explicit replace/delta results, injected per read. */
+/**
+ * The service owns no in-process SQLite fallback: every OpenCode read comes
+ * from the dedicated reader client. Tests inject its seam explicitly and queue
+ * the exact results the service must apply.
+ */
 const reader = vi.hoisted(() => ({
   responses: [] as unknown[],
-  calls: [] as { previous?: Record<string, number>; readerVersion?: number }[],
+  calls: [] as { file: string; cutoffMs: number; windowStartMs?: number }[],
 }))
 
-vi.mock('../src/main/usage/readers/opencode', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../src/main/usage/readers/opencode')>()
-  return {
-    ...actual,
-    async readOpenCodeDatabaseIncremental(
-      _file: string,
-      _cutoff?: number,
-      previous?: Record<string, number>,
-      previousReaderVersion?: number
-    ) {
-      reader.calls.push({ previous, readerVersion: previousReaderVersion })
-      const next = reader.responses.shift() as QueuedRead | undefined
-      if (!next) throw new Error('no queued OpenCode read')
-      return {
-        mode: next.mode,
-        records: next.records,
-        cursors: next.cursors ?? {},
-        readerVersion: next.readerVersion ?? OPENCODE_READER_VERSION,
-      }
-    },
-    async readOpenCodeDatabase() {
-      const next = reader.responses.shift() as QueuedRead | undefined
-      return next?.records ?? []
-    },
-  }
-})
+const fakeReader: OpenCodeWindowReader = {
+  async read(file, cutoffMs, windowStartMs) {
+    reader.calls.push({ file, cutoffMs, windowStartMs })
+    const next = reader.responses.shift() as QueuedRead | undefined
+    if (!next) throw new Error('no queued OpenCode read')
+    return {
+      mode: next.mode,
+      records: next.records,
+      cursors: next.cursors ?? {},
+      readerVersion: next.readerVersion ?? OPENCODE_READER_VERSION,
+      complete: windowStartMs === undefined,
+    }
+  },
+  async terminate() { /* no child in tests */ },
+}
 
 const cleanups: (() => Promise<void>)[] = []
 const query = { sinceDay: '2026-11-01', untilDay: '2026-11-24', timeZone: 'UTC' }
@@ -85,7 +79,7 @@ async function fixture(): Promise<{
   const opencodeDir = join(home, 'opencode-data')
   await mkdir(opencodeDir, { recursive: true })
   const dbPath = join(opencodeDir, 'opencode.db')
-  // The reader is mocked, so the file only needs a stable fingerprint.
+  // The injected reader owns the parse, so the file only needs a fingerprint.
   await writeFile(dbPath, 'sqlite-placeholder')
   const config = await readConfig(userData)
   config.accounts = [{ id: 'opencode', provider: 'opencode', displayName: 'OpenCode', dataDir: opencodeDir }]
@@ -95,6 +89,7 @@ async function fixture(): Promise<{
     options: {
       home, env: {}, userData, now: () => Date.parse('2026-11-24T00:00:00Z'),
       bundledSnapshot: resolve('resources/models-dev-snapshot.json'),
+      openCodeReader: fakeReader,
     },
   }
 }
@@ -112,19 +107,19 @@ describe('OpenCode replace/delta contract', () => {
       { mode: 'delta', records: [record('c')], cursors: { message: 30 } },
     ]
 
-    const first = await service.getSummary(query)
+    const first = await service.getSummary(query, true)
     expect(first.buckets.find(bucket => bucket.provider === 'opencode')?.records).toBe(2)
-    expect(reader.calls).toEqual([{ previous: undefined, readerVersion: undefined }])
+    expect(reader.calls).toHaveLength(1)
 
     await writeFile(dbPath, 'sqlite-placeholder-grew')
     const replaced = await service.getSummary(query, true)
     expect(replaced.buckets.find(bucket => bucket.provider === 'opencode')?.records).toBe(1)
-    expect(reader.calls[1]).toEqual({ previous: { message: 10 }, readerVersion: OPENCODE_READER_VERSION })
+    expect(reader.calls).toHaveLength(2)
 
     await writeFile(dbPath, 'sqlite-placeholder-grew-again')
     const appended = await service.getSummary(query, true)
     expect(appended.buckets.find(bucket => bucket.provider === 'opencode')?.records).toBe(2)
-    expect(reader.calls[2]).toEqual({ previous: { message: 20 }, readerVersion: OPENCODE_READER_VERSION })
+    expect(reader.calls).toHaveLength(3)
     expect(appended.buckets[0].totals.uncachedInputTokens).toBe(200)
   })
 
@@ -148,11 +143,11 @@ describe('OpenCode replace/delta contract', () => {
     reader.responses = [{ mode: 'replace', records: [record('fresh')], cursors: { message: 9 } }]
 
     const service = createUsageService(options)
-    const summary = await service.getSummary(query)
+    const summary = await service.getSummary(query, true)
     await service.drain()
     expect(summary.buckets.find(bucket => bucket.provider === 'opencode')?.records).toBe(1)
     expect(summary.buckets[0].totals.uncachedInputTokens).toBe(100)
-    expect(reader.calls).toEqual([{ previous: { message: 1 }, readerVersion: undefined }])
+    expect(reader.calls).toHaveLength(1)
 
     const shard = await readFile(join(userData, 'scan-cache-opencode.json'), 'utf8').then(JSON.parse)
     const entry = shard.files[key]

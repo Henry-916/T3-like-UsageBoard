@@ -20,6 +20,10 @@ const usageApi: UsageApi = {
   reportMainLoadFailure: () => ipcRenderer.invoke(usageChannels.mainLoadFailure),
   getSummary: (query, refresh, refreshProvider) =>
     ipcRenderer.invoke(usageChannels.summary, query, refresh, refreshProvider),
+  getSummaryPanel: (query, options) =>
+    ipcRenderer.invoke(usageChannels.summaryPanel, query, options),
+  awaitUsageRefresh: refreshId =>
+    ipcRenderer.invoke(usageChannels.awaitRefresh, refreshId),
   getPricingSettings: () => ipcRenderer.invoke(usageChannels.pricingSettings),
   getPricePresets: () => ipcRenderer.invoke(usageChannels.pricePresets),
   savePricingSettings: (settings) => ipcRenderer.invoke(usageChannels.savePricing, settings),

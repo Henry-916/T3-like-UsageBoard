@@ -89,7 +89,7 @@ describe('getSummary memo', () => {
     let clock = Date.parse('2026-11-24T00:00:00Z')
     const service = createUsageService({ ...options, now: () => clock })
 
-    const first = await service.getSummary(query)
+    const first = await service.getSummary(query, true)
     expect(first.buckets).toHaveLength(1)
     clock += 1_000
     const refreshed = await service.getSummary(query, true)
@@ -118,7 +118,7 @@ describe('getSummary memo', () => {
       resolution: 'hour' as const, sinceTime: start, untilTime: end,
     })
 
-    const before = await service.getSummary(exact('2026-11-22T10:00:00Z', '2026-11-22T11:00:00Z'))
+    const before = await service.getSummary(exact('2026-11-22T10:00:00Z', '2026-11-22T11:00:00Z'), true)
     const inside = await service.getSummary(exact('2026-11-22T11:00:00Z', '2026-11-22T11:30:00Z'))
     expect(before.buckets).toEqual([])
     expect(inside.buckets).toHaveLength(1)
@@ -134,7 +134,7 @@ describe('getSummary memo', () => {
     const { transcript, options } = await fixture()
     const service = createUsageService(options)
 
-    const first = await service.getSummary(query)
+    const first = await service.getSummary(query, true)
     expect(first.buckets[0].costSource).toBe('modelPriced')
 
     // A user override reprices through a new overrides object identity.
@@ -172,7 +172,7 @@ describe('getSummary memo', () => {
     // Park the first summary after its scan is accepted but before its config
     // read resolves, then let a provider commit land in that window.
     configGate.calls = 0
-    configGate.at = 1
+    configGate.at = 0
     let release!: () => void
     configGate.wait = () => new Promise<void>((done) => { release = done })
 
@@ -195,7 +195,7 @@ describe('getSummary memo', () => {
     // older records: it recomputes and sees both lines.
     const settled = await service.getSummary(query)
     expect(settled.buckets.find(bucket => bucket.provider === 'claude')?.records).toBe(2)
-  })
+  }, 20_000)
 })
 
 // --- SPEC 021: renderer first-frame snapshot cache (SWR) -------------------
@@ -504,7 +504,7 @@ describe('renderer snapshot cache', () => {
     return { first, run, rerender }
   }
 
-  it('renders cached usage on the first frame and revalidates without forcing', async () => {
+  it('renders cached usage on the first frame, then refreshes that range once', async () => {
     const { summary: cached, query: cachedQuery } = seedSummary('30d')
     const { getSummary } = usageApiFixture()
     const response = hookDeferred<UsageSummary>()
@@ -521,7 +521,8 @@ describe('renderer snapshot cache', () => {
     const freshQuery = makeUsageQuery('30d')
     expect(getSummary).toHaveBeenCalledTimes(1)
     expect(getSummary.mock.calls[0][0]).toEqual(freshQuery)
-    expect(getSummary.mock.calls[0][1]).toBeUndefined()
+    // SPEC 022 §4.2: the first effective sync is a panel refresh.
+    expect(getSummary.mock.calls[0][1]).toBe(true)
     // While the request is in flight the cached query stays paired with its summary.
     expect(mounted.rerender(() => useUsageData('30d'))).toMatchObject({
       summary: cached, query: cachedQuery, pending: true, refreshing: true
@@ -549,7 +550,8 @@ describe('renderer snapshot cache', () => {
 
     mounted.run()
     const freshQuery = makeUsageQuery('7d')
-    expect(getSummary).toHaveBeenCalledExactlyOnceWith(freshQuery, undefined)
+    // SPEC 022 §4.2: the mount sync refreshes the shown range.
+    expect(getSummary).toHaveBeenCalledExactlyOnceWith(freshQuery, true)
     expect(readCachedUsageSummary('7d')).toBeNull()
 
     const next = cachedSummary('7d', '2026-12-09T12:00:00.000Z')

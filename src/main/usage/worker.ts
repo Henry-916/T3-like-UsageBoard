@@ -3,6 +3,7 @@ import { setModelsDevFetcher } from './modelsDev'
 import type { ModelsDevFetchRequest, ModelsDevFetchResponse } from './modelsDev'
 import { createUsageService } from './service'
 import type { UsageServiceOptions } from './service'
+import type { UsageSummaryInput, UsageSummaryPanelOptions, UsageSummaryPanelResult } from '../../shared/types'
 import type { UsageWorkerFetchAnswer, UsageWorkerMessage, UsageWorkerRequest } from './workerProtocol'
 
 const port = parentPort
@@ -28,7 +29,20 @@ function abandonPendingFetches(): void {
   pendingFetches.clear()
 }
 
-const service = createUsageService(workerData as UsageServiceOptions)
+const service = createUsageService(workerData as UsageServiceOptions & { generation?: number })
+
+/**
+ * The two-stage panel entry points belong to the service lane (SPEC 022 §2).
+ * Kept optional so a worker built against an older service still serves the
+ * legacy summary path instead of failing to start.
+ */
+const panel = service as typeof service & {
+  getSummaryPanel?(
+    query: UsageSummaryInput,
+    options?: UsageSummaryPanelOptions
+  ): Promise<UsageSummaryPanelResult>
+  awaitUsageRefresh?(refreshId: string): Promise<void>
+}
 
 /**
  * Overlapping drain requests (a 5-minute retry that lands while the previous
@@ -67,12 +81,28 @@ port.on('message', async (message: UsageWorkerRequest | UsageWorkerMessage | Usa
     else port.postMessage({ id: request.id, error: 'Unable to drain usage scanner' })
     return
   }
+  if (request.type === 'awaitRefresh') {
+    // A stale generation id or a failed background task still settles the wait:
+    // the renderer must stop spinning instead of awaiting forever.
+    try {
+      await panel.awaitUsageRefresh?.(request.refreshId)
+    } catch { /* The wait is over either way. */ }
+    port.postMessage({ id: request.id, refreshed: true })
+    return
+  }
   try {
     if (request.type === 'presets') {
       result = { id: request.id, presets: await service.getPricePresets() }
     } else if (request.type === 'warmup') {
       await service.warmup()
       result = { id: request.id, warmed: true }
+    } else if (request.twoPhase !== undefined && panel.getSummaryPanel) {
+      const { summary, refreshId } = await panel.getSummaryPanel(request.query, {
+        refresh: request.refresh,
+        ...(request.refreshProvider ? { refreshProvider: request.refreshProvider } : {}),
+        twoPhase: request.twoPhase,
+      })
+      result = { id: request.id, summary, ...(refreshId ? { refreshId } : {}) }
     } else {
       result = {
         id: request.id,
