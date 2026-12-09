@@ -14,6 +14,7 @@ import { useLimitsData } from './hooks/useLimitsData'
 import { useSafeToEvict } from './hooks/useSafeToEvict'
 import { useUpdates } from './hooks/useUpdates'
 import { useUsageData } from './hooks/useUsageData'
+import { readCachedUiHints, writeCachedUiHints, type CachedUiHints } from './rendererSnapshotCache'
 import { isSafeToEvict } from './safeToEvict'
 import { ranges, visibleUsage, type UsageRange, type UsageView } from './usagePresentation'
 
@@ -24,11 +25,12 @@ declare global {
 type Modal = AppModal
 
 export function App() {
-  const [range, setRange] = useState<UsageRange>('30d')
-  const [view, setView] = useState<UsageView>('cost')
+  const [initialUiHints] = useState(readCachedUiHints)
+  const [range, setRange] = useState<UsageRange>(initialUiHints.window ?? '30d')
+  const [view, setView] = useState<UsageView>(initialUiHints.tab ?? 'cost')
   const [preferencesReady, setPreferencesReady] = useState(false)
   const modifiedPreferences = useRef({ window: false, tab: false, hiddenProviders: false })
-  const [hiddenProviders, setHiddenProviders] = useState<UsageProviderKind[]>([])
+  const [hiddenProviders, setHiddenProviders] = useState<UsageProviderKind[]>(initialUiHints.hiddenProviders ?? [])
   const hiddenProviderSet = useMemo(() => new Set(hiddenProviders), [hiddenProviders])
   const [modal, setModal] = useState<Modal | null>(null)
   const [windowError, setWindowError] = useState('')
@@ -125,11 +127,20 @@ export function App() {
     let active = true
     void window.usageApi.getUiPreferences().then(preferences => {
       if (!active) return
-      if (preferences.window && !modifiedPreferences.current.window) setRange(preferences.window)
-      if (preferences.tab && !modifiedPreferences.current.tab) setView(preferences.tab)
-      if (preferences.hiddenProviders && !modifiedPreferences.current.hiddenProviders) {
-        setHiddenProviders([...new Set(preferences.hiddenProviders)])
+      const confirmed: CachedUiHints = {}
+      if (!modifiedPreferences.current.window) {
+        confirmed.window = preferences.window
+        setRange(preferences.window ?? '30d')
       }
+      if (!modifiedPreferences.current.tab) {
+        confirmed.tab = preferences.tab
+        setView(preferences.tab ?? 'cost')
+      }
+      if (!modifiedPreferences.current.hiddenProviders) {
+        confirmed.hiddenProviders = preferences.hiddenProviders && [...new Set(preferences.hiddenProviders)]
+        setHiddenProviders(confirmed.hiddenProviders ?? [])
+      }
+      writeCachedUiHints(confirmed)
     }).catch(() => undefined).finally(() => {
       if (active) setPreferencesReady(true)
     })
@@ -172,18 +183,21 @@ export function App() {
   const selectRange = useCallback((next: UsageRange) => {
     modifiedPreferences.current.window = true
     setRange(next)
+    writeCachedUiHints({ window: next })
     void window.usageApi.saveUiPreferences({ window: next }).catch(() => undefined)
   }, [])
 
   const selectView = useCallback((next: UsageView) => {
     modifiedPreferences.current.tab = true
     setView(next)
+    writeCachedUiHints({ tab: next })
     void window.usageApi.saveUiPreferences({ tab: next }).catch(() => undefined)
   }, [])
 
   const selectHiddenProviders = useCallback((next: UsageProviderKind[]) => {
     modifiedPreferences.current.hiddenProviders = true
     setHiddenProviders(next)
+    writeCachedUiHints({ hiddenProviders: next })
     void window.usageApi.saveUiPreferences({ hiddenProviders: next }).catch(() => undefined)
   }, [])
 

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react'
 import type { UsageProviderKind, UsageSummary, UsageSummaryInput } from '../../shared/types'
+import { readCachedUsageSummary, writeCachedUsageSummary } from '../rendererSnapshotCache'
 import { makeUsageQuery, type UsageRange } from '../usagePresentation'
 
 interface UsageData {
@@ -11,15 +12,22 @@ interface UsageData {
   failed: boolean
 }
 
+function pendingRange(range: UsageRange, current?: UsageData): UsageData {
+  const cached = current?.range === range && current.summary && current.query
+    ? current : readCachedUsageSummary(range)
+  return {
+    range, summary: cached?.summary ?? null, query: cached?.query ?? null,
+    pending: true, refreshing: cached !== null, failed: false
+  }
+}
+
 /**
  * @param preserveHourlyAnchor keep an open hourly period's exact bin anchor for
  * external refresh requests (for example the app menu), so its hourStart keys
  * do not move under the open period/model/prices stack.
  */
 export function useUsageData(range: UsageRange, preserveHourlyAnchor = false, enabled = true) {
-  const [data, setData] = useState<UsageData>({
-    range, summary: null, query: null, pending: true, refreshing: false, failed: false
-  })
+  const [data, setData] = useState(() => pendingRange(range))
   const sequence = useRef(0)
   const latest = useRef<{ range: UsageRange; query: UsageSummaryInput } | null>(null)
   const scanning = useRef<Promise<UsageSummary> | null>(null)
@@ -28,7 +36,6 @@ export function useUsageData(range: UsageRange, preserveHourlyAnchor = false, en
   const read = useCallback(async (reason: 'range' | 'refresh' | 'pricing' | 'period') => {
     if (!enabled) return
     const id = ++sequence.current
-    const keep = reason !== 'range'
     const previous = latest.current?.range === range ? latest.current : null
     // A period refresh must keep the exact rolling-hour anchor, otherwise every
     // hourStart key would move and the open period would match no bucket.
@@ -37,9 +44,10 @@ export function useUsageData(range: UsageRange, preserveHourlyAnchor = false, en
       : makeUsageQuery(range)
     const force = reason === 'refresh' || reason === 'period'
     latest.current = { range, query }
-    setData((current) => ({
-      range, query: keep && current.range === range ? current.query : null,
-      summary: keep && current.range === range ? current.summary : null,
+    // Keep the displayed snapshot on its original timeline until the fresh query resolves.
+    setData((current) => reason === 'range' ? pendingRange(range, current) : ({
+      range, query: current.range === range ? current.query : null,
+      summary: current.range === range ? current.summary : null,
       pending: true, refreshing: force, failed: false
     }))
     let request: Promise<UsageSummary> | undefined
@@ -52,7 +60,10 @@ export function useUsageData(range: UsageRange, preserveHourlyAnchor = false, en
       request = window.usageApi.getSummary(query, force ? true : undefined)
       if (force) scanning.current = request
       const summary = await request
-      if (id === sequence.current) setData({ range, summary, query, pending: false, refreshing: false, failed: false })
+      if (id === sequence.current) {
+        setData({ range, summary, query, pending: false, refreshing: false, failed: false })
+        writeCachedUsageSummary(range, query, summary)
+      }
     } catch {
       if (id === sequence.current) setData((previous) => ({ ...previous, pending: false, refreshing: false, failed: true }))
     } finally {
@@ -102,6 +113,7 @@ export function useUsageData(range: UsageRange, preserveHourlyAnchor = false, en
       const summary = await window.usageApi.getSummary(query, true, provider)
       if (id !== sequence.current) return
       setData({ range, summary, query, pending: false, refreshing: false, failed: false })
+      writeCachedUsageSummary(range, query, summary)
     } catch {
       if (id === sequence.current) {
         setData((previous) => ({ ...previous, pending: false, refreshing: false, failed: true }))
@@ -111,10 +123,12 @@ export function useUsageData(range: UsageRange, preserveHourlyAnchor = false, en
     void window.usageApi.getSummary(query, true).then((next) => {
       if (id !== sequence.current) return
       setData({ range, summary: next, query, pending: false, refreshing: false, failed: false })
+      writeCachedUsageSummary(range, query, next)
     }).catch(() => undefined)
   }, [enabled, range])
 
-  return { ...(enabled && data.range === range ? data : {
-    range, summary: null, query: null, pending: true, refreshing: false, failed: false
-  }), refresh, refreshPeriod, reprice, refreshProvider }
+  const visible = data.range !== range ? pendingRange(range)
+    : enabled || (data.summary && data.query) ? data
+    : { range, summary: null, query: null, pending: true, refreshing: false, failed: false }
+  return { ...visible, refresh, refreshPeriod, reprice, refreshProvider }
 }
