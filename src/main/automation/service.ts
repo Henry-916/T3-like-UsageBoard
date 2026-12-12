@@ -21,9 +21,10 @@ const MINUTE = 60_000
 const HOUR = 60 * MINUTE
 /** SPEC 020 §5.1: a weekly window without a reported duration falls back to one week. */
 const WEEKLY_FALLBACK_MINUTES = 7 * 24 * 60
+const SESSION_FALLBACK_MINUTES = 5 * 60
 const RESET_REFRESH_LAG = 15_000
 const UNTOUCHED_TOLERANCE = 90_000
-const EXPIRED_TOLERANCE = 30_000
+const SESSION_START_ALIGNMENT_SLOP = 5_000
 const WAKEUP_COOLDOWN = 4 * HOUR
 const WAKEUP_RETRY_MS = 5 * MINUTE
 const AUTO_REDEEM_LEAD = 5 * MINUTE
@@ -379,14 +380,40 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
   }
 
   function durationMs(window: LimitWindow): number {
-    return (window.windowDurationMins ?? WEEKLY_FALLBACK_MINUTES) * MINUTE
+    const fallback = window.kind === 'session' ? SESSION_FALLBACK_MINUTES : WEEKLY_FALLBACK_MINUTES
+    return (window.windowDurationMins ?? fallback) * MINUTE
   }
 
   function windowKey(account: LimitAccountReading, window: LimitWindow): string {
     return `${account.provider}:${accountKeyFor(account)}:${window.id}`
   }
 
-  /** Condition 4 of the SPEC: a reset reading where the new countdown has not started yet. */
+  /**
+   * For Codex, a manual request right after reset (within `UNTOUCHED_TOLERANCE`) can consume 5-hour
+   * quota while weekly still rounds to 0%. Block only when the 5-hour window started with (or
+   * after) this weekly cycle, so older pre-reset 5-hour usage never suppresses a weekly reset.
+   */
+  function codexSessionAlreadyStartedCycle(
+    account: LimitAccountReading,
+    base: number,
+    weeklyStart?: number
+  ): boolean {
+    if (account.provider !== 'codex') return false
+    return account.windows.some(session => {
+      if (session.kind !== 'session' || !Number.isFinite(session.usedPercent) || session.usedPercent <= 0) return false
+      const sessionReset = Date.parse(session.resetsAt ?? '')
+      if (!Number.isFinite(sessionReset)) return true
+      const sessionDuration = durationMs(session)
+      if (Math.abs(sessionReset - base - sessionDuration) > UNTOUCHED_TOLERANCE) return false
+      const sessionStart = sessionReset - sessionDuration
+      return weeklyStart === undefined || sessionStart >= weeklyStart - SESSION_START_ALIGNMENT_SLOP
+    })
+  }
+
+  /**
+   * A runtime drop from consumed -> 0% where the new weekly countdown has not started yet.
+   * Covers both natural expiration and early resets (official reset / reset credit).
+   */
   function isResetTransition(
     account: LimitAccountReading,
     window: LimitWindow,
@@ -394,30 +421,21 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
     nowMs: number
   ): boolean {
     if (!previous || previous.usedPercent <= 0) return false
-    if (window.usedPercent !== 0) return false
-    const checkedAt = Date.parse(account.checkedAt)
-    const base = Number.isFinite(checkedAt) ? checkedAt : nowMs
-    const duration = durationMs(window)
-    const currentReset = Date.parse(window.resetsAt ?? '')
-    const previousReset = Date.parse(previous.resetsAt ?? '')
-    const nearBoundary = Number.isFinite(currentReset)
-      && Math.abs(currentReset - base - duration) <= UNTOUCHED_TOLERANCE
-    const untouched = !window.resetsAt
-      || (Number.isFinite(previousReset) && nowMs >= previousReset - EXPIRED_TOLERANCE && nearBoundary)
-    if (!untouched) return false
-    return !(Number.isFinite(currentReset) && currentReset < base + duration - UNTOUCHED_TOLERANCE)
+    return isWindowUnstarted(account, window, nowMs)
   }
 
-  /** Retry eligibility cannot rely on the previous reading, so use only the current boundary. */
+  /** Transition and retry eligibility based on the current reading's unstarted-window boundary. */
   function isWindowUnstarted(account: LimitAccountReading, window: LimitWindow, nowMs: number): boolean {
     if (window.usedPercent !== 0) return false
-    if (!window.resetsAt) return true
-    const reset = Date.parse(window.resetsAt)
-    if (!Number.isFinite(reset)) return true
     const checkedAt = Date.parse(account.checkedAt)
     const base = Number.isFinite(checkedAt) ? checkedAt : nowMs
-    if (reset <= base) return true
-    return Math.abs(reset - base - durationMs(window)) <= UNTOUCHED_TOLERANCE
+    if (!window.resetsAt) return !codexSessionAlreadyStartedCycle(account, base)
+    const reset = Date.parse(window.resetsAt)
+    if (!Number.isFinite(reset)) return !codexSessionAlreadyStartedCycle(account, base)
+    if (reset <= base) return !codexSessionAlreadyStartedCycle(account, base)
+    const duration = durationMs(window)
+    if (Math.abs(reset - base - duration) > UNTOUCHED_TOLERANCE) return false
+    return !codexSessionAlreadyStartedCycle(account, base, reset - duration)
   }
 
   function buildSnapshot(): AutomationSnapshot {

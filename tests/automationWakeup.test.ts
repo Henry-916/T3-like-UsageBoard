@@ -383,6 +383,115 @@ describe('wakeup transition state machine', () => {
     expect(harness.wakeup).not.toHaveBeenCalled()
   })
 
+  it('wakes on an early Codex weekly reset before the previous resetsAt expires', async () => {
+    const fiveHours = 5 * 3_600_000
+    const threeDays = 3 * 24 * 3_600_000
+    const before = report([account({
+      windows: [
+        window({ id: 'primary', kind: 'session', label: '5-Hour', usedPercent: 8, windowDurationMins: 300, resetsAt: new Date(T0 + 4 * 3_600_000).toISOString() }),
+        window({ id: 'secondary', kind: 'weekly', label: 'Weekly', usedPercent: 46, windowDurationMins: 10080, resetsAt: new Date(T0 + threeDays).toISOString() })
+      ]
+    })])
+    const pollAt = T0 + 5 * 60_000
+    const after = report([account({
+      windows: [
+        window({ id: 'primary', kind: 'session', label: '5-Hour', usedPercent: 0, windowDurationMins: 300, resetsAt: new Date(pollAt + fiveHours).toISOString() }),
+        window({ id: 'secondary', kind: 'weekly', label: 'Weekly', usedPercent: 0, windowDurationMins: 10080, resetsAt: new Date(pollAt + WEEK).toISOString() })
+      ]
+    }, pollAt)], { checkedAt: new Date(pollAt).toISOString() })
+    const harness = await setup({ refresh: async () => after })
+    harness.setLatest(before)
+    harness.service.observe(before)
+    await harness.service.idle()
+
+    harness.clock.setNow(pollAt)
+    harness.setLatest(after)
+    harness.service.observe(after)
+    await harness.service.idle()
+
+    expect(harness.wakeup).toHaveBeenCalledTimes(1)
+    expect(harness.wakeup.mock.calls[0][1]).toMatchObject({ id: 'secondary', kind: 'weekly' })
+  })
+
+  it('wakes when a weekly reset reports an already-elapsed resetsAt timestamp', async () => {
+    const before = report([account({
+      windows: [window({ id: 'secondary', kind: 'weekly', label: 'Weekly', usedPercent: 46, windowDurationMins: 10080, resetsAt: new Date(T0 + 3 * 24 * 3_600_000).toISOString() })]
+    })])
+    const pollAt = T0 + 5 * 60_000
+    const after = report([account({
+      windows: [window({ id: 'secondary', kind: 'weekly', label: 'Weekly', usedPercent: 0, windowDurationMins: 10080, resetsAt: new Date(pollAt - 10_000).toISOString() })]
+    }, pollAt)], { checkedAt: new Date(pollAt).toISOString() })
+    const harness = await setup({ refresh: async () => after })
+    harness.setLatest(before)
+    harness.service.observe(before)
+    await harness.service.idle()
+
+    harness.clock.setNow(pollAt)
+    harness.setLatest(after)
+    harness.service.observe(after)
+    await harness.service.idle()
+
+    expect(harness.wakeup).toHaveBeenCalledTimes(1)
+  })
+
+  it('skips Codex wakeup when a manual request already started the new 5-hour and weekly cycle', async () => {
+    const fiveHours = 5 * 3_600_000
+    const before = report([account({
+      windows: [
+        window({ id: 'primary', kind: 'session', label: '5-Hour', usedPercent: 8, windowDurationMins: 300, resetsAt: new Date(T0 + 4 * 3_600_000).toISOString() }),
+        window({ id: 'secondary', kind: 'weekly', label: 'Weekly', usedPercent: 46, windowDurationMins: 10080, resetsAt: new Date(T0 + 3 * 24 * 3_600_000).toISOString() })
+      ]
+    })])
+    const manualAt = T0 + 4 * 60_000
+    const pollAt = manualAt + 61_000
+    const after = report([account({
+      windows: [
+        window({ id: 'primary', kind: 'session', label: '5-Hour', usedPercent: 2, windowDurationMins: 300, resetsAt: new Date(manualAt + fiveHours).toISOString() }),
+        window({ id: 'secondary', kind: 'weekly', label: 'Weekly', usedPercent: 0, windowDurationMins: 10080, resetsAt: new Date(manualAt + WEEK).toISOString() })
+      ]
+    }, pollAt)], { checkedAt: new Date(pollAt).toISOString() })
+    const harness = await setup({ refresh: async () => after })
+    harness.setLatest(before)
+    harness.service.observe(before)
+    await harness.service.idle()
+
+    harness.clock.setNow(pollAt)
+    harness.setLatest(after)
+    harness.service.observe(after)
+    await harness.service.idle()
+
+    expect(harness.wakeup).not.toHaveBeenCalled()
+  })
+
+  it('still wakes Codex weekly reset when pre-reset 5-hour usage remains active from earlier', async () => {
+    const fiveHours = 5 * 3_600_000
+    const earlierSessionStart = T0 - 3_600_000
+    const before = report([account({
+      windows: [
+        window({ id: 'primary', kind: 'session', label: '5-Hour', usedPercent: 8, windowDurationMins: 300, resetsAt: new Date(earlierSessionStart + fiveHours).toISOString() }),
+        window({ id: 'secondary', kind: 'weekly', label: 'Weekly', usedPercent: 46, windowDurationMins: 10080, resetsAt: new Date(T0 + 60_000).toISOString() })
+      ]
+    })])
+    const pollAt = T0 + 75_000
+    const after = report([account({
+      windows: [
+        window({ id: 'primary', kind: 'session', label: '5-Hour', usedPercent: 8, windowDurationMins: 300, resetsAt: new Date(earlierSessionStart + fiveHours).toISOString() }),
+        window({ id: 'secondary', kind: 'weekly', label: 'Weekly', usedPercent: 0, windowDurationMins: 10080, resetsAt: new Date(pollAt + WEEK).toISOString() })
+      ]
+    }, pollAt)], { checkedAt: new Date(pollAt).toISOString() })
+    const harness = await setup({ refresh: async () => after })
+    harness.setLatest(before)
+    harness.service.observe(before)
+    await harness.service.idle()
+
+    harness.clock.setNow(pollAt)
+    harness.setLatest(after)
+    harness.service.observe(after)
+    await harness.service.idle()
+
+    expect(harness.wakeup).toHaveBeenCalledTimes(1)
+  })
+
   it('isolates Antigravity families and wakes each weekly quota independently', async () => {
     const windows = (gemini: number, threeP: number): LimitWindow[] => [
       window({ id: 'gemini-weekly', kind: 'weekly', label: 'Gemini · Weekly', usedPercent: gemini }),
