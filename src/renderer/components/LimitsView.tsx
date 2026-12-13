@@ -49,13 +49,14 @@ const byAccountOrder = (a: AccountColumn, b: AccountColumn) =>
   Number(Boolean(b.current)) - Number(Boolean(a.current)) ||
   a.displayName.localeCompare(b.displayName, 'zh-CN') || a.id.localeCompare(b.id)
 
-export function LimitsView({ report, hiddenProviders, loading, refreshing, failed, onRefresh, onReport, onOpenAccounts }: {
+export function LimitsView({ report, hiddenProviders, loading, refreshing, failed, onRefresh, onAfterSwitch, onReport, onOpenAccounts }: {
   report: LimitsReport | null
   hiddenProviders: ReadonlySet<UsageProviderKind>
   loading: boolean
   refreshing: boolean
   failed: boolean
   onRefresh: () => void
+  onAfterSwitch?: () => void
   onReport: (report: LimitsReport) => void
   onOpenAccounts: () => void
 }) {
@@ -263,7 +264,7 @@ export function LimitsView({ report, hiddenProviders, loading, refreshing, faile
     try {
       await window.usageApi.switchAccount(switchTarget.id)
       setSwitchTarget(null)
-      onRefresh()
+      ;(onAfterSwitch ?? onRefresh)()
     } catch (error) {
       setSwitchError(accountSwitchErrorMessage(error))
     } finally {

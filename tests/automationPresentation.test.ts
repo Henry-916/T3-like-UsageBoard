@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import type { AutomationHistoryEntry } from '../src/shared/automationTypes'
 import {
-  AUTOMATION_CLEAR_CONFIRM_MS, automationDurationDetail, automationHistoryAction, automationHistoryGroups,
-  automationHistoryMatches, automationHistoryMatchesAction, automationHistoryNote, automationHistoryTimestamp,
-  automationHistoryTitle
+  AUTOMATION_CLEAR_CONFIRM_MS, automationDurationDetail, automationHistoryAction, automationHistoryActionOptions,
+  automationHistoryGroups, automationHistoryMatches, automationHistoryMatchesAction, automationHistoryNote,
+  automationHistoryTimestamp, automationHistoryTitle
 } from '../src/renderer/automationPresentation'
 
 /** A local wall-clock moment, so the expectations hold in every timezone. */
@@ -56,20 +56,19 @@ describe('execution history presentation', () => {
       .toEqual([failed])
   })
 
-  it('matches action filter categories for Codex and Antigravity runs', () => {
+  it('matches the Codex-only action filters while legacy Antigravity rows stay under 全部', () => {
     const redeem = entry({ kind: 'codex_credit_redeem', provider: 'codex', windowLabel: '自动重置' })
     const cancel = entry({ kind: 'codex_credit_cancel', provider: 'codex', windowLabel: '自动重置', outcome: 'cancelled' })
     const codexWeekly = entry({ kind: 'wakeup', provider: 'codex', windowLabel: 'Weekly' })
     const gemini = entry({ kind: 'wakeup', provider: 'antigravity', windowLabel: 'Gemini · Weekly' })
-    const geminiArgon = entry({ kind: 'wakeup', provider: 'antigravity', windowLabel: 'Gemini Argon · Weekly' })
     const claudeGpt = entry({ kind: 'wakeup', provider: 'antigravity', windowLabel: 'Claude & GPT · Weekly' })
-    const all = [redeem, cancel, codexWeekly, gemini, geminiArgon, claudeGpt]
+    const all = [redeem, cancel, codexWeekly, gemini, claudeGpt]
 
-    expect(all.filter((item) => automationHistoryMatchesAction(item, 'all'))).toHaveLength(6)
+    expect(all.filter((item) => automationHistoryMatchesAction(item, 'all'))).toHaveLength(5)
     expect(all.filter((item) => automationHistoryMatchesAction(item, 'codex-redeem'))).toEqual([redeem, cancel])
     expect(all.filter((item) => automationHistoryMatchesAction(item, 'codex-weekly'))).toEqual([codexWeekly])
-    expect(all.filter((item) => automationHistoryMatchesAction(item, 'antigravity-gemini'))).toEqual([gemini, geminiArgon])
-    expect(all.filter((item) => automationHistoryMatchesAction(item, 'antigravity-claude-gpt'))).toEqual([claudeGpt])
+    expect(automationHistoryActionOptions.map((option) => option.value))
+      .toEqual(['all', 'codex-redeem', 'codex-weekly'])
   })
 
   it('leads with the window label and falls back to Weekly or 自动重置', () => {

@@ -173,19 +173,6 @@ export function retainedAntigravityScrubs(): number {
   return retainedScrubs.size
 }
 
-/**
- * Cross-module hook (SPEC 018 §2.3.2): the wakeup executor joins the SAME per-credential queue,
- * so its sandbox run and token write-back can never interleave with a quota probe.
- */
-export function serializeAntigravityCredential<T>(key: string, task: () => Promise<T>): Promise<T> {
-  return serialize(key, task)
-}
-
-/** Cross-module hook (SPEC 018 §2.3.2): cover a wakeup sandbox with `waitForAntigravityRenewals()`. */
-export function trackAntigravityJob<T>(promise: Promise<T>): Promise<T> {
-  return track(promise)
-}
-
 /** Host-safe environment and scratch root are created by `accounts/antigravityCli`. */
 
 /**

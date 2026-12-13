@@ -256,7 +256,8 @@ export function App() {
           )}
           {view === 'limits' ? <LimitsView report={limits.report} hiddenProviders={hiddenProviderSet} loading={limits.loading}
             refreshing={limits.refreshing} failed={limits.failed}
-            onRefresh={() => limits.refresh({ includeInactiveAntigravity: true })} onReport={limits.applyReport}
+            onRefresh={() => limits.refresh({ includeInactiveAntigravity: true })} onAfterSwitch={() => limits.refresh()}
+            onReport={limits.applyReport}
             onOpenAccounts={() => setModal({ kind: 'settings', section: 'accounts' })} /> :
             summary && query ? <CostTokenView summary={summary} query={query} metric={metric} hiddenProviders={hiddenProviderSet}
               costDisplay={costDisplay} pending={pending} onModel={(model) => setModal({ kind: 'model', model })}

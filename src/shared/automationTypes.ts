@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import type { UsageProviderKind } from './types'
 
-export const wakeupProviderSchema = z.enum(['antigravity', 'codex'])
+export const wakeupProviderSchema = z.enum(['codex'])
 export type WakeupProvider = z.infer<typeof wakeupProviderSchema>
 
 export const codexLeadMinutesSchema = z.union([
@@ -11,13 +11,12 @@ export const codexLeadMinutesSchema = z.union([
 ])
 export type CodexLeadMinutes = z.infer<typeof codexLeadMinutesSchema>
 
-const providers = { antigravity: false, codex: false }
+const providers = { codex: false }
 const excludedAccountIds = z.array(z.string().trim().min(1)).default([])
 
 export const automationSettingsSchema = z.object({
   resetWakeup: z.object({
     providers: z.object({
-      antigravity: z.boolean().default(false),
       codex: z.boolean().default(false)
     }).default(providers),
     excludedAccountIds

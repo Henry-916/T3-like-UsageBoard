@@ -6,6 +6,21 @@ import { createLimitsService, createProbeLimiter } from '../src/main/limits/serv
 import type { LimitsProbeContext, LimitsProbeResult, LimitsReport } from '../src/shared/limitsTypes'
 import type { DiscoveredAccount } from '../src/shared/types'
 
+/**
+ * SPEC 023 §2.2 makes inactive Antigravity probes serialized with a real 3–6 s stagger and a
+ * 10-minute cooldown. The suite opts out of both by default so unrelated tests stay fast; the
+ * dedicated tests below pass the real seams explicitly.
+ */
+type LimitsServiceOptions = Parameters<typeof createLimitsService>[0]
+function createFastLimitsService(options: LimitsServiceOptions) {
+  return createLimitsService({
+    inactiveAntigravityCooldownMs: 0,
+    antigravityInactiveDelayMs: () => 0,
+    delay: async () => undefined,
+    ...options
+  })
+}
+
 test('deduplicates identities, keeps last-good on failure and removes disabled accounts immediately', async () => {
   const native: DiscoveredAccount = { id: 'native', provider: 'antigravity', displayName: 'Native', enabled: true, origin: 'native' }
   const legacy: DiscoveredAccount = { ...native, id: 'legacy', origin: 'manual', displayName: 'Legacy' }
@@ -20,7 +35,7 @@ test('deduplicates identities, keeps last-good on failure and removes disabled a
   const probe = async (account: DiscoveredAccount): Promise<LimitsProbeResult> =>
     nativeExpired && account.id === 'native' ? { kind: 'failed', reason: 'expired' } : offline ? { kind: 'failed' } : ok
   const updates: LimitsReport[] = []
-  const service = createLimitsService({
+  const service = createFastLimitsService({
     discover: async () => discovered,
     probes: { antigravity: probe, codex: probe, claude: probe, opencode: probe },
     readCredential: async () => undefined, getManualApiKey: async () => undefined,
@@ -70,7 +85,7 @@ test('switch drains a running probe, blocks new quota work, and refreshes after 
     return ok
   })
   const redeem = vi.fn(async () => 'reset' as const)
-  const service = createLimitsService({
+  const service = createFastLimitsService({
     discover: async () => [representative], probes: { codex: probe, antigravity: unsupported, claude: unsupported, opencode: unsupported },
     getManualApiKey: async () => undefined, readCredential: async () => undefined,
     consumeCodexCredit: redeem, onUpdate: () => undefined
@@ -108,7 +123,7 @@ test('reset credit pins a discovered account and waits for confirmed quota and c
     }
   }
   let clock = Date.parse('2026-11-24T02:00:00Z')
-  const service = createLimitsService({
+  const service = createFastLimitsService({
     discover: async () => [codex, native], consumeCodexCredit, resetRecheckDelaysMs: [0, 0, 0],
     now: () => ++clock, readCredential: async () => undefined, getManualApiKey: async () => undefined,
     onUpdate: () => undefined, probes: { codex: probe, antigravity: unsupported, opencode: unsupported, claude: unsupported }
@@ -143,7 +158,7 @@ test('automation waits for switch and manual redemption, then checks and pins th
     resetCreditsExpiresAt: new Date(now + 300_000).toISOString(),
     windows: [{ id: 'session', kind: 'session', label: '5-Hour', usedPercent: 20 }]
   }))
-  const service = createLimitsService({
+  const service = createFastLimitsService({
     discover: async () => [codex], consumeCodexCredit: consume, now: () => now,
     readCredential: async () => undefined, getManualApiKey: async () => undefined, onUpdate: () => undefined,
     probes: { codex: probe, antigravity: unsupported, opencode: unsupported, claude: unsupported }
@@ -186,7 +201,7 @@ test('automation waits for switch and manual redemption, then checks and pins th
 test('an unconfirmed reset returns a warning without submitting another redemption', async () => {
   const codex: DiscoveredAccount = { ...native, id: 'codex', provider: 'codex' }
   const consumeCodexCredit = vi.fn(async () => 'reset' as const)
-  const service = createLimitsService({
+  const service = createFastLimitsService({
     discover: async () => [codex], consumeCodexCredit, resetRecheckDelaysMs: [0, 0, 0, 0],
     readCredential: async () => undefined, getManualApiKey: async () => undefined, onUpdate: () => undefined,
     probes: { codex: async () => ok, antigravity: unsupported, opencode: unsupported, claude: unsupported }
@@ -202,7 +217,7 @@ test('suppresses only issues with a healthy same-provider name or known identity
   const otherProvider: DiscoveredAccount = { ...native, id: 'codex', provider: 'codex' }
   let fail = false
   let fallback: LimitsProbeResult = { kind: 'failed', reason: 'expired' }
-  const service = createLimitsService({
+  const service = createFastLimitsService({
     discover: async () => [native, legacy, sameName, otherProvider],
     readCredential: async () => undefined, getManualApiKey: async () => undefined, onUpdate: () => undefined,
     probes: {
@@ -234,7 +249,7 @@ test('restores stale readings before probing and persists disabled or removed ro
       onUpdate: () => undefined, now: () => now,
       probes: { antigravity: async () => result, codex: unsupported, claude: unsupported, opencode: unsupported }
     }
-    const original = createLimitsService(options)
+    const original = createFastLimitsService(options)
     await original.refresh({ includeInactiveAntigravity: true })
     now += 10_000
     await original.refresh({ includeInactiveAntigravity: true })
@@ -246,7 +261,7 @@ test('restores stale readings before probing and persists disabled or removed ro
 
     discovered = [native, { ...legacy, enabled: false }]
     result = { kind: 'failed', reason: 'expired' }
-    const restored = createLimitsService(options)
+    const restored = createFastLimitsService(options)
     await restored.ready
     const account = expect.objectContaining({
       id: 'native', checkedAt: new Date(now).toISOString(), stale: true,
@@ -272,7 +287,7 @@ test('restores stale readings before probing and persists disabled or removed ro
 })
 
 test('a hung probe times out without dropping the other provider', async () => {
-  const service = createLimitsService({
+  const service = createFastLimitsService({
     discover: async () => [
       { id: 'slow', displayName: 'Slow', provider: 'claude', enabled: true, origin: 'native' },
       { id: 'okay', displayName: 'Okay', provider: 'opencode', enabled: true, origin: 'native' }
@@ -301,7 +316,7 @@ test('restores stale display-only cache and persists removal across hydration an
   const probe = async (): Promise<LimitsProbeResult> => ({
     kind: 'ok', windows: [{ id: 'weekly', kind: 'weekly', label: 'Weekly', usedPercent: 42 }]
   })
-  const create = (onUpdate: (report: LimitsReport) => void = () => undefined) => createLimitsService({
+  const create = (onUpdate: (report: LimitsReport) => void = () => undefined) => createFastLimitsService({
     userData, onUpdate, discover: async () => discovered,
     probes: { antigravity: probe, claude: probe, codex: probe, opencode: probe },
     readCredential: async () => undefined, getManualApiKey: async () => undefined
@@ -343,7 +358,7 @@ test('pushes a completed account progressively before slower probes finish', asy
   let pushProgress!: (report: LimitsReport) => void
   const progressed = new Promise<LimitsReport>(resolve => { pushProgress = resolve })
   const updates: LimitsReport[] = []
-  const service = createLimitsService({
+  const service = createFastLimitsService({
     discover: async () => [slow, fast],
     probes: {
       opencode: async () => ({
@@ -385,7 +400,7 @@ test('progressive pushes keep the discovery-order dedupe winner for equal-rank d
   const firstGate = new Promise<void>(resolve => { releaseFirst = resolve })
   let pushProgress!: (report: LimitsReport) => void
   const progressed = new Promise<LimitsReport>(resolve => { pushProgress = resolve })
-  const service = createLimitsService({
+  const service = createFastLimitsService({
     discover: async () => [first, second],
     probes: {
       opencode: async account => {
@@ -417,7 +432,7 @@ test('aborting a refresh stops progressive pushes without leaking a pending time
   let fastDone!: () => void
   const fastFinished = new Promise<void>(resolve => { fastDone = resolve })
   const updates: LimitsReport[] = []
-  const service = createLimitsService({
+  const service = createFastLimitsService({
     discover: async () => [fast, slow],
     probes: {
       opencode: async () => {
@@ -458,7 +473,7 @@ function agyProbe(): (account: DiscoveredAccount) => Promise<LimitsProbeResult> 
 test('background refresh skips inactive Antigravity accounts and keeps their cached reading', async () => {
   let now = Date.parse('2026-12-07T00:00:00Z')
   const probe = vi.fn(agyProbe())
-  const service = createLimitsService({
+  const service = createFastLimitsService({
     discover: async () => [activeAgy, managedAgy],
     probes: { antigravity: probe, codex: unsupported, claude: unsupported, opencode: unsupported },
     readCredential: async () => undefined, getManualApiKey: async () => undefined,
@@ -496,7 +511,7 @@ test('upgrades an in-flight background refresh when inactive accounts are reques
     }
     return agyProbe()(account)
   })
-  const service = createLimitsService({
+  const service = createFastLimitsService({
     discover: async () => [activeAgy, managedAgy],
     probes: { antigravity: probe, codex: unsupported, claude: unsupported, opencode: unsupported },
     readCredential: async () => undefined, getManualApiKey: async () => undefined, onUpdate: () => undefined
@@ -516,7 +531,7 @@ test('upgrades an in-flight background refresh when inactive accounts are reques
 test('a targeted includeAccountIds request probes only those inactive accounts', async () => {
   const second: DiscoveredAccount = { ...managedAgy, id: 'agy-managed-2', displayName: 'Managed 2' }
   const probe = vi.fn(agyProbe())
-  const service = createLimitsService({
+  const service = createFastLimitsService({
     discover: async () => [activeAgy, managedAgy, second],
     probes: { antigravity: probe, codex: unsupported, claude: unsupported, opencode: unsupported },
     readCredential: async () => undefined, getManualApiKey: async () => undefined, onUpdate: () => undefined
@@ -547,7 +562,7 @@ test('a targeted request supersedes a narrower background refresh and keeps the 
     }
     return agyProbe()(account)
   })
-  const service = createLimitsService({
+  const service = createFastLimitsService({
     discover: async () => [activeAgy, managedAgy],
     probes: { antigravity: probe, codex: unsupported, claude: unsupported, opencode: unsupported },
     readCredential: async () => undefined, getManualApiKey: async () => undefined, onUpdate: () => undefined
@@ -567,7 +582,7 @@ test('a targeted request supersedes a narrower background refresh and keeps the 
 test('passes the credential write-back hook into every probe context', async () => {
   const updateCredential = vi.fn(async () => true)
   const seen: LimitsProbeContext['updateCredential'][] = []
-  const service = createLimitsService({
+  const service = createFastLimitsService({
     discover: async () => [activeAgy],
     probes: {
       antigravity: async (_account, ctx) => {
@@ -598,7 +613,7 @@ test('refreshClaudeSnapshots re-reads only Claude snapshots without touching ina
     }
   })
   const agy = vi.fn(agyProbe())
-  const service = createLimitsService({
+  const service = createFastLimitsService({
     discover: async () => [claude, disabledClaude, managedAgy],
     probes: { claude: claudeProbe, antigravity: agy, codex: unsupported, opencode: unsupported },
     readCredential: async () => undefined, getManualApiKey: async () => undefined, onUpdate: () => undefined
@@ -634,7 +649,7 @@ test('refreshClaudeSnapshots waits for a running full refresh instead of abortin
     }
     return { kind: 'ok', windows: [{ id: 'five_hour', kind: 'session', label: '5-Hour', usedPercent: 12 }] }
   })
-  const service = createLimitsService({
+  const service = createFastLimitsService({
     discover: async () => [claude],
     probes: { claude: probe, antigravity: unsupported, codex: unsupported, opencode: unsupported },
     readCredential: async () => undefined, getManualApiKey: async () => undefined, onUpdate: () => undefined
@@ -657,7 +672,7 @@ test('automation deferral preserves the include-inactive request for the follow-
   const enteredPromise = new Promise<void>(resolve => { entered = resolve })
   const gate = new Promise<void>(resolve => { release = resolve })
   const probe = vi.fn(agyProbe())
-  const service = createLimitsService({
+  const service = createFastLimitsService({
     discover: async () => [managedAgy],
     probes: { antigravity: probe, codex: unsupported, claude: unsupported, opencode: unsupported },
     readCredential: async () => undefined, getManualApiKey: async () => undefined, onUpdate: () => undefined
@@ -790,46 +805,41 @@ test('a retained cleanup keeps its slot so the next admission waits', async () =
   await vi.waitFor(() => expect(limiter.active()).toBe(0))
 })
 
-test('a retained Antigravity slot blocks the fourth probe until its cleanup completes', async () => {
+test('a retained Antigravity slot blocks the next serialized probe until its cleanup completes', async () => {
   const holder: DiscoveredAccount = { ...activeAgy, id: 'agy-holder', displayName: 'Holder' }
-  const rest = [0, 1, 2].map(index => ({
-    ...managedAgy, id: `agy-rest-${index}`, displayName: `Rest ${index}`
-  }))
+  const nextAccount: DiscoveredAccount = { ...managedAgy, id: 'agy-next', displayName: 'Next' }
   let releaseCleanup!: () => void
   const cleanupGate = new Promise<void>(resolve => { releaseCleanup = resolve })
-  let releaseProbes!: () => void
-  const probesGate = new Promise<void>(resolve => { releaseProbes = resolve })
+  let releaseProbe!: () => void
+  const probeGate = new Promise<void>(resolve => { releaseProbe = resolve })
   const started: string[] = []
-  let retain: ((cleanup: Promise<unknown>) => void) | undefined
   const probe = vi.fn(async (account: DiscoveredAccount, ctx: LimitsProbeContext): Promise<LimitsProbeResult> => {
     started.push(account.id)
     if (account.id === holder.id) {
-      retain = ctx.retainSlot
       // Report the failure now, but hand the scheduler the scrub that must finish first.
       ctx.retainSlot!(cleanupGate)
       return { kind: 'failed' }
     }
-    await probesGate
+    await probeGate
     return {
       kind: 'ok', fingerprint: account.id,
       windows: [{ id: 'weekly', kind: 'weekly', label: 'Weekly', usedPercent: 10 }]
     }
   })
-  const service = createLimitsService({
-    discover: async () => [holder, ...rest],
+  const service = createFastLimitsService({
+    discover: async () => [holder, nextAccount],
     probes: { antigravity: probe, codex: unsupported, claude: unsupported, opencode: unsupported },
     readCredential: async () => undefined, getManualApiKey: async () => undefined, onUpdate: () => undefined
   })
   const refresh = service.refresh({ includeInactiveAntigravity: true })
-  await vi.waitFor(() => expect(started).toEqual([holder.id, rest[0].id, rest[1].id]))
+  await vi.waitFor(() => expect(started).toEqual([holder.id]))
   await new Promise(resolve => setTimeout(resolve, 30))
-  // Three slots are live: the retained scrub plus two running probes. The fourth account waits.
-  expect(typeof retain).toBe('function')
-  expect(started).toHaveLength(3)
+  // The holder already returned, but its retained scrub still owns the single slot.
+  expect(started).toHaveLength(1)
   expect(service.get().refreshing).toBe(true)
   releaseCleanup()
-  await vi.waitFor(() => expect(started).toEqual([holder.id, rest[0].id, rest[1].id, rest[2].id]))
-  releaseProbes()
+  await vi.waitFor(() => expect(started).toEqual([holder.id, nextAccount.id]))
+  releaseProbe()
   await refresh
   service.stop()
 })
@@ -851,7 +861,7 @@ test('the probe limiter drops a queued task as soon as its signal aborts', async
   expect(never).not.toHaveBeenCalled()
 })
 
-test('runs at most three agy probes at once and schedules the active account first', async () => {
+test('runs agy probes strictly one at a time and schedules the active account first', async () => {
   const inactive = Array.from({ length: 4 }, (_, index): DiscoveredAccount => ({
     id: `agy-${index}`, provider: 'antigravity', displayName: `Inactive ${index}`,
     enabled: true, origin: 'manual'
@@ -875,36 +885,134 @@ test('runs at most three agy probes at once and schedules the active account fir
       running -= 1
     }
   })
-  const service = createLimitsService({
+  const service = createFastLimitsService({
     discover: async () => [...inactive, active],
     probes: { antigravity: probe, codex: unsupported, claude: unsupported, opencode: unsupported },
     readCredential: async () => undefined, getManualApiKey: async () => undefined, onUpdate: () => undefined
   })
   const refresh = service.refresh({ includeInactiveAntigravity: true })
-  await vi.waitFor(() => expect(started).toHaveLength(3))
-  // Discovery order puts the active account last, but batched admission gives it the first slot.
-  expect(started).toEqual([activeAgy.id, 'agy-0', 'agy-1'])
-  expect(peak).toBe(3)
+  await vi.waitFor(() => expect(started).toHaveLength(1))
+  // Discovery order puts the active account last, but priority admission gives it the only slot.
+  expect(started).toEqual([activeAgy.id])
+  expect(peak).toBe(1)
 
-  gates.get(activeAgy.id)!()
-  await vi.waitFor(() => expect(started).toEqual([activeAgy.id, 'agy-0', 'agy-1', 'agy-2']))
-  expect(peak).toBe(3)
-
-  // Drain in waves: the remaining queued probes never push concurrency above the cap.
-  const released = new Set<string>([activeAgy.id])
-  while (started.length < 5) {
-    const before = started.length
-    for (const [id, resolve] of [...gates]) {
-      if (released.has(id)) continue
-      released.add(id)
-      resolve()
-    }
-    await vi.waitFor(() => expect(started.length).toBeGreaterThan(before))
+  const order = [activeAgy.id, 'agy-0', 'agy-1', 'agy-2', 'agy-3']
+  for (let index = 0; index < order.length - 1; index += 1) {
+    gates.get(order[index])!()
+    await vi.waitFor(() => expect(started).toEqual(order.slice(0, index + 2)))
+    // A new probe only starts after the previous one settled: the cap is exactly one.
+    expect(peak).toBe(1)
   }
-  expect(peak).toBeLessThanOrEqual(3)
-  for (const [id, resolve] of [...gates]) if (!released.has(id)) { released.add(id); resolve() }
+  gates.get(order[order.length - 1])!()
   const report = await refresh
+  expect(peak).toBe(1)
   expect(report.accounts.map(account => account.id).sort()).toEqual([...inactive.map(a => a.id), activeAgy.id].sort())
+  service.stop()
+})
+
+test('staggers the second AGY probe and an external abort interrupts the wait before launch', async () => {
+  const delays: number[] = []
+  let enteredDelay!: () => void
+  const inDelay = new Promise<void>(resolve => { enteredDelay = resolve })
+  const probe = vi.fn(agyProbe())
+  const service = createFastLimitsService({
+    discover: async () => [activeAgy, managedAgy],
+    probes: { antigravity: probe, codex: unsupported, claude: unsupported, opencode: unsupported },
+    readCredential: async () => undefined, getManualApiKey: async () => undefined, onUpdate: () => undefined,
+    antigravityInactiveDelayMs: () => 2_500,
+    delay: async (ms, signal) => {
+      delays.push(ms)
+      enteredDelay()
+      await new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(signal.reason)
+          return
+        }
+        signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+      })
+    }
+  })
+  const refresh = service.refresh({ includeInactiveAntigravity: true })
+  await inDelay
+  expect(delays).toEqual([2_500])
+  // The active account runs immediately; the inactive one is still waiting to start.
+  expect(probe.mock.calls.map(([account]) => account.id)).toEqual([activeAgy.id])
+
+  service.stop()
+  await refresh
+  expect(probe.mock.calls.map(([account]) => account.id)).toEqual([activeAgy.id])
+})
+
+test('the inactive stagger does not consume the per-probe timeout budget', async () => {
+  const started: string[] = []
+  const probe = vi.fn(async (account: DiscoveredAccount, ctx: LimitsProbeContext): Promise<LimitsProbeResult> => {
+    started.push(account.id)
+    if (account.id === managedAgy.id) expect(ctx.signal.aborted).toBe(false)
+    return {
+      kind: 'ok', fingerprint: account.id,
+      windows: [{ id: 'weekly', kind: 'weekly', label: 'Weekly', usedPercent: 10 }]
+    }
+  })
+  const service = createFastLimitsService({
+    discover: async () => [activeAgy, managedAgy],
+    probes: { antigravity: probe, codex: unsupported, claude: unsupported, opencode: unsupported },
+    readCredential: async () => undefined, getManualApiKey: async () => undefined, onUpdate: () => undefined,
+    timeoutMs: 40,
+    antigravityInactiveDelayMs: () => 80,
+    delay: async ms => { await new Promise(resolve => setTimeout(resolve, ms)) }
+  })
+  const report = await service.refresh({ includeInactiveAntigravity: true })
+  expect(started).toEqual([activeAgy.id, managedAgy.id])
+  // The 80 ms wait sits outside the 40 ms probe budget, so the reading is fresh, not a timeout.
+  expect(report.accounts.find(account => account.id === managedAgy.id)).toMatchObject({ stale: false })
+  service.stop()
+})
+
+test('cools an inactive Antigravity account for ten minutes while the active one keeps probing', async () => {
+  let now = Date.parse('2026-12-07T00:00:00Z')
+  let failInactive = false
+  const probe = vi.fn(async (account: DiscoveredAccount): Promise<LimitsProbeResult> => {
+    if (account.id === managedAgy.id && failInactive) return { kind: 'failed' }
+    return agyProbe()(account)
+  })
+  const service = createFastLimitsService({
+    discover: async () => [activeAgy, managedAgy],
+    probes: { antigravity: probe, codex: unsupported, claude: unsupported, opencode: unsupported },
+    readCredential: async () => undefined, getManualApiKey: async () => undefined, onUpdate: () => undefined,
+    inactiveAntigravityCooldownMs: 10 * 60_000,
+    now: () => now
+  })
+  const first = await service.refresh({ includeInactiveAntigravity: true })
+  const cached = first.accounts.find(account => account.id === managedAgy.id)!
+  expect(probe.mock.calls.filter(([account]) => account.id === managedAgy.id)).toHaveLength(1)
+
+  // Inside the window the cached reading survives untouched; the active account is never cooled.
+  probe.mockClear()
+  now += 9 * 60_000
+  const skipped = await service.refresh({ includeInactiveAntigravity: true })
+  expect(probe.mock.calls.map(([account]) => account.id)).toEqual([activeAgy.id])
+  expect(skipped.accounts.find(account => account.id === managedAgy.id)).toMatchObject({
+    checkedAt: cached.checkedAt, windows: cached.windows
+  })
+
+  // A failed attempt also restarts the ten-minute cooldown (not just a successful one).
+  failInactive = true
+  probe.mockClear()
+  now += 2 * 60_000
+  await service.refresh({ includeInactiveAntigravity: true })
+  expect(probe.mock.calls.some(([account]) => account.id === managedAgy.id)).toBe(true)
+
+  probe.mockClear()
+  now += 9 * 60_000
+  const cooled = await service.refresh({ includeInactiveAntigravity: true })
+  expect(probe.mock.calls.map(([account]) => account.id)).toEqual([activeAgy.id])
+  expect(cooled.accounts.find(account => account.id === managedAgy.id)).toMatchObject({ stale: true })
+
+  // Once the full ten minutes have elapsed since the failed attempt, probing resumes.
+  probe.mockClear()
+  now += 2 * 60_000
+  await service.refresh({ includeInactiveAntigravity: true })
+  expect(probe.mock.calls.some(([account]) => account.id === managedAgy.id)).toBe(true)
   service.stop()
 })
 
@@ -914,7 +1022,7 @@ test('shares one discovery scope across the probe and identity reconciliation pa
   }
   const discovery: unknown[] = []
   const recordIdentity = vi.fn(async () => undefined)
-  const service = createLimitsService({
+  const service = createFastLimitsService({
     discover: async options => {
       discovery.push(options)
       return [account]

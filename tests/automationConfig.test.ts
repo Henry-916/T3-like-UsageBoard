@@ -24,7 +24,7 @@ test('legacy config parses with automation off and does not make a fresh install
   const userData = await fixture()
   const file = join(userData, 'config.json')
   const settings = {
-    resetWakeup: { providers: { antigravity: false, codex: false }, excludedAccountIds: [] },
+    resetWakeup: { providers: { codex: false }, excludedAccountIds: [] },
     codexAutoRedeem: { enabled: false, leadMinutes: 180, excludedAccountIds: [] }
   }
   await writeFile(file, '{}')
@@ -52,10 +52,11 @@ test('non-default automation counts as prior configuration and round-trips with 
   expect(automationSettingsSchema.safeParse({ codexAutoRedeem: { leadMinutes: 45 } }).success).toBe(false)
 })
 
-test('drops legacy claude wakeup keys without losing the surrounding settings', async () => {
+test('drops legacy antigravity and claude wakeup keys without losing the surrounding settings', async () => {
   const userData = await fixture()
   const file = join(userData, 'config.json')
-  // SPEC 018 §2.2.4: an upgrade from a build that still had Claude wakeups must parse cleanly.
+  // SPEC 018 §2.2.4 / SPEC 023 §2.1.1: an upgrade from a build that still had Claude or
+  // Antigravity wakeups must parse cleanly and silently keep only the Codex switch.
   await writeFile(file, JSON.stringify({
     automation: {
       resetWakeup: {
@@ -66,12 +67,13 @@ test('drops legacy claude wakeup keys without losing the surrounding settings', 
     }
   }))
   const automation = (await readConfig(userData)).automation
-  expect(automation.resetWakeup.providers).toEqual({ antigravity: true, codex: true })
+  expect(automation.resetWakeup.providers).toEqual({ codex: true })
+  expect(automation.resetWakeup).not.toHaveProperty('providers.antigravity')
   expect(automation.resetWakeup).not.toHaveProperty('providers.claude')
   expect(automation.resetWakeup.excludedAccountIds).toEqual(['account-fixture'])
   expect(automation.codexAutoRedeem).toMatchObject({ enabled: true, leadMinutes: 60 })
   expect(automationSettingsSchema.safeParse({
-    resetWakeup: { providers: { claude: true } }
+    resetWakeup: { providers: { antigravity: true, claude: true } }
   }).success).toBe(true)
 })
 

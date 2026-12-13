@@ -211,14 +211,15 @@ describe('execution history interactions', () => {
 
     const items = (nodes: ReactElement<any>[]) =>
       nodes.filter((node) => node.type === 'button' && node.props.role === 'menuitemradio')
-    items(view({ history }).nodes).find((item) => text(item.props.children).includes('Gemini · Weekly'))!.props.onClick()
-    const geminiOnly = view({ history })
-    expect(text(geminiOnly.nodes)).not.toContain('m-redeem')
-    expect(accountNames(geminiOnly.nodes)).toEqual(['agy@example.com'])
-    expect(text(geminiOnly.nodes.find((node) => node.props.className === 'automation-history-action-trigger')!.props.children))
-      .toContain('Gemini · Weekly')
+    // SPEC 023 §2.1: the Antigravity filters are gone, so Weekly now means the Codex wakeup.
+    items(view({ history }).nodes).find((item) => text(item.props.children).includes('Weekly'))!.props.onClick()
+    const weeklyOnly = view({ history })
+    expect(text(weeklyOnly.nodes)).not.toContain('m-redeem')
+    expect(accountNames(weeklyOnly.nodes)).toEqual(['codex@example.com'])
+    expect(text(weeklyOnly.nodes.find((node) => node.props.className === 'automation-history-action-trigger')!.props.children))
+      .toContain('Weekly')
 
-    items(geminiOnly.nodes).find((item) => text(item.props.children).includes('自动重置'))!.props.onClick()
+    items(weeklyOnly.nodes).find((item) => text(item.props.children).includes('自动重置'))!.props.onClick()
     const redeemOnly = view({ history })
     expect(accountNames(redeemOnly.nodes)).toEqual(['codex@example.com'])
     expect(windowLabels(redeemOnly.nodes)).toEqual(['自动重置'])

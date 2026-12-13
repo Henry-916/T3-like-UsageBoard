@@ -183,8 +183,7 @@ if (!app.requestSingleInstanceLock()) {
     const stopWakeups = new AbortController()
     const wakeup = createWakeupExecutor({
       readCredential: accounts.readCredential,
-      updateCredential: accounts.updateCredential,
-      tokenCache
+      updateCredential: accounts.updateCredential
     })
     const scheduler = automation = createAutomationService({
       userData,
@@ -213,10 +212,9 @@ if (!app.requestSingleInstanceLock()) {
         }
         return wakeup({
           provider: target.provider,
-          // Active Antigravity accounts run natively; inactive ones resolve their own managed
-          // credential inside a temporary sandbox. Codex/Claude merged accounts keep their newest credential on credentialSource.
+          // Only Codex is ever woken (SPEC 023 §2.1); a merged account keeps its newest credential.
           account: account.credentialSource ?? account,
-          windowId: window.id, signal: stopWakeups.signal
+          signal: stopWakeups.signal
         })
       },
       publish(snapshot) {

@@ -51,7 +51,7 @@ function createHarness(start = T0) {
 
 const settings = (overrides: Partial<AutomationSettings> = {}): AutomationSettings => ({
   resetWakeup: {
-    providers: { antigravity: true, codex: true },
+    providers: { codex: true },
     excludedAccountIds: []
   },
   codexAutoRedeem: { enabled: false, leadMinutes: 180, excludedAccountIds: [] },
@@ -215,14 +215,25 @@ describe('wakeup transition state machine', () => {
     expect(harness.service.getSnapshot().history).toEqual([])
   })
 
-  it('never wakes an Antigravity account when only its 5-hour bucket resets', async () => {
-    const windows = (sessionPercent: number): LimitWindow[] => [
-      window({ id: 'gemini-5h', kind: 'session', label: 'Gemini · 5-hour', usedPercent: sessionPercent }),
-      window({ id: 'gemini-weekly', kind: 'weekly', label: 'Gemini · Weekly', usedPercent: 30 })
+  it('never wakes or retries Antigravity despite a weekly reset and residual AGY cooldowns', async () => {
+    const dir = await stateDir()
+    const stateFile = join(dir, 'automation-state.json')
+    const seeded = createAutomationStateStore({ file: stateFile, now: () => T0 })
+    await seeded.commit({
+      wakeupCooldowns: {
+        'antigravity:account-fixture:gemini-weekly': {
+          lastAttemptAt: T0, lastFailureAt: T0, consecutiveFailures: 1, nextAllowedAt: T0 + 5 * 60_000
+        }
+      },
+      creditStates: {},
+      history: []
+    })
+    const windows = (usedPercent: number): LimitWindow[] => [
+      window({ id: 'gemini-weekly', label: 'Gemini · Weekly', usedPercent })
     ]
     const consumed = report([account({ provider: 'antigravity', current: true, windows: windows(60) })])
     const reset = report([account({ provider: 'antigravity', current: true, windows: windows(0) }, T0 + 60_000)])
-    const harness = await setup()
+    const harness = await setup({ stateFile, refresh: async () => reset })
     harness.setLatest(consumed)
     harness.service.observe(consumed)
     await harness.service.idle()
@@ -232,6 +243,14 @@ describe('wakeup transition state machine', () => {
     harness.service.observe(reset)
     await harness.service.idle()
     expect(harness.wakeup).not.toHaveBeenCalled()
+
+    // The leftover `antigravity:*` cooldown must never revive a retry either.
+    await harness.clock.advance(30 * 60_000)
+    await harness.service.idle()
+    expect(harness.wakeup).not.toHaveBeenCalled()
+    expect(harness.service.getSnapshot().history).toEqual([])
+    const persisted = JSON.parse(await readFile(stateFile, 'utf8')) as { wakeupCooldowns: Record<string, unknown> }
+    expect(persisted.wakeupCooldowns).toHaveProperty('antigravity:account-fixture:gemini-weekly')
   })
 
   it('treats a weekly window without a reported duration as one week', async () => {
@@ -255,14 +274,14 @@ describe('wakeup transition state machine', () => {
   })
 
   it('records the window label, trigger, model and duration of a successful wakeup', async () => {
-    const consumedWindows = [window({ id: 'gemini-weekly', label: 'Gemini · Weekly', usedPercent: 50 })]
-    const resetWindows = [window({ id: 'gemini-weekly', label: 'Gemini · Weekly', usedPercent: 0 })]
-    const first = report([account({ provider: 'antigravity', current: true, windows: consumedWindows })])
-    const second = report([account({ provider: 'antigravity', current: true, windows: resetWindows }, T0 + 60_000)])
+    const consumedWindows = [window({ id: 'secondary', label: 'Weekly', usedPercent: 50 })]
+    const resetWindows = [window({ id: 'secondary', label: 'Weekly', usedPercent: 0 })]
+    const first = report([account({ windows: consumedWindows })])
+    const second = report([account({ windows: resetWindows }, T0 + 60_000)])
     const harness = await setup({
-      account: account({ provider: 'antigravity', current: true, windows: consumedWindows }),
+      account: account({ windows: consumedWindows }),
       refresh: async () => second,
-      wakeup: async () => ({ ok: true, model: 'gemini-3.6-flash-low' })
+      wakeup: async () => ({ ok: true, model: 'gpt-5.1-codex-mini' })
     })
     harness.service.observe(first)
     await harness.service.idle()
@@ -273,20 +292,20 @@ describe('wakeup transition state machine', () => {
     await harness.service.idle()
 
     expect(harness.service.getSnapshot().history[0]).toMatchObject({
-      kind: 'wakeup', outcome: 'ok', windowLabel: 'Gemini · Weekly',
-      trigger: 'transition', model: 'gemini-3.6-flash-low', durationMs: 0
+      kind: 'wakeup', outcome: 'ok', windowLabel: 'Weekly',
+      trigger: 'transition', model: 'gpt-5.1-codex-mini', durationMs: 0
     })
   })
 
   it('keeps the attempted model on a failed wakeup record', async () => {
-    const consumedWindows = [window({ id: 'gemini-weekly', label: 'Gemini · Weekly', usedPercent: 50 })]
-    const resetWindows = [window({ id: 'gemini-weekly', label: 'Gemini · Weekly', usedPercent: 0 })]
-    const first = report([account({ provider: 'antigravity', current: true, windows: consumedWindows })])
-    const second = report([account({ provider: 'antigravity', current: true, windows: resetWindows }, T0 + 60_000)])
+    const consumedWindows = [window({ id: 'secondary', label: 'Weekly', usedPercent: 50 })]
+    const resetWindows = [window({ id: 'secondary', label: 'Weekly', usedPercent: 0 })]
+    const first = report([account({ windows: consumedWindows })])
+    const second = report([account({ windows: resetWindows }, T0 + 60_000)])
     const harness = await setup({
-      account: account({ provider: 'antigravity', current: true, windows: consumedWindows }),
+      account: account({ windows: consumedWindows }),
       refresh: async () => second,
-      wakeup: async () => ({ ok: false, reason: 'send_timeout', model: 'gemini-3.6-flash-low' })
+      wakeup: async () => ({ ok: false, reason: 'send_timeout', model: 'gpt-5.1-codex-mini' })
     })
     harness.service.observe(first)
     await harness.service.idle()
@@ -297,34 +316,9 @@ describe('wakeup transition state machine', () => {
     await harness.service.idle()
 
     expect(harness.service.getSnapshot().history[0]).toMatchObject({
-      kind: 'wakeup', outcome: 'failed', detail: '发送消息超时', model: 'gemini-3.6-flash-low',
-      windowLabel: 'Gemini · Weekly', trigger: 'transition', failureCount: 1
+      kind: 'wakeup', outcome: 'failed', detail: '发送消息超时', model: 'gpt-5.1-codex-mini',
+      windowLabel: 'Weekly', trigger: 'transition', failureCount: 1
     })
-  })
-
-  it('normalizes the shared 3p weekly label and falls back to the family name', async () => {
-    const labelled = async (label: string) => {
-      const consumedWindows = [window({ id: '3p-weekly', label, usedPercent: 50 })]
-      const resetWindows = [window({ id: '3p-weekly', label, usedPercent: 0 })]
-      const first = report([account({ provider: 'antigravity', current: true, windows: consumedWindows })])
-      const second = report([account({ provider: 'antigravity', current: true, windows: resetWindows }, T0 + 60_000)])
-      const harness = await setup({
-        account: account({ provider: 'antigravity', current: true, windows: consumedWindows }),
-        refresh: async () => second
-      })
-      harness.service.observe(first)
-      await harness.service.idle()
-      harness.clock.setNow(T0 + 60_000)
-      harness.setLatest(second)
-      harness.service.observe(second)
-      await harness.service.idle()
-      return harness.service.getSnapshot().history[0]
-    }
-
-    expect(await labelled('Claude & GPT (shared) · Weekly')).toMatchObject({
-      kind: 'wakeup', outcome: 'ok', windowLabel: 'Claude & GPT · Weekly', trigger: 'transition'
-    })
-    expect(await labelled('')).toMatchObject({ kind: 'wakeup', windowLabel: 'Claude & GPT · Weekly' })
   })
 
   it('clears only the history and keeps cooldowns and credit states', async () => {
@@ -492,77 +486,18 @@ describe('wakeup transition state machine', () => {
     expect(harness.wakeup).toHaveBeenCalledTimes(1)
   })
 
-  it('isolates Antigravity families and wakes each weekly quota independently', async () => {
-    const windows = (gemini: number, threeP: number): LimitWindow[] => [
-      window({ id: 'gemini-weekly', kind: 'weekly', label: 'Gemini · Weekly', usedPercent: gemini }),
-      window({ id: '3p-weekly', kind: 'weekly', label: 'Claude & GPT (shared) · Weekly', usedPercent: threeP })
-    ]
-    const harness = await setup({
-      account: account({ provider: 'antigravity', current: true, windows: windows(50, 40) })
-    })
-    harness.service.observe(report([account({ provider: 'antigravity', current: true, windows: windows(50, 40) })]))
-    await harness.service.idle()
-
-    // Only the Gemini family weekly quota resets: its 3p sibling keeps its own state and timer.
-    harness.clock.setNow(T0 + 60_000)
-    const geminiReset = report([account({ provider: 'antigravity', current: true, windows: windows(0, 40) }, T0 + 60_000)])
-    harness.setLatest(geminiReset)
-    harness.service.observe(geminiReset)
-    await harness.service.idle()
-    expect(harness.wakeup).toHaveBeenCalledTimes(1)
-    expect(harness.wakeup.mock.calls[0][1]).toMatchObject({ id: 'gemini-weekly', kind: 'weekly' })
-    expect(harness.service.getSnapshot().history[0]).toMatchObject({ windowLabel: 'Gemini · Weekly' })
-
-    harness.clock.setNow(T0 + 120_000)
-    const threePReset = report([account({ provider: 'antigravity', current: true, windows: windows(0, 0) }, T0 + 120_000)])
-    harness.setLatest(threePReset)
-    harness.service.observe(threePReset)
-    await harness.service.idle()
-    expect(harness.wakeup).toHaveBeenCalledTimes(2)
-    expect(harness.wakeup.mock.calls[1][1]).toMatchObject({ id: '3p-weekly', kind: 'weekly' })
-    expect(harness.service.getSnapshot().history[0]).toMatchObject({ windowLabel: 'Claude & GPT · Weekly' })
-  })
-
-  it('wakes an inactive managed Antigravity account and names it in the success re-check', async () => {
-    const consumedWindows = [window({ id: 'gemini-weekly', label: 'Gemini · Weekly', usedPercent: 50 })]
-    const resetWindows = [
-      window({ id: 'gemini-weekly', label: 'Gemini · Weekly', usedPercent: 0 }),
-      window({ id: '3p-weekly', kind: 'weekly', label: 'Claude & GPT (shared) · Weekly', usedPercent: 10 })
-    ]
-    const consumed = report([account({ provider: 'antigravity', current: false, windows: consumedWindows })])
-    const second = report([account({ provider: 'antigravity', current: false, windows: resetWindows }, T0 + 60_000)])
-    const harness = await setup({
-      account: account({ provider: 'antigravity', current: false, windows: consumedWindows }),
-      refresh: async () => second
-    })
-    harness.service.observe(consumed)
-    await harness.service.idle()
-
-    harness.clock.setNow(T0 + 60_000)
-    harness.setLatest(second)
-    harness.service.observe(second)
-    await harness.service.idle()
-
-    expect(harness.wakeup).toHaveBeenCalledTimes(1)
-    expect(harness.wakeup.mock.calls[0][0]).toMatchObject({ id: 'account-1', provider: 'antigravity', current: false })
-    // A targeted re-check is what actually re-probes the inactive account.
-    expect(harness.refresh).toHaveBeenCalledWith(['account-1'])
-  })
-
   it('re-checks only the accounts behind due weekly reset windows', async () => {
-    const agyWindows = [window({
-      id: 'gemini-weekly', label: 'Gemini · Weekly', usedPercent: 30,
+    const firstWindows = [window({
+      id: 'secondary', label: 'Weekly', usedPercent: 30,
       resetsAt: new Date(T0 + 10 * 60_000).toISOString()
     })]
-    const codexWindows = [window({
-      usedPercent: 10, resetsAt: new Date(T0 + 20 * 60_000).toISOString()
+    const secondWindows = [window({
+      id: 'secondary', label: 'Weekly', usedPercent: 10, resetsAt: new Date(T0 + 20 * 60_000).toISOString()
     })]
-    const managed = account({ id: 'agy-managed', provider: 'antigravity', current: false, windows: agyWindows })
-    const codex = account({
-      id: 'codex-1', provider: 'codex', displayName: 'codex@example.com', windows: codexWindows
-    })
-    const harness = await setup({ refresh: async () => report([managed, codex]) })
-    harness.service.observe(report([managed, codex]))
+    const first = account({ id: 'codex-a', provider: 'codex', displayName: 'a@example.com', windows: firstWindows })
+    const second = account({ id: 'codex-b', provider: 'codex', displayName: 'b@example.com', windows: secondWindows })
+    const harness = await setup({ refresh: async () => report([first, second]) })
+    harness.service.observe(report([first, second]))
     await harness.service.idle()
     expect(harness.refresh).not.toHaveBeenCalled()
 
@@ -570,18 +505,18 @@ describe('wakeup transition state machine', () => {
     await harness.service.idle()
 
     expect(harness.refresh).toHaveBeenCalledTimes(1)
-    // Only the earliest due batch fires: codex-1 is due 20 minutes later and keeps its own timer.
-    expect(harness.refresh.mock.calls[0][0]).toEqual(['agy-managed'])
+    // Only the earliest due batch fires: codex-b is due 10 minutes later and keeps its own timer.
+    expect(harness.refresh.mock.calls[0][0]).toEqual(['codex-a'])
 
     await harness.clock.advance(10 * 60_000 + 15_000)
     await harness.service.idle()
-    expect(harness.refresh.mock.calls[1]?.[0]).toEqual(['codex-1'])
+    expect(harness.refresh.mock.calls[1]?.[0]).toEqual(['codex-b'])
   })
 
   it('respects disabled providers and excluded accounts', async () => {
     const harness = await setup({
       settings: settings({
-        resetWakeup: { providers: { antigravity: false, codex: false }, excludedAccountIds: [] }
+        resetWakeup: { providers: { codex: false }, excludedAccountIds: [] }
       })
     })
     const consumed = report([account({ windows: [window({ usedPercent: 60 })] })])
@@ -605,7 +540,7 @@ describe('wakeup transition state machine', () => {
     harness.clock.setNow(T0 + 180_000)
     harness.setLatest(excluded)
     harness.setSettings(settings({
-      resetWakeup: { providers: { antigravity: true, codex: true }, excludedAccountIds: ['account-1'] }
+      resetWakeup: { providers: { codex: true }, excludedAccountIds: ['account-1'] }
     }))
     await harness.service.settingsChanged()
     harness.service.observe(excluded)

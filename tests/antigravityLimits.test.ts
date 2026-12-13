@@ -7,7 +7,7 @@ import { PassThrough } from 'node:stream'
 import type { ChildProcess, spawn } from 'node:child_process'
 import { expect, it, vi } from 'vitest'
 import {
-  createAntigravityProbe, retainedAntigravityScrubs, serializeAntigravityCredential, stopAntigravityScrubs,
+  createAntigravityProbe, retainedAntigravityScrubs, stopAntigravityScrubs,
   waitForAntigravityRenewals, type AntigravityProbeDeps
 } from '../src/main/limits/probes/antigravity'
 import { antigravityTokenKey, createAntigravityTokenCache } from '../src/main/limits/antigravityTokenCache'
@@ -487,7 +487,7 @@ it('waits for running probes before reporting drained', async () => {
   expect(await probe).toMatchObject({ kind: 'ok' })
 })
 
-it('serializes the same credential while a wakeup job shares the queue, and cleans before draining', async () => {
+it('serializes probes for the same credential and cleans before draining', async () => {
   let release!: () => void
   const gate = new Promise<void>(resolve => { release = resolve })
   let root = ''
@@ -500,21 +500,13 @@ it('serializes the same credential while a wakeup job shares the queue, and clea
   const probe = createAntigravityProbe(deps())(account, context({ readCredential: async () => cliToken }))
   await vi.waitFor(() => expect(calls).toHaveLength(1))
 
-  // The wakeup executor joins the same per-credential queue (SPEC 018 hook kept by SPEC 019).
-  let wakeupRan = false
-  const key = await antigravityTokenKey(TOKEN_PATH, 'source-refresh')
-  const wakeup = serializeAntigravityCredential(key, async () => { wakeupRan = true })
-  await new Promise(resolve => setTimeout(resolve, 25))
-  expect(wakeupRan).toBe(false)
-  // A second probe for the same credential also waits instead of interleaving a rotation.
+  // A second probe for the same credential waits instead of interleaving a rotation.
   const second = createAntigravityProbe(deps())(account, context({ readCredential: async () => cliToken }))
   await new Promise(resolve => setTimeout(resolve, 25))
   expect(calls).toHaveLength(1)
 
   release()
   expect(await probe).toMatchObject({ kind: 'ok' })
-  await wakeup
-  expect(wakeupRan).toBe(true)
   expect(await second).toMatchObject({ kind: 'ok' })
   expect(calls).toHaveLength(2)
   await waitForAntigravityRenewals()

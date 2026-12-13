@@ -1,4 +1,4 @@
-import { setTimeout as delay } from 'node:timers/promises'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { pathKey } from '../accounts/discovery'
 import { identityKey } from '../accounts/identities'
 import type { AccountView, ConsumeResetCreditOutcome, ConsumeResetCreditResult, LimitAccountIssue, LimitAccountReading, LimitsProbeContext, LimitsProbeResult, LimitsRefreshOptions, LimitsReport } from '../../shared/limitsTypes'
@@ -29,13 +29,24 @@ interface Options {
   progressThrottleMs?: number
   /** Maximum concurrent `agy` CLI probe processes; active accounts are scheduled first. */
   antigravityConcurrency?: number
+  /** SPEC 023 §2.2.2: how long an inactive Antigravity account stays out of the probe queue. */
+  inactiveAntigravityCooldownMs?: number
+  /** SPEC 023 §2.2.3: random stagger applied before a non-active Antigravity probe. */
+  antigravityInactiveDelayMs?: () => number
+  /** Abortable sleep used for the stagger; a test seam so the 3–6 s wait never runs for real. */
+  delay?: (ms: number, signal?: AbortSignal) => Promise<void>
   /** Compare-and-swap write-back for sandbox-rotated provider credentials (SPEC 018 §2.1.1). */
   updateCredential?: LimitsProbeContext['updateCredential']
 }
 
 const rank = { native: 0, manual: 1 }
-/** Hard global cap for concurrent `agy` probe processes (SPEC 020 §2.4). */
-const MAX_ANTIGRAVITY_CONCURRENCY = 3
+/** SPEC 023 §2.2.1: inactive Antigravity probes are strictly serialized (peak 1). */
+const MAX_ANTIGRAVITY_CONCURRENCY = 1
+/** SPEC 023 §2.2.2: an inactive Antigravity account is re-probed at most once per 10 minutes. */
+const INACTIVE_ANTIGRAVITY_COOLDOWN_MS = 10 * 60_000
+/** SPEC 023 §2.2.3: 3–6 second random stagger between non-active Antigravity probes. */
+const INACTIVE_ANTIGRAVITY_DELAY_MIN_MS = 3_000
+const INACTIVE_ANTIGRAVITY_DELAY_MAX_MS = 6_000
 type Reading = {
   data: LimitAccountReading
   identity: string
@@ -170,7 +181,14 @@ export function createLimitsService({
   discover, probes, readCredential, getManualApiKey, recordIdentity, onUpdate,
   fetch = globalThis.fetch, now = Date.now, timeoutMs = 60_000, intervalMs = 300_000, userData,
   consumeCodexCredit, resetRecheckDelaysMs = [0, 1000, 2000, 4000], progressThrottleMs = 120,
-  antigravityConcurrency = MAX_ANTIGRAVITY_CONCURRENCY, updateCredential
+  antigravityConcurrency = MAX_ANTIGRAVITY_CONCURRENCY,
+  inactiveAntigravityCooldownMs = INACTIVE_ANTIGRAVITY_COOLDOWN_MS,
+  antigravityInactiveDelayMs = () => INACTIVE_ANTIGRAVITY_DELAY_MIN_MS
+    + Math.random() * (INACTIVE_ANTIGRAVITY_DELAY_MAX_MS - INACTIVE_ANTIGRAVITY_DELAY_MIN_MS),
+  delay = (ms: number, signal?: AbortSignal) => signal
+    ? sleep(ms, undefined, { signal })
+    : sleep(ms, undefined),
+  updateCredential
 }: Options) {
   const readings = new Map<string, Reading>()
   const issues = new Map<string, LimitAccountIssue>()
@@ -197,8 +215,10 @@ export function createLimitsService({
   let automationTail: Promise<unknown> = Promise.resolve()
   const manualRedemptions = new Set<Promise<ConsumeResetCreditResult>>()
   // One shared scheduler: a superseding refresh queues behind the slots the old one still holds.
-  // The cap is global and locked to 3 even if a caller asks for more (SPEC 020 §2.4).
+  // SPEC 023 §2.2.1 locks the cap to a single `agy` process even if a caller asks for more.
   const agyLimiter = createProbeLimiter(Math.min(MAX_ANTIGRAVITY_CONCURRENCY, antigravityConcurrency))
+  /** SPEC 023 §2.2.2: in-memory attempt clock per inactive Antigravity `account.id`. */
+  const inactiveAntigravityLastAttempt = new Map<string, number>()
 
   function publish(refreshing: boolean, checkedAt = report.checkedAt, source: Snapshot = { readings, issues }): LimitsReport {
     const groups = new Map<string, Reading>()
@@ -370,23 +390,63 @@ export function createLimitsService({
         account.provider === 'antigravity' && account.current !== true
         && account.currentCredential === undefined && !includeInactiveAntigravity
         && !includeAccountIds.has(account.id)
+      const isInactiveAntigravity = (account: DiscoveredAccount): boolean =>
+        account.provider === 'antigravity' && account.current !== true
+        && account.currentCredential === undefined
+      /** Counts every `agy` probe already started in this refresh (active or inactive). */
+      let agyStarted = 0
       const results = await Promise.all(accounts.map(async (account): Promise<{ account: DiscoveredAccount; result: LimitsProbeResult | null }> => {
         // Background polls keep a managed Antigravity account's cache and only the accounts page,
         // tray button or a targeted automation recheck (`includeAccountIds`) asks for it.
         if (skipsInactiveAntigravity(account)) return { account, result: null }
-        const timeout = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+        const inactiveAgy = isInactiveAntigravity(account)
+        if (inactiveAgy) {
+          // SPEC 023 §2.2.2: a recent attempt keeps the cached reading without launching `agy`.
+          const lastAttempt = inactiveAntigravityLastAttempt.get(account.id)
+          if (lastAttempt !== undefined && now() - lastAttempt < inactiveAntigravityCooldownMs) {
+            return { account, result: null }
+          }
+        }
         let result: LimitsProbeResult
+        let started = false
         try {
-          result = account.provider === 'antigravity'
+          if (account.provider === 'antigravity') {
             // Bounded `agy` concurrency; the live account goes first when slots are contended.
             // The slot outlives a failed result when the probe retains it for a sandbox scrub.
-            ? await deadline(timeout, () => agyLimiter.run(retain => runProbe(account, timeout, retain), {
-                signal: timeout,
-                priority: account.current === true || account.currentCredential !== undefined
-              }))
-            : await deadline(timeout, () => runProbe(account, timeout))
+            result = await agyLimiter.run(async retain => {
+              // SPEC 023 §2.2.3: the first AGY probe of a refresh starts immediately; every later
+              // non-active probe waits a random 3–6 s. The wait honours the external abort and is
+              // deliberately outside the per-probe `timeoutMs` budget below.
+              if (inactiveAgy && agyStarted > 0) {
+                await delay(Math.max(0, antigravityInactiveDelayMs()), signal)
+              }
+              signal.throwIfAborted()
+              agyStarted += 1
+              started = true
+              const timeout = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+              const probe = runProbe(account, timeout, retain)
+              try {
+                return await deadline(timeout, () => probe)
+              } catch (error) {
+                // Never hand the single slot to the next `agy` until this process really settled.
+                await probe.catch(() => undefined)
+                throw error
+              }
+            }, {
+              signal,
+              priority: account.current === true || account.currentCredential !== undefined
+            })
+          } else {
+            const timeout = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+            result = await deadline(timeout, () => runProbe(account, timeout))
+          }
         } catch {
           result = { kind: 'failed' }
+        } finally {
+          // SPEC 023 §2.2.2: a completed attempt restarts the cooldown; an external cancel does not.
+          if (inactiveAgy && started && !signal.aborted) {
+            inactiveAntigravityLastAttempt.set(account.id, now())
+          }
         }
         // Accounts with an already known identity can surface before slower probes finish;
         // accounts awaiting email reconciliation stay back so their identity remains final.
@@ -519,7 +579,7 @@ export function createLimitsService({
       if (inFlight) await inFlight.result
       for (const wait of resetRecheckDelaysMs) {
         if (lifetime.signal.aborted) break
-        if (wait > 0) await delay(wait, undefined, { signal: lifetime.signal }).catch(() => undefined)
+        if (wait > 0) await sleep(wait, undefined, { signal: lifetime.signal }).catch(() => undefined)
         if (lifetime.signal.aborted) break
         await refresh()
         const after = readings.get(accountId)?.data

@@ -10,7 +10,6 @@ import type {
   ConsumeResetCreditOutcome, LimitAccountReading, LimitsReport, LimitWindow
 } from '../../shared/limitsTypes'
 import type { UsageProviderKind } from '../../shared/types'
-import { antigravityFamilyKey } from '../../shared/usageLimits'
 import { identityKey, normalizeEmail } from '../accounts/identities'
 import {
   createAutomationStateStore, DEFAULT_HISTORY_LIMIT, type AutomationState, type WakeupCooldown
@@ -44,7 +43,7 @@ const summaryForWakeupError = (value: unknown, fallback: string): string => {
   return message ? resolveWakeupFailureSummary(message) : fallback
 }
 
-const WAKEUP_PROVIDERS = ['antigravity', 'codex'] as const
+const WAKEUP_PROVIDERS = ['codex'] as const
 type WakeupProvider = typeof WAKEUP_PROVIDERS[number]
 
 export interface AutomationAccount {
@@ -115,7 +114,7 @@ export interface AutomationService {
 
 const DEFAULT_SETTINGS: AutomationSettings = {
   resetWakeup: {
-    providers: { antigravity: false, codex: false },
+    providers: { codex: false },
     excludedAccountIds: []
   },
   codexAutoRedeem: { enabled: false, leadMinutes: 180, excludedAccountIds: [] }
@@ -135,7 +134,6 @@ const defaultTimers: AutomationTimers = {
 const cloneSettings = (settings: AutomationSettings): AutomationSettings => ({
   resetWakeup: {
     providers: {
-      antigravity: settings.resetWakeup.providers.antigravity === true,
       codex: settings.resetWakeup.providers.codex === true
     },
     excludedAccountIds: [...settings.resetWakeup.excludedAccountIds]
@@ -188,18 +186,10 @@ function creditFailureSummary(value: unknown): string {
   return CREDIT_FAILURE_FALLBACK
 }
 
-/** SPEC 020 §5.1 weekly short labels; Codex keeps `Weekly`, Antigravity names its family. */
-function wakeupWindowLabel(provider: WakeupProvider, window: LimitWindow, familyKey: string): string {
+/** SPEC 020 §5.1 weekly short label; only Codex wakeups remain (SPEC 023 §2.1). */
+function wakeupWindowLabel(window: LimitWindow): string {
   const label = typeof window.label === 'string' ? window.label.trim() : ''
-  if (provider === 'codex') return label || 'Weekly'
-  if (label) {
-    const cleaned = label
-      .replace(/\s*\(shared\)/gi, '')
-      .replace(/\s+/g, ' ')
-      .trim()
-    if (cleaned) return cleaned
-  }
-  return familyKey === '3p' ? 'Claude & GPT · Weekly' : 'Gemini · Weekly'
+  return label || 'Weekly'
 }
 
 const tokenKey = (provider: string, accountKey: string, familyKey: string): string =>
@@ -225,10 +215,6 @@ function parseTokenKey(key: string): { provider: WakeupProvider; accountKey: str
 
 const isWakeupProvider = (provider: UsageProviderKind): provider is WakeupProvider =>
   WAKEUP_PROVIDERS.includes(provider as WakeupProvider)
-
-/** SPEC 020 §5.1: Codex has a single weekly bucket; Antigravity tracks each model family. */
-const familyKeyFor = (provider: WakeupProvider, windowId: string): string =>
-  provider === 'antigravity' ? antigravityFamilyKey(windowId) : 'weekly'
 
 const isTerminal = (status: PersistedCreditState['status']): boolean =>
   status === 'cancelled' || status === 'redeemed' || status === 'skipped' || status === 'failed'
@@ -357,8 +343,7 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
 
   function wakeupEnabled(account: LimitAccountReading): boolean {
     if (!isWakeupProvider(account.provider)) return false
-    // Inactive Antigravity accounts participate again: their wakeup runs in an isolated sandbox.
-    return settings.resetWakeup.providers[account.provider] === true
+    return settings.resetWakeup.providers.codex === true
       && !excluded(settings.resetWakeup.excludedAccountIds, account)
   }
 
@@ -372,11 +357,10 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
     return settings.codexAutoRedeem.enabled === true && settings.codexAutoRedeem.leadMinutes === 0
   }
 
-  function findWeeklyWindow(account: LimitAccountReading, familyKey: string): LimitWindow | undefined {
+  function findWeeklyWindow(account: LimitAccountReading): LimitWindow | undefined {
     if (!isWakeupProvider(account.provider)) return undefined
     // SPEC 020 §5.1: only a `weekly` window is ever monitored; a 5-hour reset never wakes.
-    return account.windows.find(window => window.kind === 'weekly'
-      && familyKeyFor(account.provider as WakeupProvider, window.id) === familyKey)
+    return account.windows.find(window => window.kind === 'weekly')
   }
 
   function durationMs(window: LimitWindow): number {
@@ -523,7 +507,7 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
       if (!report.checkedAt) continue
       for (const window of account.windows) {
         if (window.kind !== 'weekly' || !Number.isFinite(window.usedPercent)) continue
-        const familyKey = familyKeyFor(account.provider, window.id)
+        const familyKey = 'weekly'
         const key = windowKey(account, window)
         const previous = observed.get(key)
         if (previous && previous.checkedAt > Date.parse(account.checkedAt)) continue
@@ -602,7 +586,7 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
     for (const [key, nextAllowedAt] of retryEpisodes) {
       const parsed = parseTokenKey(key)
       const account = parsed ? liveAccounts.get(parsed.accountKey) : undefined
-      const window = parsed && account ? findWeeklyWindow(account, parsed.familyKey) : undefined
+      const window = parsed && account ? findWeeklyWindow(account) : undefined
       if (!parsed || !account || account.stale || !wakeupEnabled(account) || !window
         || window.usedPercent > 0 || !isWindowUnstarted(account, window, nowMs)) {
         retryEpisodes.delete(key)
@@ -624,7 +608,7 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
     if (mode === 'retry' && !retryEpisodes.has(key)) return
     const account = liveAccounts.get(accountKey)
     if (!account || account.stale || !wakeupEnabled(account) || account.provider !== provider) return
-    const window = findWeeklyWindow(account, familyKey)
+    const window = findWeeklyWindow(account)
     if (!window || !isWindowUnstarted(account, window, now())) return
     const cooldown = cooldownFor(key)
     if (cooldown && now() < cooldown.nextAllowedAt) return
@@ -644,7 +628,7 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
         }
         if (stopped || !retryEpisodes.has(key)) return
         const retryAccount = liveAccounts.get(accountKey)
-        const retryWindow = retryAccount ? findWeeklyWindow(retryAccount, familyKey) : undefined
+        const retryWindow = retryAccount ? findWeeklyWindow(retryAccount) : undefined
         if (!retryAccount || retryAccount.stale || retryAccount.provider !== provider
           || !wakeupEnabled(retryAccount) || !retryWindow
           || retryWindow.usedPercent > 0
@@ -657,7 +641,7 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
 
       const live = liveAccounts.get(accountKey)
       if (!live || live.stale || live.provider !== provider || !wakeupEnabled(live)) return
-      const liveWindow = findWeeklyWindow(live, familyKey)
+      const liveWindow = findWeeklyWindow(live)
       if (!liveWindow || !isWindowUnstarted(live, liveWindow, now())) return
       const currentCooldown = cooldownFor(key)
       if (currentCooldown && now() < currentCooldown.nextAllowedAt) return
@@ -688,7 +672,7 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
       // Settings, identity or window consumption may change while the attempt marker is written.
       if (stopped) return
       const launch = liveAccounts.get(accountKey)
-      const launchWindow = launch ? findWeeklyWindow(launch, familyKey) : undefined
+      const launchWindow = launch ? findWeeklyWindow(launch) : undefined
       if (!launch || launch.stale || launch.provider !== provider || !wakeupEnabled(launch)
         || !launchWindow) {
         retryEpisodes.delete(key)
@@ -703,7 +687,7 @@ export function createAutomationService(options: AutomationServiceOptions): Auto
       const launchCooldown = cooldownFor(key)
       if (launchCooldown && now() < launchCooldown.nextAllowedAt) return
 
-      const windowLabel = wakeupWindowLabel(provider, launchWindow, familyKey)
+      const windowLabel = wakeupWindowLabel(launchWindow)
       // A thrown rejection is still a failure; a typed executor result names its own reason.
       let succeeded = false
       let failureDetail: string | undefined

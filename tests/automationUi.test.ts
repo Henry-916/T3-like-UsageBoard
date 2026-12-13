@@ -309,13 +309,14 @@ describe('credit reminder card', () => {
 })
 
 describe('automation settings pages', () => {
-  it('renders two wakeup provider switches without the old folded explanation', () => {
+  it('renders only the Codex wakeup switch without the old folded explanation', () => {
     const { nodes, html } = renderWakeup({ settings: settingsFrom() })
     const switches = inputs(nodes).filter((node) => node.props.role === 'switch')
 
-    expect(switches).toHaveLength(2)
-    expect(switches.map((node) => node.props.checked)).toEqual([false, false])
-    expect(html).toContain('Antigravity')
+    expect(switches).toHaveLength(1)
+    expect(switches.map((node) => node.props.checked)).toEqual([false])
+    expect(html).toContain('Codex')
+    expect(html).not.toContain('Antigravity')
     expect(html).not.toContain('Claude Code')
     expect(html).not.toContain('仅对当前活跃账号生效')
     expect(html).not.toContain('额度重置后发送一条轻量消息刷新计时')
@@ -323,17 +324,9 @@ describe('automation settings pages', () => {
     expect(html).not.toContain('提前提醒')
   })
 
-  it('offers every enabled Antigravity account as a chip without an active-only note', () => {
-    const { html } = renderWakeup({
-      settings: settingsFrom({ resetWakeup: { providers: { antigravity: true } } })
-    })
-    expect(html).not.toContain('仅对当前活跃账号生效')
-    expect(html).toContain('agy@example.com')
-  })
-
-  it('associates each wakeup switch with a clickable native label', () => {
+  it('associates the wakeup switch with a clickable native label', () => {
     const { nodes } = renderWakeup()
-    for (const provider of ['antigravity', 'codex']) {
+    for (const provider of ['codex']) {
       const input = inputs(nodes).find((node) => node.props.id === `automation-wakeup-switch-${provider}`)!
       const label = nodes.find((node) => node.type === 'label' && node.props.htmlFor === `automation-wakeup-switch-${provider}`)!
       expect(input.props.role).toBe('switch')
@@ -365,7 +358,7 @@ describe('automation settings pages', () => {
 
   it('shows the empty account hint for an active provider with no enabled accounts', () => {
     const { html } = renderWakeup({
-      settings: settingsFrom({ resetWakeup: { providers: { antigravity: true } } }),
+      settings: settingsFrom({ resetWakeup: { providers: { codex: true } } }),
       accounts: []
     })
     expect(html).toContain('暂无已启用账号')
@@ -374,11 +367,11 @@ describe('automation settings pages', () => {
   it('persists a provider switch change immediately', () => {
     const onSettings = vi.fn()
     const { nodes } = renderWakeup({ onSettings })
-    const antigravity = inputs(nodes).find((node) => node.props['aria-labelledby'] === 'automation-wakeup-antigravity')!
+    const codex = inputs(nodes).find((node) => node.props['aria-labelledby'] === 'automation-wakeup-codex')!
 
-    antigravity.props.onChange({ currentTarget: { checked: true } })
+    codex.props.onChange({ currentTarget: { checked: true } })
     expect(onSettings).toHaveBeenCalledTimes(1)
-    expect((onSettings.mock.calls[0][0] as AutomationSettings).resetWakeup.providers.antigravity).toBe(true)
+    expect((onSettings.mock.calls[0][0] as AutomationSettings).resetWakeup.providers.codex).toBe(true)
   })
 
   it('keeps the pending redeem strip visible even when auto-redeem is off', () => {
@@ -586,16 +579,16 @@ describe('automation settings pages', () => {
     expect(html).toContain('全部动作')
     expect(html).toContain('自动重置')
     expect(html).toContain('Weekly')
-    expect(html).toContain('Gemini · Weekly')
-    expect(html).toContain('Claude &amp; GPT · Weekly')
+    expect(html).not.toContain('Gemini · Weekly')
+    expect(html).not.toContain('Claude &amp; GPT · Weekly')
 
     const items = nodes.filter((node) => node.type === 'button' && node.props.role === 'menuitemradio')
-    expect(items).toHaveLength(5)
-    expect(items.map((node) => node.props['aria-checked'])).toEqual([true, false, false, false, false])
+    expect(items).toHaveLength(3)
+    expect(items.map((node) => node.props['aria-checked'])).toEqual([true, false, false])
     const itemProviders = items.map((item) => elements(item.props.children).find((child) => child.type === ProviderMark)?.props.provider)
-    expect(itemProviders).toEqual([undefined, 'codex', 'codex', 'antigravity', 'antigravity'])
-    items[3].props.onClick()
-    expect(props.onAction).toHaveBeenCalledWith('antigravity-gemini')
+    expect(itemProviders).toEqual([undefined, 'codex', 'codex'])
+    items[2].props.onClick()
+    expect(props.onAction).toHaveBeenCalledWith('codex-weekly')
 
     const selected = renderToolbar({ action: 'codex-weekly' })
     const selectedTrigger = selected.nodes.find((node) => node.props.className === 'automation-history-action-trigger')!
@@ -616,11 +609,10 @@ describe('automation settings pages', () => {
     const claudeGptWeekly = historyEntry({ kind: 'wakeup', provider: 'antigravity', windowLabel: 'Claude & GPT · Weekly' })
     const all = [redeem, remind, codexWeekly, geminiWeekly, claudeGptWeekly]
 
+    // Legacy Antigravity wakeup rows stay visible under the unfiltered view.
     expect(all.filter((entry) => automationHistoryMatchesAction(entry, 'all'))).toHaveLength(5)
     expect(all.filter((entry) => automationHistoryMatchesAction(entry, 'codex-redeem'))).toEqual([redeem, remind])
     expect(all.filter((entry) => automationHistoryMatchesAction(entry, 'codex-weekly'))).toEqual([codexWeekly])
-    expect(all.filter((entry) => automationHistoryMatchesAction(entry, 'antigravity-gemini'))).toEqual([geminiWeekly])
-    expect(all.filter((entry) => automationHistoryMatchesAction(entry, 'antigravity-claude-gpt'))).toEqual([claudeGptWeekly])
   })
 
   it('swaps the clear action for a danger confirm plus cancel', () => {
@@ -653,7 +645,7 @@ describe('automation settings pages', () => {
     expect(loading.pendingCredits).toEqual([pending])
     expect(renderPage('automation-redeem', loading)).toContain('正在读取自动化设置')
 
-    expect(renderPage('automation-wakeup', controller())).toContain('Antigravity')
+    expect(renderPage('automation-wakeup', controller())).toContain('Codex')
     expect(renderPage('automation-redeem', controller())).toContain('Codex 自动重置')
     expect(renderPage('automation-history', controller())).toContain('暂无执行记录')
     expect(renderPage('automation-history', controller())).not.toContain('预览示例')

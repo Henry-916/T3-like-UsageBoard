@@ -1,6 +1,7 @@
 import type { AutomationHistoryEntry, CodexLeadMinutes, PendingAutoRedeem, WakeupProvider } from '../shared/automationTypes'
 
-export const wakeupProviders = ['antigravity', 'codex'] as const satisfies readonly WakeupProvider[]
+/** SPEC 023 §2.1: Antigravity auto-wakeup is gone; only Codex is configurable. */
+export const wakeupProviders = ['codex'] as const satisfies readonly WakeupProvider[]
 
 export const codexLeadOptions: readonly { value: CodexLeadMinutes; label: string }[] = [
   { value: 0, label: '无' },
@@ -80,13 +81,11 @@ export function automationHistoryMatches({ outcome }: Pick<AutomationHistoryEntr
   return filter === 'all' || outcome === filter
 }
 
-/** Toolbar action filter; icons distinguish Codex vs Antigravity entries. */
+/** Toolbar action filter; legacy Antigravity rows stay visible under `全部`. */
 export type AutomationHistoryActionFilter =
   | 'all'
   | 'codex-redeem'
   | 'codex-weekly'
-  | 'antigravity-gemini'
-  | 'antigravity-claude-gpt'
 
 export interface AutomationHistoryActionOption {
   value: AutomationHistoryActionFilter
@@ -97,9 +96,7 @@ export interface AutomationHistoryActionOption {
 export const automationHistoryActionOptions: readonly AutomationHistoryActionOption[] = [
   { value: 'all', label: '全部动作' },
   { value: 'codex-redeem', label: '自动重置', provider: 'codex' },
-  { value: 'codex-weekly', label: 'Weekly', provider: 'codex' },
-  { value: 'antigravity-gemini', label: 'Gemini · Weekly', provider: 'antigravity' },
-  { value: 'antigravity-claude-gpt', label: 'Claude & GPT · Weekly', provider: 'antigravity' }
+  { value: 'codex-weekly', label: 'Weekly', provider: 'codex' }
 ]
 
 export function automationHistoryMatchesAction(
@@ -109,10 +106,7 @@ export function automationHistoryMatchesAction(
   if (action === 'all') return true
   if (action === 'codex-redeem') return entry.kind !== 'wakeup'
   if (entry.kind !== 'wakeup') return false
-  if (action === 'codex-weekly') return entry.provider === 'codex'
-  const label = entry.windowLabel?.trim() ?? ''
-  if (action === 'antigravity-gemini') return entry.provider === 'antigravity' && label.startsWith('Gemini')
-  return entry.provider === 'antigravity' && label.startsWith('Claude & GPT')
+  return entry.provider === 'codex'
 }
 
 /** The short window/kind label each row leads with. */
