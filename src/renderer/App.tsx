@@ -10,6 +10,7 @@ import { LimitsView } from './components/LimitsView'
 import { ReleaseNotesDialog } from './components/ReleaseNotesDialog'
 import { TopBar } from './components/TopBar'
 import { useAppPreferences } from './hooks/useAppPreferences'
+import { useChannelsData } from './hooks/useChannelsData'
 import { useLimitsData } from './hooks/useLimitsData'
 import { useSafeToEvict } from './hooks/useSafeToEvict'
 import { useUpdates } from './hooks/useUpdates'
@@ -50,6 +51,7 @@ export function App() {
   const { summary, query, pending, refreshing, failed, refresh, refreshPeriod, reprice, refreshProvider,
     refreshForConfigChange, refreshIfStale } = useUsageData(range, openHourStart, preferencesReady)
   const limits = useLimitsData()
+  const channels = useChannelsData()
   const updates = useUpdates()
   const { preferences: appPreferences, currency, showCurrencySwitch, usdToCny, usdToCnyFractionDigits, manualExchangeRate,
     save: saveAppPreferences } = useAppPreferences()
@@ -61,15 +63,20 @@ export function App() {
     setCurrencyError(false)
     void saveAppPreferences({ currency: next }).catch(() => setCurrencyError(true))
   }
-  const activeRefreshing = view === 'limits' ? limits.refreshing : refreshing
+  const activeRefreshing = view === 'limits'
+    ? limits.refreshing || Boolean(channels.report?.refreshing)
+    : refreshing
   const refreshLimits = limits.refresh
+  const refreshChannels = channels.refresh
   const refreshActive = useCallback(() => {
     if (view === 'limits') {
+      // The account view refreshes both families in parallel (SPEC 025 §2.5.2).
       void refreshLimits({ includeInactiveAntigravity: true })
+      void refreshChannels()
     } else {
       void refresh()
     }
-  }, [refresh, refreshLimits, view])
+  }, [refresh, refreshChannels, refreshLimits, view])
   const seenModels = useMemo(() => summary?.seenModels ?? [...new Set(summary?.buckets.map((bucket) => bucket.model))], [summary])
   const visibleBuckets = useMemo(
     () => visibleUsage(summary?.buckets ?? [], hiddenProviderSet),
@@ -264,6 +271,8 @@ export function App() {
         updates={updates} settingsAboutOpen={modal?.kind === 'settings' && modal.section === 'about'}
         currency={currency} showCurrencySwitch={showCurrencySwitch} usdToCny={usdToCny}
         manualExchangeRate={manualExchangeRate} onCurrency={selectCurrency}
+        channels={channels.report} hiddenChannels={channels.report?.hiddenChannels ?? []}
+        onHiddenChannels={(ids) => void channels.saveHidden(ids)}
         onHiddenProviders={selectHiddenProviders} onRange={selectRange} onView={selectView} onRefresh={refreshActive}
         onSettings={() => setModal({ kind: 'settings', section: 'accounts' })}
         onWindow={(action) => void runWindowAction(action)} />
@@ -281,7 +290,10 @@ export function App() {
           )}
           {view === 'limits' ? <LimitsView report={limits.report} hiddenProviders={hiddenProviderSet} loading={limits.loading}
             refreshing={limits.refreshing} failed={limits.failed}
-            onRefresh={() => limits.refresh({ includeInactiveAntigravity: true })} onAfterSwitch={() => limits.refresh()}
+            channels={channels.report} hiddenChannels={channels.report?.hiddenChannels ?? []}
+            onChannelRefresh={(instanceId) => void channels.refresh(instanceId ? { instanceId } : undefined)}
+            onRefresh={refreshActive}
+            onAfterSwitch={() => limits.refresh()}
             onReport={limits.applyReport}
             onOpenAccounts={() => setModal({ kind: 'settings', section: 'accounts' })} /> :
             summary && query ? <CostTokenView summary={summary} query={query} metric={metric} hiddenProviders={hiddenProviderSet}

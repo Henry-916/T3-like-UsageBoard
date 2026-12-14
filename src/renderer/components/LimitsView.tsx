@@ -1,9 +1,16 @@
 import { ArrowUpRight, CircleHelp, Clock3, Gauge, LoaderCircle, Ticket, TrendingDown, TrendingUp, TriangleAlert } from 'lucide-react'
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
   type CSSProperties, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
+import type { ChannelDefinition, ChannelInstanceState, ChannelsReport } from '../../shared/channelTypes'
 import { accountProviderOrder, type AccountView, type ConsumeResetCreditOutcome, type LimitAccountIssue, type LimitsReport } from '../../shared/limitsTypes'
 import type { UsageProviderKind } from '../../shared/types'
 import { poolUsageLimits, type PooledLimitAccount, type PooledLimitWindow } from '../../shared/usageLimits'
+import {
+  channelAccountRow, channelAggregate, channelAggregateScopeHint, channelAggregateStatusLabels,
+  channelDateTime, channelIssueMessage, channelLocalDate, channelRowCaption,
+  channelVoucherDetails, channelWalletAvailable, channelWalletDetails, formatChannelMoney,
+  visibleChannelGroups, type ChannelAccountRow, type ChannelGroup
+} from '../channelPresentation'
 import {
   formatLimitPercent, limitDateTime, limitIssueGuidance, limitTimeLeft,
   resetBadgeDuration, resetCreditText, resetDetailTime, visibleLimitIssues,
@@ -12,8 +19,10 @@ import {
 import { providerInfo } from '../usagePresentation'
 import { accountSwitchErrorMessage } from '../accountSwitchErrors'
 import { accountsStore } from '../accountsCache'
+import { channelsApiAvailable } from '../hooks/useChannelsData'
 import { useVisibleNow } from '../hooks/useVisibleNow'
 import { SwitchAccountConfirmation } from './AccountsDialog'
+import { ChannelMark } from './ChannelMark'
 import { ProviderMark } from './ProviderMark'
 import { UsageDialog } from './UsageDialog'
 import '../styles/limits.css'
@@ -49,7 +58,8 @@ const byAccountOrder = (a: AccountColumn, b: AccountColumn) =>
   Number(Boolean(b.current)) - Number(Boolean(a.current)) ||
   a.displayName.localeCompare(b.displayName, 'zh-CN') || a.id.localeCompare(b.id)
 
-export function LimitsView({ report, hiddenProviders, loading, refreshing, failed, onRefresh, onAfterSwitch, onReport, onOpenAccounts }: {
+export function LimitsView({ report, hiddenProviders, loading, refreshing, failed, onRefresh, onAfterSwitch, onReport, onOpenAccounts,
+  channels, hiddenChannels = [], onChannelRefresh }: {
   report: LimitsReport | null
   hiddenProviders: ReadonlySet<UsageProviderKind>
   loading: boolean
@@ -59,6 +69,10 @@ export function LimitsView({ report, hiddenProviders, loading, refreshing, faile
   onAfterSwitch?: () => void
   onReport: (report: LimitsReport) => void
   onOpenAccounts: () => void
+  /** `undefined` means this preload has no channel API; `null` means the report is still loading. */
+  channels?: ChannelsReport | null
+  hiddenChannels?: readonly string[]
+  onChannelRefresh?: (instanceId?: string) => void
 }) {
   const now = useVisibleNow(15_000)
   const accounts = report?.accounts
@@ -66,6 +80,11 @@ export function LimitsView({ report, hiddenProviders, loading, refreshing, faile
   const issues = useMemo(() => visibleLimitIssues(report?.issues, hiddenProviders), [report?.issues, hiddenProviders])
   const issueIds = useMemo(() => new Set(issues.map(({ id }) => id)), [issues])
   const accountViews = useMemo(() => new Map((accounts ?? []).map((account) => [account.id, account])), [accounts])
+  const hiddenChannelSet = useMemo(() => new Set(hiddenChannels), [hiddenChannels])
+  const channelGroups = useMemo(() => visibleChannelGroups(channels ?? null, hiddenChannelSet), [channels, hiddenChannelSet])
+  // A preload without the channel API has nothing to wait for, so the local accounts render
+  // their own empty state instead of holding the page in a loading skeleton forever.
+  const channelsPending = channels === null && channelsApiAvailable()
   const sections = accountProviderOrder.filter((provider) => !hiddenProviders.has(provider)).map((provider) => {
     const windows = pools.filter((pool) => pool.provider === provider)
     const columns = new Map<string, AccountColumn>()
@@ -106,7 +125,9 @@ export function LimitsView({ report, hiddenProviders, loading, refreshing, faile
   const [switchError, setSwitchError] = useState('')
   const detail = selection && findSegment(sections, selection.key)
   const issue = selection && findIssue(issues, selection.key)
-  const hasDetail = Boolean(detail || issue)
+  const channelDetail = selection && findChannelAccount(channelGroups, selection.key)
+  const channelIssue = selection && findChannelIssue(channelGroups, selection.key)
+  const hasDetail = Boolean(detail || issue || channelDetail || channelIssue)
   const issueAccount = issue
     ? sections.flatMap(({ accounts }) => accounts).find(({ id }) => id === issue.id)
     : undefined
@@ -182,7 +203,7 @@ export function LimitsView({ report, hiddenProviders, loading, refreshing, faile
         bounds.left + (bounds.width - width) / 2, viewport.clientWidth - width - 12))
       const above = bounds.top - height - 6
       const below = bounds.bottom + 6
-      const issueAnchor = selection?.key.startsWith('issue:')
+      const issueAnchor = selection?.key.startsWith('issue:') || selection?.key.startsWith('channel-issue:')
       const top = issueAnchor ? below : above >= 12 || viewport.clientHeight - below < bounds.top
         ? above : below
       panel.style.left = `${left}px`
@@ -327,7 +348,7 @@ export function LimitsView({ report, hiddenProviders, loading, refreshing, faile
           <button type="button" className="action-button" disabled={refreshing} onClick={onRefresh}>重试</button>
         </div>
       )}
-      {sections.length === 0 && (loading || refreshing ? (
+      {sections.length === 0 && channelGroups.length === 0 && (loading || refreshing || channelsPending ? (
         <div className="limits-loading" role="status">
           <span className="sr-only">正在读取额度</span>
           <div aria-hidden="true" className="skeleton h-4 w-28" />
@@ -367,6 +388,9 @@ export function LimitsView({ report, hiddenProviders, loading, refreshing, faile
             data-error={Boolean(feedback?.error)}>{feedback?.message}</div>}
         </section>
       ))}
+      {channelGroups.map((group) => (
+        <ChannelSection key={group.channelId} group={group} interaction={interaction} />
+      ))}
       {!hiddenProviders.has('codex') && feedback && !sections.some(({ provider }) => provider === 'codex') &&
         <p role="status" className="limit-reset-feedback" data-error={feedback.error}>{feedback.message}</p>}
       <div id={popoverId} ref={popoverRef} className="limit-popover" popover="auto" role="group" tabIndex={-1}
@@ -395,6 +419,14 @@ export function LimitsView({ report, hiddenProviders, loading, refreshing, faile
           <LimitIssueGuide key={issue.id} id={`${popoverId}-title`} issue={issue} account={issueAccount}
             refreshing={refreshing} onRefresh={onRefresh}
             onOpenAccounts={() => { closePopover(); onOpenAccounts() }} />
+        )}
+        {selection && channelDetail && (
+          <ChannelDetails id={`${popoverId}-title`} definition={channelDetail.group.definition}
+            state={channelDetail.state} />
+        )}
+        {selection && channelIssue && (
+          <ChannelIssueGuide key={channelIssue.state.instanceId} id={`${popoverId}-title`}
+            state={channelIssue.state} onRetry={() => onChannelRefresh?.(channelIssue.state.instanceId)} />
         )}
       </div>
       {confirming && (
@@ -440,6 +472,260 @@ const issueKey = (id: string) => `issue:${id}`
 
 function findIssue(issues: readonly LimitAccountIssue[], key: string) {
   return issues.find(({ id }) => issueKey(id) === key)
+}
+
+const channelAccountKey = (id: string) => `channel:${id}`
+const channelIssueKey = (id: string) => `channel-issue:${id}`
+
+function findChannelAccount(groups: readonly ChannelGroup[], key: string) {
+  if (!key.startsWith('channel:')) return null
+  const instanceId = key.slice('channel:'.length)
+  for (const group of groups) {
+    const state = group.states.find((candidate) => candidate.instanceId === instanceId)
+    if (state) return { group, state }
+  }
+  return null
+}
+
+function findChannelIssue(groups: readonly ChannelGroup[], key: string) {
+  if (!key.startsWith('channel-issue:')) return null
+  const instanceId = key.slice('channel-issue:'.length)
+  for (const group of groups) {
+    const state = group.states.find((candidate) => candidate.instanceId === instanceId)
+    if (state?.issue) return { group, state }
+  }
+  return null
+}
+
+function ChannelSection({ group, interaction }: {
+  group: ChannelGroup
+  interaction: SegmentInteraction
+}) {
+  const titleId = useId()
+  const { definition, states } = group
+  const aggregate = channelAggregate(group)
+  const status = aggregate.status === 'complete' ? null : channelAggregateStatusLabels[aggregate.status]
+  return (
+    <section aria-labelledby={titleId} className="limits-provider channel-provider">
+      <div className="limits-provider-header">
+        <h2 id={titleId} className="limits-provider-heading">
+          <ChannelMark definition={definition} size={16} />
+          {definition.name}
+        </h2>
+        <div className="limit-account-pills" role="group" aria-label="账号"
+          style={{ gridTemplateColumns: `repeat(${states.length}, minmax(0, 1fr))` }}>
+          {states.map((state) => (
+            <ChannelAccountPill key={state.instanceId} state={state} definition={definition} interaction={interaction} />
+          ))}
+        </div>
+      </div>
+      <article className="limit-window channel-card" aria-label={`${definition.name}合计`}
+        style={{ '--limit-color': definition.color } as CSSProperties}>
+        <div className="limit-summary channel-summary">
+          <h3 className="limit-window-label">合计</h3>
+          <div className="channel-total" title={channelAggregateScopeHint}>
+            {aggregate.kind === 'wallet' ? (aggregate.walletTotals.length > 0
+              ? aggregate.walletTotals.map((total) => (
+                <span key={total.currency} className="channel-total-amount">
+                  {formatChannelMoney(total.totalCents, total.currency)}
+                </span>
+              ))
+              : <span className="channel-empty-value">—</span>)
+              : aggregate.voucherTotalCents !== null
+                ? <span className="channel-total-amount">{formatChannelMoney(aggregate.voucherTotalCents, 'CNY')}</span>
+                : <span className="channel-empty-value">—</span>}
+            {status && <span className="channel-status" title={channelAggregateScopeHint}>{status}</span>}
+          </div>
+        </div>
+        <div className="channel-accounts" style={{ gridTemplateColumns: `repeat(${states.length}, minmax(0, 1fr))` }}>
+          {states.map((state) => (
+            <ChannelAccountCell key={state.instanceId} row={channelAccountRow(state, definition)}
+              definition={definition} interaction={interaction} />
+          ))}
+        </div>
+      </article>
+      {states.some((state) => state.issue) && (
+        <span className="sr-only" role="status">
+          {states.filter((state) => state.issue).map((state) => `${state.displayName}读取异常，`).join('')}
+          可在账号胶囊上查看原因并重试
+        </span>
+      )}
+    </section>
+  )
+}
+
+function ChannelAccountPill({ state, definition, interaction }: {
+  state: ChannelInstanceState
+  definition: ChannelDefinition
+  interaction: SegmentInteraction
+}) {
+  const name = <span className="limit-pill-name">{state.displayName}</span>
+  if (!state.issue) {
+    return (
+      <span className="limit-account-pill" title={`${definition.name} · ${state.displayName}`}>
+        {name}
+        {state.stale && <Clock3 size={11} className="limit-badge-muted" aria-hidden="true" />}
+      </span>
+    )
+  }
+  const key = channelIssueKey(state.instanceId)
+  const anchor = (button: HTMLButtonElement): Anchor => ({ key, button })
+  const warning = state.refreshing
+    ? <LoaderCircle size={13} className="limit-pill-warning motion-safe:animate-spin" aria-hidden="true" />
+    : <TriangleAlert size={13} className="limit-pill-warning" aria-hidden="true" />
+  return (
+    <button type="button" className="limit-account-pill" data-issue="true"
+      aria-controls={interaction.id} aria-expanded={interaction.openKey === key}
+      onPointerEnter={(event) => { if (event.pointerType !== 'touch') interaction.enter(anchor(event.currentTarget)) }}
+      onPointerLeave={(event) => { if (event.pointerType !== 'touch') interaction.leave(anchor(event.currentTarget)) }}
+      onFocus={(event) => interaction.focus(anchor(event.currentTarget))}
+      onBlur={(event) => interaction.blur(anchor(event.currentTarget), event.relatedTarget)}
+      onClick={(event) => interaction.click(anchor(event.currentTarget), event.detail === 0)}
+      onKeyDown={(event) => interaction.keyDown(event, key)}>
+      {name}
+      {warning}
+      <span className="sr-only">，外部渠道读取异常</span>
+    </button>
+  )
+}
+
+function ChannelAccountCell({ row, definition, interaction }: {
+  row: ChannelAccountRow
+  definition: ChannelDefinition
+  interaction: SegmentInteraction
+}) {
+  const key = channelAccountKey(row.state.instanceId)
+  const anchor = (button: HTMLButtonElement): Anchor => ({ key, button })
+  const open = interaction.openKey === key
+  return (
+    <button type="button" className="channel-cell" data-channel-kind={row.kind}
+      data-issue={row.state.issue ? 'true' : undefined} data-empty={!row.hasReading ? 'true' : undefined}
+      aria-label={channelRowCaption(row, definition)} aria-controls={interaction.id} aria-expanded={open}
+      onPointerEnter={(event) => { if (event.pointerType !== 'touch') interaction.enter(anchor(event.currentTarget)) }}
+      onPointerLeave={(event) => { if (event.pointerType !== 'touch') interaction.leave(anchor(event.currentTarget)) }}
+      onFocus={(event) => interaction.focus(anchor(event.currentTarget))}
+      onBlur={(event) => interaction.blur(anchor(event.currentTarget), event.relatedTarget)}
+      onClick={(event) => interaction.click(anchor(event.currentTarget), event.detail === 0)}
+      onKeyDown={(event) => interaction.keyDown(event, key)}>
+      {row.kind === 'wallet' ? (row.hasReading ? row.walletLines.map((line) => (
+        <span key={line.currency} className="channel-cell-amount">
+          {formatChannelMoney(line.totalCents, line.currency)}
+        </span>
+      )) : <span className="channel-cell-empty">暂无有效余额</span>)
+        : row.hasReading ? (
+          <>
+            <span className="channel-cell-amount">{formatChannelMoney(row.voucherTotalCents ?? '0', 'CNY')}</span>
+            {row.voucherRatioPercent !== null && (
+              <span className="channel-ratio" aria-hidden="true">
+                <span className="channel-ratio-fill" style={{ width: `${row.voucherRatioPercent}%` }} />
+              </span>
+            )}
+            {row.voucherCount === 0
+              ? <span className="channel-cell-note">无可用券</span>
+              : row.voucherEarliestExpiry && (
+                <span className="channel-cell-date">{channelLocalDate(row.voucherEarliestExpiry)}</span>
+              )}
+          </>
+        ) : <span className="channel-cell-empty">暂无有效余额</span>}
+    </button>
+  )
+}
+
+export function ChannelDetails({ id, definition, state }: {
+  id: string
+  definition: ChannelDefinition
+  state: ChannelInstanceState
+}) {
+  const metric = state.metric
+  const wallet = channelWalletDetails(metric)
+  const available = channelWalletAvailable(metric)
+  const vouchers = channelVoucherDetails(metric)
+  const updated = channelDateTime(state.lastSuccessAt)
+  return (
+    <>
+      <h4 id={id}>
+        <ChannelMark definition={definition} size={16} />
+        <span className="limit-account-name" title={state.displayName}>{state.displayName}</span>
+      </h4>
+      {metric?.kind === 'wallet_balance' && (
+        <dl className="limit-metrics">
+          {wallet.map((balance) => (
+            <Detail key={`${balance.currency}-total`} label={`${balance.currency} 总余额`}>
+              {formatChannelMoney(balance.totalCents, balance.currency)}
+            </Detail>
+          ))}
+          {wallet.filter((balance) => balance.cashCents !== undefined).map((balance) => (
+            <Detail key={`${balance.currency}-cash`} label={`${balance.currency} 充值余额`}>
+              {formatChannelMoney(balance.cashCents, balance.currency)}
+            </Detail>
+          ))}
+          {wallet.filter((balance) => balance.grantCents !== undefined).map((balance) => (
+            <Detail key={`${balance.currency}-grant`} label={`${balance.currency} 赠金余额`}>
+              {formatChannelMoney(balance.grantCents, balance.currency)}
+            </Detail>
+          ))}
+          {available !== undefined && (
+            <Detail label="可用状态">{available ? '可用' : '当前不可用于 API 调用'}</Detail>
+          )}
+        </dl>
+      )}
+      {metric?.kind === 'expiring_vouchers' && (
+        vouchers.length > 0 ? (
+          <ul className="channel-voucher-list" aria-label="有效代金券">
+            {vouchers.map((voucher, index) => (
+              <li key={`${voucher.expiresAt}-${index}`} className="channel-voucher">
+                <div className="channel-voucher-main">
+                  <strong>{formatChannelMoney(voucher.balanceCents, 'CNY')}</strong>
+                  <span>面额 {formatChannelMoney(voucher.nominalCents, 'CNY')}</span>
+                </div>
+                <p className="channel-voucher-meta">到期 {voucher.expiresOn ?? '—'}</p>
+                {voucher.applicableProducts && (
+                  <p className="channel-voucher-meta">适用范围 {voucher.applicableProducts}</p>
+                )}
+                {voucher.description && <p className="channel-voucher-meta">说明 {voucher.description}</p>}
+              </li>
+            ))}
+          </ul>
+        ) : <p className="channel-voucher-empty">无可用券</p>
+      )}
+      {!metric && <p className="limit-issue-guidance">暂无有效余额</p>}
+      {(updated || state.stale) && (
+        <dl className="limit-metrics channel-updated">
+          {updated && <Detail label="最近更新时间"><time dateTime={state.lastSuccessAt!}>{updated}</time></Detail>}
+          {state.stale && <Detail label="状态">缓存数据，等待下次刷新</Detail>}
+        </dl>
+      )}
+    </>
+  )
+}
+
+function ChannelIssueGuide({ id, state, onRetry }: {
+  id: string
+  state: ChannelInstanceState
+  onRetry: () => void
+}) {
+  return (
+    <>
+      <div className="limit-issue-header">
+        <h4 id={id}>
+          {state.refreshing
+            ? <LoaderCircle size={14} className="limit-pill-warning motion-safe:animate-spin" aria-hidden="true" />
+            : <TriangleAlert size={14} className="limit-pill-warning" aria-hidden="true" />}
+          <span className="limit-account-name" title={state.displayName}>{state.displayName}</span>
+        </h4>
+      </div>
+      <p className="limit-issue-guidance">{channelIssueMessage(state.issue) || '读取失败，请稍后重试。'}</p>
+      {state.stale && <p className="limit-issue-guidance">当前显示上次读取的数据。</p>}
+      <div className="limit-detail-group limit-issue-actions">
+        <button type="button" className="limit-reset-action" aria-disabled={state.refreshing}
+          aria-busy={state.refreshing} onClick={() => { if (!state.refreshing) onRetry() }}>
+          {state.refreshing
+            ? <><LoaderCircle size={13} className="motion-safe:animate-spin" aria-hidden="true" />重试中…</>
+            : '重试'}
+        </button>
+      </div>
+    </>
+  )
 }
 
 function LimitWindowCard({ pool, now, refreshing, interaction, columns, issueIds }: {

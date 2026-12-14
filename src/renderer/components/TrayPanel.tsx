@@ -1,7 +1,13 @@
-import { ArrowUpRight, LoaderCircle, RotateCw, Ticket } from 'lucide-react'
+import { ArrowUpRight, LoaderCircle, RotateCw, Ticket, TriangleAlert } from 'lucide-react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent } from 'react'
+import type { ChannelDefinition, ChannelInstanceState } from '../../shared/channelTypes'
 import type { UsageProviderKind } from '../../shared/types'
 import { accountSwitchErrorMessage } from '../accountSwitchErrors'
+import {
+  channelAccountRow, channelIssueMessage, channelRowCaption, pinnedChannelGroups,
+  trayChannelAmountText, trayChannelDateText, type ChannelGroup
+} from '../channelPresentation'
+import { useChannelsData } from '../hooks/useChannelsData'
 import { useVisibleNow } from '../hooks/useVisibleNow'
 import { useLimitsData } from '../hooks/useLimitsData'
 import { limitTimeLeft } from '../limitsPresentation'
@@ -10,6 +16,7 @@ import {
 } from '../trayPresentation'
 import { providerInfo } from '../usagePresentation'
 import { subscribeWindowHidden } from '../visibilityClock'
+import { ChannelMark } from './ChannelMark'
 import { ProviderMark } from './ProviderMark'
 import '../styles/tray-panel.css'
 
@@ -27,7 +34,9 @@ type Tooltip = {
 
 export function TrayPanel() {
   const { report, loading, refreshing, failed, refresh } = useLimitsData()
+  // `hidden` stays the first null state so the tray's first snapshot seed lands on it.
   const [hidden, setHidden] = useState<UsageProviderKind[] | null>(null)
+  const { report: channelsReport, available: channelsAvailable, refresh: refreshChannels } = useChannelsData()
   const now = useVisibleNow()
   const [canScroll, setCanScroll] = useState(false)
   const [openFailed, setOpenFailed] = useState(false)
@@ -113,7 +122,11 @@ export function TrayPanel() {
 
   const groups = useMemo(() => hidden === null ? [] : trayGroups(report?.accounts ?? [], new Set(hidden), now),
     [report?.accounts, hidden, now])
-  const pending = loading || hidden === null
+  // Pinned channels ignore the main panel's hiddenChannels filter by design.
+  const channelGroups = useMemo(() => pinnedChannelGroups(channelsReport), [channelsReport])
+  const channelRefreshing = channelGroups.some(group => group.states.some(state => state.refreshing))
+  const busy = refreshing || channelRefreshing
+  const pending = loading || hidden === null || (channelsAvailable && channelsReport === null)
   const readFailed = failed || (!groups.length && hidden !== null &&
     report?.issues?.some(issue => !hidden.includes(issue.provider)))
 
@@ -166,6 +179,15 @@ export function TrayPanel() {
     }
   }
 
+  async function refreshAll() {
+    if (busy) return
+    // The tray refresh drives both families in parallel (SPEC 025 §2.5.4).
+    await Promise.allSettled([
+      refresh({ includeInactiveAntigravity: true }),
+      refreshChannels({ pinnedOnly: true })
+    ])
+  }
+
   return (
     <section ref={panelRef} className="tray-panel" role="dialog" aria-label="托盘额度"
       onPointerLeave={() => setTooltip(null)}>
@@ -173,7 +195,7 @@ export function TrayPanel() {
         onScroll={() => setTooltip(null)}>
         <div className="tray-content" ref={content}>
           {openFailed && <p className="tray-notice" role="alert">无法打开主面板。</p>}
-          {groups.length === 0 && (
+          {groups.length === 0 && channelGroups.length === 0 && (
             <p className="tray-empty" role={readFailed && !refreshing ? 'alert' : 'status'}>
               {pending || refreshing ? '正在读取额度…' : readFailed ? '无法读取额度' : '暂无可用额度'}
             </p>
@@ -282,16 +304,20 @@ export function TrayPanel() {
               })}
             </section>
           ))}
+          {channelGroups.map((group) => (
+            <TrayChannelSection key={group.channelId} group={group}
+              showTooltip={showTooltip} hideTooltip={hideTooltip} />
+          ))}
         </div>
       </div>
       <footer className="tray-actions" ref={footer}>
-        <button type="button" className="action-button tray-refresh" aria-disabled={refreshing} aria-busy={refreshing}
-          aria-label="刷新" onClick={() => { if (!refreshing) void refresh({ includeInactiveAntigravity: true }) }}>
-          {refreshing ? <LoaderCircle size={14} className="motion-safe:animate-spin" aria-hidden="true" />
+        <button type="button" className="action-button tray-refresh" aria-disabled={busy} aria-busy={busy}
+          aria-label="刷新" onClick={() => { if (!busy) void refreshAll() }}>
+          {busy ? <LoaderCircle size={14} className="motion-safe:animate-spin" aria-hidden="true" />
             : <RotateCw size={14} aria-hidden="true" />}
-          <span>{refreshing ? '刷新中…' : '刷新'}</span>
+          <span>{busy ? '刷新中…' : '刷新'}</span>
         </button>
-        <span className="sr-only" role="status">{refreshing && groups.length > 0 ? '正在刷新额度' : ''}</span>
+        <span className="sr-only" role="status">{busy && (groups.length > 0 || channelGroups.length > 0) ? '正在刷新额度' : ''}</span>
         <button type="button" className="action-button tray-open" onClick={() => {
           setOpenFailed(false)
           void window.usageApi.trayOpenMain().catch(() => setOpenFailed(true))
@@ -311,5 +337,71 @@ export function TrayPanel() {
         </span>
       )}
     </section>
+  )
+}
+
+type ShowTooltip = (key: string, text: string | null, event: PointerEvent<HTMLElement>, onlyIfTruncated?: boolean) => void
+
+function TrayChannelSection({ group, showTooltip, hideTooltip }: {
+  group: ChannelGroup
+  showTooltip: ShowTooltip
+  hideTooltip: (key: string) => void
+}) {
+  const headingId = `tray-channel-${group.channelId}`
+  return (
+    <section className="tray-provider tray-channel" aria-labelledby={headingId}>
+      <h2 id={headingId}><ChannelMark definition={group.definition} size={16} />{group.definition.name}</h2>
+      {group.states.map((state) => (
+        <TrayChannelRow key={state.instanceId} state={state} definition={group.definition}
+          showTooltip={showTooltip} hideTooltip={hideTooltip} />
+      ))}
+    </section>
+  )
+}
+
+function TrayChannelRow({ state, definition, showTooltip, hideTooltip }: {
+  state: ChannelInstanceState
+  definition: ChannelDefinition
+  showTooltip: ShowTooltip
+  hideTooltip: (key: string) => void
+}) {
+  const row = channelAccountRow(state, definition)
+  const issue = state.issue ? channelIssueMessage(state.issue) : ''
+  const amount = trayChannelAmountText(row)
+  const date = trayChannelDateText(row)
+  const ratio = row.kind === 'vouchers' && row.hasReading ? row.voucherRatioPercent : null
+  const nameKey = `channel-name:${state.instanceId}`
+  const ratioKey = `channel-ratio:${state.instanceId}`
+  const amountKey = `channel-amount:${state.instanceId}`
+  const dateKey = `channel-date:${state.instanceId}`
+  const amountTip = !row.hasReading && issue ? issue : state.stale ? `${amount} · 缓存数据` : amount
+  return (
+    <div className="tray-channel-row" role="group" aria-label={channelRowCaption(row, definition)}
+      data-channel-kind={row.kind} data-issue={state.issue ? 'true' : undefined}
+      data-empty={!row.hasReading ? 'true' : undefined}>
+      <span className="tray-ellipsis tray-channel-name"
+        onPointerEnter={(event) => showTooltip(nameKey, issue ? `${state.displayName} · ${issue}` : state.displayName, event, !issue)}
+        onPointerLeave={() => hideTooltip(nameKey)}>
+        {state.issue && <TriangleAlert size={11} className="tray-channel-warning" aria-hidden="true" />}
+        <span className="tray-ellipsis">{state.displayName}</span>
+      </span>
+      <span className="tray-channel-aux">
+        {ratio !== null && (
+          <span className="tray-channel-ratio" aria-hidden="true"
+            onPointerEnter={(event) => showTooltip(ratioKey, `当前有效券剩余 ${Math.round(ratio)}%`, event)}
+            onPointerLeave={() => hideTooltip(ratioKey)}>
+            <span className="tray-channel-ratio-fill" style={{ width: `${ratio}%` }} />
+          </span>
+        )}
+      </span>
+      <strong className="tray-channel-amount"
+        onPointerEnter={(event) => showTooltip(amountKey, amountTip, event)}
+        onPointerLeave={() => hideTooltip(amountKey)}>{amount}</strong>
+      <span className="tray-channel-date"
+        onPointerEnter={row.kind === 'vouchers' && date !== '—' ? (event) => showTooltip(dateKey, `最早到期 ${date}`, event) : undefined}
+        onPointerLeave={row.kind === 'vouchers' && date !== '—' ? () => hideTooltip(dateKey) : undefined}>
+        {row.kind === 'vouchers' ? date : '—'}
+      </span>
+    </div>
   )
 }

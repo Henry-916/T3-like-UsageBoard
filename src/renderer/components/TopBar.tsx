@@ -1,10 +1,13 @@
 import { Check, ChevronDown, LoaderCircle, Minus, RefreshCw, Settings2, X } from 'lucide-react'
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import type { ChannelsReport } from '../../shared/channelTypes'
 import { DEFAULT_USD_TO_CNY_RATE, type DisplayCurrency, type UsageProviderKind } from '../../shared/types'
+import { channelFilterItems } from '../channelPresentation'
 import { formatRate } from '../currencyPresentation'
 import type { UpdateControls } from '../hooks/useUpdates'
 import { showUpdateCapsule, updateActionLabel } from '../updatePresentation'
 import { providerInfo, providers, ranges, type UsageRange, type UsageView } from '../usagePresentation'
+import { ChannelMark } from './ChannelMark'
 import { ProviderMark } from './ProviderMark'
 
 export const views = [
@@ -50,6 +53,7 @@ function placePopover(panel: HTMLDivElement | null, trigger: HTMLButtonElement |
 
 export function TopBar({ hiddenProviders, range, view, refreshing, maximized, updates, settingsAboutOpen,
   currency = 'USD', showCurrencySwitch = true, usdToCny = DEFAULT_USD_TO_CNY_RATE, manualExchangeRate = false, onCurrency,
+  channels = null, hiddenChannels = [], onHiddenChannels,
   onHiddenProviders, onRange, onView, onRefresh, onSettings, onWindow }: {
   hiddenProviders: readonly UsageProviderKind[]; range: UsageRange; view: UsageView; refreshing: boolean; maximized: boolean
   updates: UpdateControls
@@ -59,6 +63,9 @@ export function TopBar({ hiddenProviders, range, view, refreshing, maximized, up
   usdToCny?: number
   manualExchangeRate?: boolean
   onCurrency?: (currency: DisplayCurrency) => void
+  channels?: ChannelsReport | null
+  hiddenChannels?: readonly string[]
+  onHiddenChannels?: (channels: string[]) => void
   onHiddenProviders: (providers: UsageProviderKind[]) => void
   onRange: (range: UsageRange) => void
   onView: (view: UsageView) => void
@@ -73,11 +80,18 @@ export function TopBar({ hiddenProviders, range, view, refreshing, maximized, up
   const [menuOpen, setMenuOpen] = useState(false)
   const [activeItem, setActiveItem] = useState(0)
   const visible = providers.filter((entry) => !hiddenProviders.includes(entry))
-  const allVisible = visible.length === providers.length
+  // External channels only join the filter on the account view; cost/token stay local-only.
+  const externalItems = view === 'limits' ? channelFilterItems(channels) : []
+  const hiddenChannelSet = new Set(hiddenChannels)
+  const visibleExternal = externalItems.filter((item) => !hiddenChannelSet.has(item.channelId))
+  const totalItems = providers.length + externalItems.length
+  const visibleCount = visible.length + visibleExternal.length
+  const allVisible = visibleCount === totalItems
   const filterLabel = allVisible ? '所有提供方'
-    : visible.length === 0 ? '无提供方'
-    : visible.length === 1 ? providerInfo[visible[0]].label
-    : `${visible.length} 个提供方`
+    : visibleCount === 0 ? '无提供方'
+    : visibleCount === 1 ? (visible.length === 1 ? providerInfo[visible[0]].label : visibleExternal[0]?.label ?? '无提供方')
+    : `${visibleCount} 个提供方`
+  const menuItemCount = providerOrder.length + 1 + externalItems.length
   const maximizeLabel = maximized ? '向下还原' : '最大化'
   const currencyOptions: readonly { value: DisplayCurrency; label: string; title: string }[] = [
     { value: 'USD', label: 'USD', title: '美元（USD）' },
@@ -104,7 +118,7 @@ export function TopBar({ hiddenProviders, range, view, refreshing, maximized, up
   function onTriggerKey(event: KeyboardEvent<HTMLButtonElement>) {
     if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
     event.preventDefault()
-    const index = event.key === 'ArrowDown' ? 0 : providerOrder.length
+    const index = event.key === 'ArrowDown' ? 0 : menuItemCount - 1
     const panel = providerPanel.current
     if (panel?.matches(':popover-open')) {
       focusMenuItem(index)
@@ -115,7 +129,7 @@ export function TopBar({ hiddenProviders, range, view, refreshing, maximized, up
   }
 
   function onProviderMenuKey(event: KeyboardEvent<HTMLDivElement>) {
-    const count = providerOrder.length + 1
+    const count = menuItemCount
     if (event.key === 'Escape' || event.key === 'Tab') {
       if (event.key === 'Escape' || event.shiftKey) event.preventDefault()
       event.currentTarget.hidePopover()
@@ -140,6 +154,22 @@ export function TopBar({ hiddenProviders, range, view, refreshing, maximized, up
       : [...hiddenProviders, entry])
   }
 
+  function toggleAllItems() {
+    if (allVisible) {
+      onHiddenProviders([...providers])
+      if (view === 'limits') onHiddenChannels?.(externalItems.map((item) => item.channelId))
+    } else {
+      onHiddenProviders([])
+      if (view === 'limits') onHiddenChannels?.([])
+    }
+  }
+
+  function toggleChannel(channelId: string) {
+    onHiddenChannels?.(hiddenChannels.includes(channelId)
+      ? hiddenChannels.filter((id) => id !== channelId)
+      : [...hiddenChannels, channelId])
+  }
+
   return (
     <header className="titlebar">
       <div className="titlebar-leading flex min-w-0 items-center gap-2.5">
@@ -162,7 +192,7 @@ export function TopBar({ hiddenProviders, range, view, refreshing, maximized, up
           }}>
           <button type="button" role="menuitemcheckbox" aria-checked={allVisible}
             tabIndex={activeItem === 0 ? 0 : -1} onFocus={() => setActiveItem(0)}
-            onClick={() => onHiddenProviders(allVisible ? [...providers] : [])}>
+            onClick={toggleAllItems}>
             <span className="provider-check" aria-hidden="true">{allVisible && <Check size={14} />}</span>
             所有提供方
           </button>
@@ -176,6 +206,20 @@ export function TopBar({ hiddenProviders, range, view, refreshing, maximized, up
                 <span className="provider-check" aria-hidden="true">{checked && <Check size={14} />}</span>
                 <ProviderMark provider={entry} className="size-3.5" />
                 {providerInfo[entry].label}
+              </button>
+            )
+          })}
+          {externalItems.length > 0 && <hr className="menu-separator" />}
+          {externalItems.map((item, index) => {
+            const checked = !hiddenChannelSet.has(item.channelId)
+            const itemIndex = providerOrder.length + 1 + index
+            return (
+              <button key={item.channelId} type="button" role="menuitemcheckbox" aria-checked={checked}
+                className="provider-channel" tabIndex={activeItem === itemIndex ? 0 : -1}
+                onFocus={() => setActiveItem(itemIndex)} onClick={() => toggleChannel(item.channelId)}>
+                <span className="provider-check" aria-hidden="true">{checked && <Check size={14} />}</span>
+                <ChannelMark definition={item.definition} size={14} />
+                {item.label}
               </button>
             )
           })}

@@ -422,6 +422,140 @@
 }
 .limits-view .limit-issue-actions .limit-reset-action:last-child { margin-inline-start: auto; }
 
+/* SPEC 025 §2.5.2 — external channels in the lower account-view section. */
+.limits-view .channel-card {
+  border-color: color-mix(in srgb, var(--limit-color) 26%, var(--color-card-border, rgb(255 255 255 / 0.08)));
+  background: linear-gradient(90deg,
+    color-mix(in srgb, var(--limit-color) 7%, transparent),
+    transparent 48%);
+}
+.limits-view .channel-total {
+  display: grid;
+  justify-items: start;
+  gap: 3px;
+  min-width: 0;
+}
+.limits-view .channel-total-amount {
+  color: var(--color-ink);
+  font-size: 1.5rem;
+  font-weight: 600;
+  line-height: 1.75rem;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.limits-view .channel-empty-value {
+  color: var(--color-subtle);
+  font-size: 1.5rem;
+  font-weight: 500;
+  line-height: 1.75rem;
+}
+.limits-view .channel-status {
+  justify-self: start;
+  padding: 1px 6px;
+  border: 1px solid var(--color-card-border, rgb(255 255 255 / 0.1));
+  border-radius: 999px;
+  background: var(--control);
+  color: var(--color-subtle);
+  font-size: 10px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.limits-view .channel-accounts { display: grid; min-width: 0; gap: 4px; }
+.limits-view .channel-cell {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  width: 100%;
+  min-width: 0;
+  min-height: 32px;
+  padding: 4px 9px;
+  border-radius: 6px;
+  background: var(--control);
+  color: var(--color-ink);
+  font-size: 12px;
+  line-height: 1.35;
+  text-align: start;
+  font-variant-numeric: tabular-nums;
+  box-shadow: none;
+}
+.limits-view .channel-cell:is([aria-expanded="true"], :hover) {
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.14);
+}
+.limits-view .channel-cell:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+  z-index: 1;
+}
+.limits-view .channel-cell[data-issue="true"] { box-shadow: inset 0 0 0 1px rgb(254 154 0 / 0.22); }
+.limits-view .channel-cell[data-issue="true"]:is([aria-expanded="true"], :hover) {
+  box-shadow: inset 0 0 0 1px rgb(254 154 0 / 0.42);
+}
+.limits-view .channel-cell-amount {
+  flex: none;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.limits-view .channel-cell-amount + .channel-cell-amount { color: var(--color-ink); }
+.limits-view .channel-cell-empty { color: var(--color-subtle); }
+.limits-view .channel-cell-note { color: var(--color-subtle); font-size: 11px; }
+.limits-view .channel-cell-date {
+  margin-inline-start: auto;
+  color: var(--color-subtle);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.limits-view .channel-ratio {
+  position: relative;
+  flex: none;
+  width: 32px;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: repeating-linear-gradient(135deg, rgb(255 255 255 / 0.14) 0 1px, rgb(255 255 255 / 0.05) 1px 3px);
+}
+.limits-view .channel-ratio-fill {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  border-radius: inherit;
+  background: var(--limit-color);
+  opacity: .8;
+}
+.limits-view .limit-popover:has(.channel-voucher-list) {
+  width: max-content;
+  min-width: 18rem;
+  max-width: min(28rem, calc(100vw - 24px));
+}
+.limits-view .channel-voucher-list {
+  display: grid;
+  gap: 8px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.limits-view .channel-voucher {
+  padding: 8px;
+  border: 1px solid #1f1f1f;
+  border-radius: 6px;
+  background: #141414;
+}
+.limits-view .channel-voucher-main {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.limits-view .channel-voucher-main strong { font-size: 13px; font-variant-numeric: tabular-nums; }
+.limits-view .channel-voucher-main span { color: var(--color-subtle); font-size: 11px; }
+.limits-view .channel-voucher-meta { color: var(--color-subtle); line-height: 1.45; overflow-wrap: anywhere; }
+.limits-view .channel-voucher-empty { margin-top: 8px; color: var(--color-subtle); }
+.limits-view .channel-updated {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid #1f1f1f;
+}
+
 @media (width < 700px) {
   .limits-view .limit-window { grid-template-columns: minmax(0, 1fr); }
   .limits-view .limits-provider-header { grid-template-columns: minmax(0, 1fr); gap: 6px; padding-inline: 0; }

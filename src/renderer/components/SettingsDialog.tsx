@@ -1,4 +1,4 @@
-import { History, Info, LoaderCircle, SlidersHorizontal, Tag, Ticket, Users, X, Zap } from 'lucide-react'
+import { History, Info, LoaderCircle, SlidersHorizontal, Tag, Ticket, Users, Wallet, X, Zap } from 'lucide-react'
 import { useCallback, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { latestReleaseNote } from '../../shared/releaseNotes'
 import type { AppPreferencesPatch, AppPreferencesSnapshot } from '../../shared/types'
@@ -7,13 +7,16 @@ import type { UpdateControls } from '../hooks/useUpdates'
 import { updateActionLabel, updateStatusLabel, versionLabel } from '../updatePresentation'
 import { AccountsPanel, type AccountsPanelGuard } from './AccountsDialog'
 import { AutomationSettingsPage, useAutomationSettings } from './AutomationSettings'
+import { ExternalChannelsPanel, type ExternalChannelsPanelGuard } from './ExternalChannelsPanel'
 import { PreferencesSettings } from './PreferencesSettings'
 import { PriceOverridesPanel } from './PriceOverridesDialog'
 import { ReleaseNotesDialog } from './ReleaseNotesDialog'
+import { channelsApiAvailable } from '../hooks/useChannelsData'
 import '../styles/settings.css'
 
 const sectionTitles = {
   accounts: '账号',
+  channels: '外部渠道',
   prices: '模型价格',
   preferences: '偏好设置',
   'automation-wakeup': '自动唤醒',
@@ -26,6 +29,7 @@ export type SettingsSection = keyof typeof sectionTitles
 
 const sectionIcons = {
   accounts: Users,
+  channels: Wallet,
   prices: Tag,
   preferences: SlidersHorizontal,
   'automation-wakeup': Zap,
@@ -35,7 +39,7 @@ const sectionIcons = {
 } as const
 
 const navigation: readonly { label: string; sections: readonly SettingsSection[] }[] = [
-  { label: '通用', sections: ['accounts', 'prices', 'preferences'] },
+  { label: '通用', sections: ['accounts', 'channels', 'prices', 'preferences'] },
   { label: '自动化', sections: ['automation-wakeup', 'automation-redeem', 'automation-history'] },
   { label: '系统', sections: ['about'] }
 ]
@@ -105,26 +109,38 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
   const dialog = useRef<HTMLDialogElement>(null)
   const content = useRef<HTMLDivElement>(null)
   const accountsGuard = useRef<AccountsPanelGuard>(null)
-  const accountLeaveInFlight = useRef(false)
+  const channelsGuard = useRef<ExternalChannelsPanelGuard>(null)
+  const leaveInFlight = useRef(false)
   const continueButton = useRef<HTMLButtonElement>(null)
   const focusBeforeConfirm = useRef<HTMLElement | null>(null)
   const [accountsLocked, setAccountsLocked] = useState(false)
+  const [channelsLocked, setChannelsLocked] = useState(false)
   const [priceStatus, setPriceStatus] = useState<PriceStatus>({ changed: false, saving: false })
   const [pendingLeave, setPendingLeave] = useState<SettingsSection | null | undefined>(undefined)
   const [footerTarget, setFooterTarget] = useState<HTMLDivElement | null>(null)
   const [showNotes, setShowNotes] = useState(false)
+  // A preload without the channel API never offers a page it cannot fill; an older caller
+  // that still asks for 外部渠道 lands on 账号 instead of an inert loading page.
+  const channelsAvailable = channelsApiAvailable()
+  const activeSection: SettingsSection = !channelsAvailable && section === 'channels' ? 'accounts' : section
+  const navGroups = navigation.map((group) => ({
+    label: group.label,
+    sections: channelsAvailable ? group.sections : group.sections.filter((item) => item !== 'channels')
+  }))
   const automation = useAutomationSettings({
     // Only the pages that list exclusion chips pull the account list; the rest keep
     // the lightweight automation snapshot (still needed for the redeem red dot).
-    withAccounts: section === 'automation-wakeup' || section === 'automation-redeem'
+    withAccounts: activeSection === 'automation-wakeup' || activeSection === 'automation-redeem'
   })
   const note = latestReleaseNote(APP_VERSION)
-  const inPrices = section === 'prices'
-  const locked = (section === 'accounts' && accountsLocked) || (inPrices && priceStatus.saving)
+  const inPrices = activeSection === 'prices'
+  const locked = (activeSection === 'accounts' && accountsLocked) || (activeSection === 'channels' && channelsLocked) ||
+    (inPrices && priceStatus.saving)
   const confirming = inPrices && priceStatus.changed && pendingLeave !== undefined
   // `cancel` may become non-cancelable after repeated close requests. Keep
   // guarded pages opted out of native dismissal until their guard allows it.
-  const guarded = section === 'accounts' || (inPrices && (priceStatus.changed || priceStatus.saving))
+  const guarded = activeSection === 'accounts' || activeSection === 'channels' ||
+    (inPrices && (priceStatus.changed || priceStatus.saving))
 
   useLayoutEffect(() => {
     const node = dialog.current
@@ -135,7 +151,7 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
 
   useLayoutEffect(() => {
     if (content.current) content.current.scrollTop = 0
-  }, [section])
+  }, [activeSection])
 
   useLayoutEffect(() => {
     if (confirming) continueButton.current?.focus()
@@ -151,25 +167,28 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
   function leave(target: SettingsSection | null) {
     setPendingLeave(undefined)
     if (inPrices) setPriceStatus({ changed: false, saving: false })
-    if (section === 'about') updates.dismissFeedback()
+    if (activeSection === 'about') updates.dismissFeedback()
     if (target === null) onClose()
     else onSectionChange(target)
   }
 
   async function requestLeave(target: SettingsSection | null) {
-    if (target === section || locked || accountLeaveInFlight.current) return
+    if (target === activeSection || locked || leaveInFlight.current) return
     if (inPrices && priceStatus.changed) {
       if (!confirming) focusBeforeConfirm.current = document.activeElement instanceof HTMLElement
         ? document.activeElement : null
       setPendingLeave(target)
       return
     }
-    if (section === 'accounts' && accountsGuard.current) {
-      accountLeaveInFlight.current = true
+    const guard = activeSection === 'accounts' ? accountsGuard.current
+      : activeSection === 'channels' ? channelsGuard.current
+        : null
+    if (guard) {
+      leaveInFlight.current = true
       try {
-        if (!(await accountsGuard.current.prepareLeave())) return
+        if (!(await guard.prepareLeave())) return
       } finally {
-        accountLeaveInFlight.current = false
+        leaveInFlight.current = false
       }
     }
     leave(target)
@@ -206,14 +225,14 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
         <aside className="settings-sidebar">
           <h2 id={titleId}>设置</h2>
           <nav className="settings-nav" aria-label="设置分类" onKeyDown={moveNavFocus}>
-            {navigation.map(({ label, sections }) => (
+            {navGroups.map(({ label, sections }) => sections.length === 0 ? null : (
               <div key={sections[0]} className="settings-nav-group">
                 <div className="settings-nav-label">{label}</div>
                 {sections.map((item) => {
                   const Icon = sectionIcons[item]
                   return (
-                    <button key={item} type="button" className="settings-nav-item" aria-current={item === section ? 'page' : undefined}
-                      disabled={locked && item !== section} onClick={() => void requestLeave(item)}>
+                    <button key={item} type="button" className="settings-nav-item" aria-current={item === activeSection ? 'page' : undefined}
+                      disabled={locked && item !== activeSection} onClick={() => void requestLeave(item)}>
                       <Icon size={14} strokeWidth={1.6} aria-hidden="true" />
                       {sectionTitles[item]}
                       {item in dots && dots[item as keyof typeof dots] &&
@@ -228,25 +247,29 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
         <div className="settings-detail">
           <header className="settings-header">
             <div className="settings-heading">
-              <h3>{sectionTitles[section]}</h3>
-              {section === 'automation-wakeup' &&
+              <h3>{sectionTitles[activeSection]}</h3>
+              {activeSection === 'automation-wakeup' &&
                 <p className="settings-subtitle">周额度重置后自动发一条短消息，开启新一轮倒计时</p>}
+              {activeSection === 'channels' &&
+                <p className="settings-subtitle">为支持的渠道管理多个账号，凭据加密保存在本机</p>}
             </div>
             <button type="button" className="icon-button dialog-close" aria-label="关闭弹窗" title="关闭 (Esc)"
               disabled={locked} onClick={() => void requestLeave(null)}><X size={16} aria-hidden="true" /></button>
           </header>
           <div className="settings-content" ref={content}>
-            {section === 'accounts' ? (
+            {activeSection === 'accounts' ? (
               <AccountsPanel onChanged={onAccountsChanged} guardRef={accountsGuard} onLockedChange={setAccountsLocked} />
-            ) : section === 'prices' ? (
+            ) : activeSection === 'channels' ? (
+              <ExternalChannelsPanel guardRef={channelsGuard} onLockedChange={setChannelsLocked} />
+            ) : activeSection === 'prices' ? (
               <PriceOverridesPanel models={models} unpricedModels={unpricedModels} windowModelTokens={windowModelTokens}
                 seenModelTokens={seenModelTokens} onSaved={reprice} footerTarget={footerTarget} onStatusChange={onPriceStatusChange} />
-            ) : section === 'about' ? (
+            ) : activeSection === 'about' ? (
               <AboutSettings updates={updates} onReleaseNotes={note ? () => setShowNotes(true) : undefined} />
-            ) : section === 'preferences' ? (
+            ) : activeSection === 'preferences' ? (
               <PreferencesSettings preferences={appPreferences} onSave={onSaveAppPreferences} />
             ) : (
-              <AutomationSettingsPage section={section} automation={automation} />
+              <AutomationSettingsPage section={activeSection} automation={automation} />
             )}
           </div>
           {inPrices && <footer className="settings-footer">
