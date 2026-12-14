@@ -1477,6 +1477,26 @@ describe('local rule import and estimate form (SPEC 026 §4)', () => {
       .toEqual(['https://example.com/guide'])
     expect(openExternalUrl).not.toHaveBeenCalled()
   })
+
+  it('blocks opening channel management while the account form has unsaved edits', () => {
+    hookState.channels = report({ states: [walletState()] })
+    const initial = renderPanel()
+    byClass(initial, 'channels-add')[0].props.onClick({ currentTarget: { focus: () => {} } })
+    const adding = renderPanel()
+    const displayName = adding.find((node) => node.type === 'input' && String(node.props.id).endsWith('-display-name'))!
+    displayName.props.onChange({ currentTarget: { value: '未保存草稿' } })
+    const dirtyPanel = renderPanel()
+
+    byClass(dirtyPanel, 'channels-manage')[0].props.onClick()
+    const blocked = renderPanel()
+    expect(byClass(blocked, 'channels-manage-head')).toHaveLength(0)
+    expect(textOf(blocked)).toContain('有尚未保存的更改，请先保存或取消。')
+
+    byClass(blocked, 'channel-form-actions')[0].props.children[0].props.onClick()
+    const clean = renderPanel()
+    byClass(clean, 'channels-manage')[0].props.onClick()
+    expect(byClass(renderPanel(), 'channels-manage-head')).toHaveLength(1)
+  })
 })
 
 describe('tray external channels', () => {

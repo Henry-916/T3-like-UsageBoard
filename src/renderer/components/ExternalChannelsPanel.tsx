@@ -276,13 +276,15 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
   const editingKey = activeEditing ? `${activeEditing.channelId}:${activeEditing.instanceId ?? 'new'}` : ''
   const busyWrite = saving || installing || importBusy
 
-  const prepareLeave = useCallback(async () => {
+  const canLeaveForm = useCallback(() => {
     if (saving || dirty) {
       setLeaveNotice(true)
       return false
     }
     return true
   }, [saving, dirty])
+
+  const prepareLeave = useCallback(async () => canLeaveForm(), [canLeaveForm])
 
   useLayoutEffect(() => {
     if (!guardRef) return
@@ -787,7 +789,7 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
       <div className="channels-manage">
         <div className="channels-manage-head">
           <div className="channels-manage-title">
-            <button type="button" className="action-button channels-back"
+            <button type="button" className="action-button channels-back" disabled={busyWrite}
               onClick={() => { setInstallTarget(null); setInstallNotice(''); setView('accounts') }}>
               <ArrowLeft size={13} aria-hidden="true" />返回
             </button>
@@ -933,7 +935,8 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
       {actionError && <p className="channels-alert" role="alert">{actionError}</p>}
       {registry && (
         <div className="channels-viewbar">
-          <button type="button" className="action-button channels-manage" onClick={() => setView('manage')}>
+          <button type="button" className="action-button channels-manage"
+            onClick={() => { if (canLeaveForm()) setView('manage') }}>
             管理渠道
           </button>
         </div>
