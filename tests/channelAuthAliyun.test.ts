@@ -34,6 +34,7 @@ describe('ACS3-HMAC-SHA256 signer', () => {
         'SignedHeaders=host;x-acs-action;x-acs-content-sha256;x-acs-date;x-acs-signature-nonce;x-acs-version,' +
         'Signature=06563a9e1b43f5dfe96b81484da74bceab24a1d853912eee15083a6f0f3283c0'
     )
+    expect(signed.headers).not.toHaveProperty('host')
   })
 
   it('applies RFC3986 encoding and sorts query parameters', () => {
