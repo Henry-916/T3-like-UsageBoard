@@ -40,9 +40,15 @@ export function App() {
   const [windowVisible, setWindowVisible] = useState(() => document.visibilityState !== 'hidden')
   const autoReleaseShown = useRef(false)
   const maximizedRevision = useRef(0)
-  const keepHourlyWindow = modal?.kind === 'period' || modal?.kind === 'model' || modal?.kind === 'prices'
+  // An account-view reopen defers the cooldown sync until the usage view returns.
+  const reopenRefreshPending = useRef(false)
+  const openHourStart = modal?.kind === 'period' && modal.period.kind === 'hour' ? modal.period.hourStart
+    : modal?.kind === 'model' && modal.fromPeriod?.kind === 'hour' ? modal.fromPeriod.hourStart
+    : modal?.kind === 'prices' && modal.returnTo?.fromPeriod?.kind === 'hour' ? modal.returnTo.fromPeriod.hourStart
+    : undefined
+  const keepHourlyWindow = openHourStart !== undefined
   const { summary, query, pending, refreshing, failed, refresh, refreshPeriod, reprice, refreshProvider,
-    refreshForConfigChange } = useUsageData(range, keepHourlyWindow, preferencesReady)
+    refreshForConfigChange, refreshIfStale } = useUsageData(range, openHourStart, preferencesReady)
   const limits = useLimitsData()
   const updates = useUpdates()
   const { preferences: appPreferences, currency, showCurrencySwitch, usdToCny, usdToCnyFractionDigits, manualExchangeRate,
@@ -160,6 +166,25 @@ export function App() {
     document.addEventListener('visibilitychange', update)
     return () => document.removeEventListener('visibilitychange', update)
   }, [])
+
+  // A tray/minimize reopen refreshes usage only on the usage views. The
+  // account view defers it so reopening never starts a scan it never shows.
+  useEffect(() => {
+    const unsubscribe = window.usageApi.onMainReopened?.(() => {
+      if (view === 'limits') {
+        reopenRefreshPending.current = true
+        return
+      }
+      refreshIfStale(30_000, keepHourlyWindow)
+    })
+    return () => unsubscribe?.()
+  }, [keepHourlyWindow, refreshIfStale, view])
+
+  useEffect(() => {
+    if (view === 'limits' || !reopenRefreshPending.current) return
+    reopenRefreshPending.current = false
+    refreshIfStale(30_000, keepHourlyWindow)
+  }, [keepHourlyWindow, refreshIfStale, view])
 
   useEffect(() => {
     // One account cache for the renderer's lifetime; pushes keep it current while settings is closed.

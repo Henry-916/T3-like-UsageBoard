@@ -1,7 +1,6 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readConfig, writeConfig } from '../src/main/configStore'
 import { resetModelsDevState } from '../src/main/usage/modelsDev'
@@ -12,19 +11,15 @@ import type { OpenCodeWindowReader } from '../src/main/usage/service'
 import { EMPTY_TOTALS, type UsageRecord } from '../src/shared/types'
 
 /**
- * SPEC 022 §2: the unified two-phase refresh. Phase 1 answers a narrow window
- * from staged in-memory data (never disk); phase 2 completes the 92-day pass
- * and its acceptance is guarded against a stale account/path configuration.
+ * SPEC 024 §2.1: a short view is one on-demand OpenCode window scan with no
+ * background 92-day pass. The OpenCode shard keeps its last complete read while
+ * the other providers commit normally.
  */
 
-/**
- * Shard-write seam: parks or fails one write so settlement can be observed
- * without touching the real serialized writer's timing.
- */
+/** Records every shard write so a test can prove which providers persisted. */
 const writes = vi.hoisted(() => ({
   calls: 0,
-  hold: undefined as Promise<void> | undefined,
-  failNext: 0,
+  providers: [] as string[],
 }))
 
 vi.mock('../src/main/usage/scanCache', async (importOriginal) => {
@@ -33,21 +28,19 @@ vi.mock('../src/main/usage/scanCache', async (importOriginal) => {
     ...actual,
     async writeProviderScanCache(...args: Parameters<typeof actual.writeProviderScanCache>) {
       writes.calls++
-      const hold = writes.hold
-      if (hold) await hold
-      if (writes.failNext > 0) {
-        writes.failNext--
-        throw new Error('disk full')
-      }
+      writes.providers.push(args[2])
       return actual.writeProviderScanCache(...args)
     },
   }
 })
 
-const DAY = 86_400_000
 const NOW = Date.parse('2026-11-24T00:00:00Z')
 const bundledSnapshot = resolve('resources/models-dev-snapshot.json')
 const narrowQuery = { sinceDay: '2026-10-25', untilDay: '2026-11-24', timeZone: 'UTC' }
+const sevenDayQuery = { sinceDay: '2026-11-18', untilDay: '2026-11-24', timeZone: 'UTC' }
+const dayQuery = { sinceDay: '2026-11-23', untilDay: '2026-11-24', timeZone: 'UTC' }
+const thirtyDayQuery = { sinceDay: '2026-10-26', untilDay: '2026-11-24', timeZone: 'UTC' }
+const wideQuery = { sinceDay: '2026-08-26', untilDay: '2026-11-24', timeZone: 'UTC' }
 
 interface Gate {
   wait: Promise<void>
@@ -60,7 +53,7 @@ function gate(): Gate {
   return { wait, release }
 }
 
-/** A deterministic reader seam that records every call and can park one full read. */
+/** A deterministic reader seam that records every call and can park one read. */
 function makeReader() {
   const state = {
     narrowCalls: [] as { file: string; windowStartMs?: number }[],
@@ -110,8 +103,7 @@ const cleanups: (() => Promise<void>)[] = []
 beforeEach(() => {
   resetModelsDevState()
   writes.calls = 0
-  writes.hold = undefined
-  writes.failNext = 0
+  writes.providers.length = 0
 })
 
 afterEach(async () => {
@@ -126,7 +118,7 @@ async function fixture(): Promise<{
   opencodeDir: string
   options: Parameters<typeof createUsageService>[0]
 }> {
-  const home = await mkdtemp(join(tmpdir(), 'usage-two-phase-'))
+  const home = await mkdtemp(join(tmpdir(), 'usage-on-demand-'))
   cleanups.push(() => rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }))
   const userData = join(home, 'app')
   const opencodeDir = join(home, 'opencode-data')
@@ -143,28 +135,6 @@ async function fixture(): Promise<{
       now: () => NOW,
       writeDebounceMs: 0,
     },
-  }
-}
-
-/** Real SQLite fixture with the live schema shape the OpenCode reader expects. */
-async function seedDatabase(dir: string, rows: { id: string; timestamp: number }[]): Promise<void> {
-  await mkdir(dir, { recursive: true })
-  const db = new DatabaseSync(join(dir, 'opencode.db'))
-  try {
-    db.exec(`
-      CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER, data TEXT NOT NULL);
-      CREATE INDEX message_time_created_idx ON message(time_created);
-    `)
-    const insert = db.prepare('INSERT INTO message VALUES (?, ?, ?, ?)')
-    for (const { id, timestamp } of rows) {
-      insert.run(id, 'session', timestamp, JSON.stringify({
-        role: 'assistant', model: { modelID: 'gpt-5.6-sol', providerID: 'opencode' }, cost: 0.1,
-        tokens: { input: 10, output: 2, reasoning: 0, cache: { read: 0, write: 0 } },
-        time: { created: timestamp },
-      }))
-    }
-  } finally {
-    db.close()
   }
 }
 
@@ -191,142 +161,246 @@ function openCodeRecords(summary: { buckets: { provider: string; records: number
     .reduce((sum, bucket) => sum + bucket.records, 0)
 }
 
-describe('two-phase windowed refresh', { timeout: 20_000 }, () => {
-  it('answers a narrow refresh from phase 1, joins repeat requests, then persists the full window', async () => {
+function claudeRecords(summary: { buckets: { provider: string; records: number }[] }): number {
+  return summary.buckets
+    .filter(bucket => bucket.provider === 'claude')
+    .reduce((sum, bucket) => sum + bucket.records, 0)
+}
+
+/** One Claude transcript line shaped like the real reader expects. */
+function claudeLine(id: string, timestampMs: number): string {
+  return JSON.stringify({
+    type: 'assistant', timestamp: new Date(timestampMs).toISOString(),
+    requestId: `req-${id}`, sessionId: 'session-claude',
+    message: {
+      id: `req-${id}`, model: 'claude-sonnet-4-6',
+      usage: { input_tokens: 1234, output_tokens: 56 },
+    },
+  }) + '\n'
+}
+
+async function addClaudeAccount(userData: string, home: string, lines: string): Promise<string> {
+  const claudeDir = join(home, 'claude')
+  await mkdir(join(claudeDir, 'projects'), { recursive: true })
+  await writeFile(join(claudeDir, 'projects', 'session.jsonl'), lines)
+  const config = await readConfig(userData)
+  config.accounts = [
+    ...(config.accounts ?? []),
+    { id: 'claude', provider: 'claude', displayName: 'Claude', dataDir: claudeDir },
+  ]
+  await writeConfig(userData, config)
+  return claudeDir
+}
+
+describe('on-demand window refresh', { timeout: 20_000 }, () => {
+  it('answers a 7d refresh with one narrow read and no background 92-day pass', async () => {
     const { userData, options } = await fixture()
     const { state, reader } = makeReader()
     const old = record('old', Date.parse('2026-10-24T11:00:00Z'))
     const fresh = record('fresh', Date.parse('2026-11-22T11:00:00Z'))
     state.records = () => [old, fresh]
-    const parked = gate()
-    state.gate = parked
     const service = createUsageService({ ...options, openCodeReader: reader })
 
     const first = await service.getSummaryPanel(narrowQuery, { refresh: true, twoPhase: true })
-    expect(first.refreshId).toMatch(/^0:\d+$/)
-    // The foreground view replaced the DB slice with its in-window records only.
+    // No background task exists, so no id is reported.
+    expect(first.refreshId).toBeUndefined()
     expect(state.narrowCalls).toHaveLength(1)
     expect(state.narrowCalls[0].windowStartMs).toBe(Date.parse('2026-10-25T00:00:00Z'))
+    expect(state.fullCalls).toHaveLength(0)
+    // Only the in-window record answers the panel.
     expect(openCodeRecords(first.summary)).toBe(1)
-    // Phase 1 never commits: nothing is dirty and therefore nothing is written.
     await new Promise(resolveWait => setTimeout(resolveWait, 40))
+    // The narrow pass never writes the OpenCode shard.
     await expect(readFile(join(userData, 'scan-cache-opencode.json'), 'utf8')).rejects.toThrow()
 
-    // A repeat narrow refresh joins phase 1 instead of starting another pass.
-    const joined = await service.getSummaryPanel(narrowQuery, { refresh: true, twoPhase: true })
-    expect(joined.refreshId).toBe(first.refreshId)
-    expect(state.narrowCalls).toHaveLength(1)
+    // A repeat refresh is free to run at once: no settling lock.
+    const repeat = await service.getSummaryPanel(narrowQuery, { refresh: true, twoPhase: true })
+    expect(repeat.refreshId).toBeUndefined()
+    expect(state.narrowCalls).toHaveLength(2)
+    expect(state.fullCalls).toHaveLength(0)
 
-    // A non-refresh detail inside the foreground keeps following the task.
-    const detail = await service.getSummaryPanel(narrowQuery)
-    expect(detail.refreshId).toBe(first.refreshId)
-    expect(openCodeRecords(detail.summary)).toBe(1)
-
-    // A provider refresh while the global task runs joins it: no second read.
-    const providerJoin = await service.getSummaryPanel(narrowQuery, { refresh: true, refreshProvider: 'opencode' })
-    expect(providerJoin.refreshId).toBe(first.refreshId)
-    expect(state.narrowCalls).toHaveLength(1)
-
-    // Both coverage bounds reject a foreground answer: an earlier start and a
-    // start after the scanned coverage wait for the complete pass.
-    let earlierResolved = false
-    let futureResolved = false
-    const earlier = service.getSummaryPanel({ sinceDay: '2026-10-20', untilDay: '2026-11-24', timeZone: 'UTC' })
-      .then(result => { earlierResolved = true; return result })
-    const future = service.getSummaryPanel({ sinceDay: '2027-01-01', untilDay: '2027-01-01', timeZone: 'UTC' })
-      .then(result => { futureResolved = true; return result })
-    await new Promise(resolveWait => setTimeout(resolveWait, 40))
-    expect(earlierResolved).toBe(false)
-    expect(futureResolved).toBe(false)
-
-    // A 90d request during the background pass waits for it, never a second scan.
-    const wideQuery = { sinceDay: '2026-08-26', untilDay: '2026-11-24', timeZone: 'UTC' }
-    const wide = service.getSummaryPanel(wideQuery, { refresh: true, twoPhase: true })
-    await waitFor(() => state.fullCalls.length ? true : undefined, 'the background full read')
-
-    // An unknown or older-generation refresh id settles instead of hanging.
-    await expect(service.awaitUsageRefresh('99:1')).resolves.toBeUndefined()
-
-    parked.release()
-    await service.awaitUsageRefresh(first.refreshId!)
-    expect(state.fullCalls).toHaveLength(1)
-    expect(openCodeRecords((await wide).summary)).toBe(2)
-    expect(openCodeRecords((await earlier).summary)).toBe(2)
-    expect(openCodeRecords((await future).summary)).toBe(0)
-
-    // After settlement the full 92-day slice is on disk, not the narrow one.
+    await service.awaitUsageRefresh('0:9')
     await service.drain()
-    expect(await shardRecords(userData, 'opencode')).toHaveLength(2)
-    expect(state.terminated).toBe(1)
+    await expect(readFile(join(userData, 'scan-cache-opencode.json'), 'utf8')).rejects.toThrow()
   })
 
-  it('answers a wider panel at the memory commit while the shard write is still held', async () => {
-    const { userData, options } = await fixture()
-    const { state, reader } = makeReader()
-    state.records = () => [
-      record('old', Date.parse('2026-10-01T11:00:00Z')),
-      record('fresh', Date.parse('2026-11-22T11:00:00Z')),
-    ]
-    const parked = gate()
-    writes.hold = parked.wait
-    const service = createUsageService({ ...options, openCodeReader: reader })
-
-    const first = await service.getSummaryPanel(narrowQuery, { refresh: true, twoPhase: true })
-    expect(first.refreshId).toBeDefined()
-    await waitFor(() => writes.calls > 0 ? true : undefined, 'the held shard write')
-
-    // The background commit is already in memory: a 90d panel must not wait
-    // for the shard write that `awaitUsageRefresh` is responsible for.
-    const wideQuery = { sinceDay: '2026-08-26', untilDay: '2026-11-24', timeZone: 'UTC' }
-    const wide = await service.getSummaryPanel(wideQuery, { refresh: true, twoPhase: false })
-    expect(openCodeRecords(wide.summary)).toBe(2)
-
-    let settled = false
-    const settlement = service.awaitUsageRefresh(first.refreshId!).then(() => { settled = true })
-    await new Promise(resolveWait => setTimeout(resolveWait, 40))
-    expect(settled).toBe(false)
-
-    parked.release()
-    writes.hold = undefined
-    await settlement
-    await service.drain()
-    expect(await shardRecords(userData, 'opencode')).toHaveLength(2)
-  })
-
-  it('settles the refresh when this round shard write fails', async () => {
+  it('joins an identical in-flight narrow refresh and releases the next one at once', async () => {
     const { options } = await fixture()
     const { state, reader } = makeReader()
     state.records = () => [record('fresh', Date.parse('2026-11-22T11:00:00Z'))]
-    writes.failNext = 1
+    const parked = gate()
+    state.narrowGate = parked
     const service = createUsageService({ ...options, openCodeReader: reader })
 
-    const first = await service.getSummaryPanel(narrowQuery, { refresh: true, twoPhase: true })
-    await expect(service.awaitUsageRefresh(first.refreshId!)).resolves.toBeUndefined()
-    // The failed shard stays dirty; an explicit drain retries it exactly once.
+    const first = service.getSummaryPanel(narrowQuery, { refresh: true, twoPhase: true })
+    await waitFor(() => state.narrowCalls.length ? true : undefined, 'the narrow read')
+    // A concurrent request inside the same window reuses the same scan.
+    const joined = service.getSummaryPanel(narrowQuery, { refresh: true, twoPhase: true })
+    await new Promise(resolveWait => setTimeout(resolveWait, 20))
+    expect(state.narrowCalls).toHaveLength(1)
+
+    parked.release()
+    const [a, b] = await Promise.all([first, joined])
+    expect(a.refreshId).toBeUndefined()
+    expect(b.refreshId).toBeUndefined()
+    expect(openCodeRecords(a.summary)).toBe(1)
+    expect(openCodeRecords(b.summary)).toBe(1)
+
+    // Once the scan returned, the next refresh starts a new one immediately.
+    const next = await service.getSummaryPanel(narrowQuery, { refresh: true, twoPhase: true })
+    expect(next.refreshId).toBeUndefined()
+    expect(state.narrowCalls).toHaveLength(2)
     await service.drain()
-    expect(writes.calls).toBeGreaterThan(1)
   })
 
-  it('cold legacy detail reads the accepted shard without opening the reader', async () => {
+  it('serves an inside range from memory and scans only the range it grows to', async () => {
     const { options } = await fixture()
     const { state, reader } = makeReader()
     state.records = () => [
-      record('old', Date.parse('2026-10-01T11:00:00Z')),
+      record('earlier', Date.parse('2026-11-19T11:00:00Z')),
+      record('fresh', Date.parse('2026-11-23T12:00:00Z')),
+    ]
+    const service = createUsageService({ ...options, openCodeReader: reader })
+
+    const seven = await service.getSummaryPanel(sevenDayQuery, { refresh: true, twoPhase: true })
+    expect(seven.refreshId).toBeUndefined()
+    expect(openCodeRecords(seven.summary)).toBe(2)
+    expect(state.narrowCalls).toHaveLength(1)
+
+    // 7d → 24h is inside the overlay: no disk read at all.
+    const day = await service.getSummaryPanel(dayQuery)
+    expect(day.refreshId).toBeUndefined()
+    expect(openCodeRecords(day.summary)).toBe(1)
+    expect(state.narrowCalls).toHaveLength(1)
+
+    // 7d → 30d grows past the overlay: one on-demand 30d scan, not a 92-day pass.
+    const thirty = await service.getSummaryPanel(thirtyDayQuery)
+    expect(thirty.refreshId).toBeUndefined()
+    expect(state.narrowCalls).toHaveLength(2)
+    expect(state.narrowCalls[1].windowStartMs).toBe(Date.parse('2026-10-26T00:00:00Z'))
+    expect(state.fullCalls).toHaveLength(0)
+    expect(openCodeRecords(thirty.summary)).toBe(2)
+
+    // The grown overlay now answers the wider range without a new read.
+    const thirtyAgain = await service.getSummaryPanel(thirtyDayQuery)
+    expect(openCodeRecords(thirtyAgain.summary)).toBe(2)
+    expect(state.narrowCalls).toHaveLength(2)
+
+    // 30d → 24h shrinks back into the grown overlay.
+    const inside = await service.getSummaryPanel(dayQuery)
+    expect(openCodeRecords(inside.summary)).toBe(1)
+    expect(state.narrowCalls).toHaveLength(2)
+    await service.drain()
+  })
+
+  it('grows to 90d with one complete pass that commits every shard and clears the overlay', async () => {
+    const { userData, options } = await fixture()
+    const { state, reader } = makeReader()
+    state.records = () => [
+      record('early', Date.parse('2026-09-01T11:00:00Z')),
       record('fresh', Date.parse('2026-11-22T11:00:00Z')),
     ]
     const service = createUsageService({ ...options, openCodeReader: reader })
-    const first = await service.getSummaryPanel(narrowQuery, { refresh: true, twoPhase: true })
-    await service.awaitUsageRefresh(first.refreshId!)
+
+    await service.getSummaryPanel(sevenDayQuery, { refresh: true, twoPhase: true })
+    expect(openCodeRecords((await service.getSummaryPanel(sevenDayQuery)).summary)).toBe(1)
+
+    const wide = await service.getSummaryPanel(wideQuery)
+    expect(wide.refreshId).toBeUndefined()
+    // One complete retained-window scan, never a narrow one for the 90d view.
+    expect(state.fullCalls).toHaveLength(1)
+    expect(openCodeRecords(wide.summary)).toBe(2)
+
+    // The complete pass committed the real snapshot and the OpenCode shard.
+    await service.drain()
+    expect(await shardRecords(userData, 'opencode')).toHaveLength(2)
+
+    // The overlay is gone: the complete snapshot answers a later 90d view
+    // without another scan, even though it is wider than the old 7d view.
+    const wideAgain = await service.getSummaryPanel(wideQuery)
+    expect(openCodeRecords(wideAgain.summary)).toBe(2)
+    expect(state.narrowCalls).toHaveLength(1)
+    expect(state.fullCalls).toHaveLength(1)
+    await service.drain()
+  })
+
+  it('keeps the OpenCode 92-day shard while the other providers persist their shards', async () => {
+    const { home, userData, options } = await fixture()
+    const claudeDir = await addClaudeAccount(
+      userData, home, claudeLine('a', Date.parse('2026-11-22T10:00:00Z'))
+    )
+    const old = record('old', Date.parse('2026-09-01T11:00:00Z'))
+    const fresh = record('fresh', Date.parse('2026-11-22T11:00:00Z'))
+    const seedReader = makeReader()
+    seedReader.state.records = () => [old, fresh]
+    const seed = createUsageService({ ...options, openCodeReader: seedReader.reader })
+    await seed.getSummary(wideQuery, true)
+    await seed.drain()
+
+    const shardPath = join(userData, 'scan-cache-opencode.json')
+    const before = await readFile(shardPath, 'utf8')
+    expect(await shardRecords(userData, 'opencode')).toHaveLength(2)
+    writes.providers.length = 0
+
+    // A changed OpenCode database and a new Claude line: only the window is read
+    // from OpenCode, while Claude accumulates its new transcript line.
+    await writeFile(join(home, 'opencode-data', 'opencode.db'), 'sqlite-placeholder-changed')
+    await writeFile(
+      join(claudeDir, 'projects', 'session.jsonl'),
+      claudeLine('a', Date.parse('2026-11-22T10:00:00Z')) + claudeLine('b', Date.parse('2026-11-23T10:00:00Z'))
+    )
+    const { state, reader } = makeReader()
+    state.records = () => [old, fresh]
+    const service = createUsageService({ ...options, openCodeReader: reader })
+
+    const result = await service.getSummaryPanel(narrowQuery, { refresh: true, twoPhase: true })
+    expect(result.refreshId).toBeUndefined()
+    expect(state.narrowCalls).toHaveLength(1)
+    expect(state.fullCalls).toHaveLength(0)
+    expect(openCodeRecords(result.summary)).toBe(1)
     await service.drain()
 
-    const cold = makeReader()
-    const detailService = createUsageService({ ...options, openCodeReader: cold.reader })
-    // Legacy detail (`getSummary`) never scans; the panel mount below does.
-    const detail = await detailService.getSummary(narrowQuery)
-    expect(openCodeRecords(detail)).toBe(1)
-    expect(cold.state.narrowCalls).toHaveLength(0)
-    expect(cold.state.fullCalls).toHaveLength(0)
-    await detailService.drain()
+    // OpenCode's shard is byte-identical: the disk still holds the full 92 days.
+    expect(await readFile(shardPath, 'utf8')).toBe(before)
+    expect(writes.providers).toContain('claude')
+    expect(writes.providers).not.toContain('opencode')
+    expect(await shardRecords(userData, 'claude')).toHaveLength(2)
+
+    // A cold worker only reads the shard: both 92-day OpenCode rows survive.
+    const cold = createUsageService({ ...options, openCodeReader: makeReader().reader })
+    const detail = await cold.getSummary(wideQuery)
+    expect(openCodeRecords(detail)).toBe(2)
+    await cold.drain()
+  })
+
+  it('merges the 92-day OpenCode inventory with the models of the narrow window', async () => {
+    const { home, userData, options } = await fixture()
+    const seedReader = makeReader()
+    seedReader.state.records = () => [
+      record('old', Date.parse('2026-09-01T11:00:00Z'), 'opencode/zzz-old-model'),
+    ]
+    const seed = createUsageService({ ...options, openCodeReader: seedReader.reader })
+    await seed.getSummary(wideQuery, true)
+    await seed.drain()
+
+    await writeFile(join(home, 'opencode-data', 'opencode.db'), 'sqlite-placeholder-new-model')
+    const { state, reader } = makeReader()
+    state.records = () => [
+      record('new', Date.parse('2026-11-23T11:00:00Z'), 'opencode/zzz-new-model'),
+    ]
+    const service = createUsageService({ ...options, openCodeReader: reader })
+    const result = await service.getSummaryPanel(sevenDayQuery, { refresh: true, twoPhase: true })
+    expect(state.narrowCalls).toHaveLength(1)
+
+    const seen = result.summary.seenModels ?? []
+    // The old 92-day model never disappears from the pricing suggestions.
+    expect(seen.some(model => model.includes('zzz-old-model'))).toBe(true)
+    // The narrow window's new model is discovered at once.
+    expect(seen.some(model => model.includes('zzz-new-model'))).toBe(true)
+    const unpriced = result.summary.unpricedModels ?? []
+    expect(unpriced.some(model => model.includes('zzz-old-model'))).toBe(true)
+    expect(unpriced.some(model => model.includes('zzz-new-model'))).toBe(true)
+    await service.drain()
   })
 
   it('starts a cold panel mount that asks for twoPhase without a refresh flag', async () => {
@@ -338,19 +412,16 @@ describe('two-phase windowed refresh', { timeout: 20_000 }, () => {
     // The renderer mounts with `refresh: false` and expects the first frame to
     // establish its range instead of showing an empty disk cache forever.
     const result = await service.getSummaryPanel(narrowQuery, { refresh: false, twoPhase: true })
-    expect(result.refreshId).toMatch(/^0:\d+$/)
+    expect(result.refreshId).toBeUndefined()
     expect(state.narrowCalls).toHaveLength(1)
     expect(state.narrowCalls[0].windowStartMs).toBe(Date.parse('2026-10-25T00:00:00Z'))
+    expect(state.fullCalls).toHaveLength(0)
     expect(openCodeRecords(result.summary)).toBe(1)
-
-    await service.awaitUsageRefresh(result.refreshId!)
-    expect(state.fullCalls).toHaveLength(1)
     await service.drain()
   })
 
   it('scans a cold panel mount that asks for a full pass without a refresh flag', async () => {
     const { options } = await fixture()
-    const wideQuery = { sinceDay: '2026-08-26', untilDay: '2026-11-24', timeZone: 'UTC' }
     // A persisted shard makes a disk-only answer tempting, but a cold panel
     // must still establish its exact range.
     const warm = makeReader()
@@ -375,92 +446,50 @@ describe('two-phase windowed refresh', { timeout: 20_000 }, () => {
     expect(openCodeRecords(result.summary)).toBe(2)
     await cold.drain()
 
-    // Default `twoPhase` (no options) is the same one-pass refresh.
+    // Default `twoPhase` (no options) still follows the range: a cold narrow
+    // mount establishes one window pass instead of a 92-day scan.
     await writeFile(join(options.home!, 'opencode-data', 'opencode.db'), 'sqlite-placeholder-plain')
     const { state: plainState, reader: plainReader } = makeReader()
     plainState.records = () => [record('fresh', Date.parse('2026-11-22T11:00:00Z'))]
     const plain = createUsageService({ ...options, openCodeReader: plainReader })
     const plainResult = await plain.getSummaryPanel(narrowQuery)
-    expect(plainState.narrowCalls).toHaveLength(0)
-    expect(plainState.fullCalls).toHaveLength(1)
+    expect(plainState.narrowCalls).toHaveLength(1)
+    expect(plainState.fullCalls).toHaveLength(0)
     expect(openCodeRecords(plainResult.summary)).toBe(1)
     await plain.drain()
   })
 
-  it('serves a panel inside the initiating coverage end and holds a range past it', async () => {
+  it('answers legacy detail from the complete snapshot while a narrow scan is held', async () => {
     const { options } = await fixture()
     const { state, reader } = makeReader()
-    state.records = () => [
-      record('a', Date.parse('2026-10-30T11:00:00Z')),
-      record('b', Date.parse('2026-11-22T11:00:00Z')),
-    ]
-    const parked = gate()
-    state.gate = parked
-    const service = createUsageService({ ...options, openCodeReader: reader })
-    // The initiating window ends at 11-24T00:00Z (exclusive): that is coverage.
-    const initiator = { sinceDay: '2026-10-24', untilDay: '2026-11-23', timeZone: 'UTC' }
-    const first = await service.getSummaryPanel(initiator, { refresh: true, twoPhase: true })
-    expect(first.refreshId).toBeDefined()
-
-    // A later-shifted start with the same exclusive end is inside coverage.
-    const shifted = await service.getSummaryPanel(
-      { sinceDay: '2026-10-28', untilDay: '2026-11-23', timeZone: 'UTC' }
-    )
-    expect(openCodeRecords(shifted.summary)).toBe(2)
-
-    // One day past the coverage end may not borrow the overlay: it waits for
-    // the complete pass instead of letting phase 1 answer a range it never read.
-    let beyondResolved = false
-    const beyond = service.getSummaryPanel(
-      { sinceDay: '2026-10-28', untilDay: '2026-11-24', timeZone: 'UTC' }
-    ).then(result => { beyondResolved = true; return result })
-    await new Promise(resolveWait => setTimeout(resolveWait, 40))
-    expect(beyondResolved).toBe(false)
-
-    parked.release()
-    await service.awaitUsageRefresh(first.refreshId!)
-    expect(openCodeRecords((await beyond).summary)).toBe(2)
-    await service.drain()
-  })
-
-  it('answers legacy detail from the complete snapshot while a full read is held', async () => {
-    const { options } = await fixture()
-    const { state, reader } = makeReader()
-    const wideQuery = { sinceDay: '2026-08-26', untilDay: '2026-11-24', timeZone: 'UTC' }
     state.records = () => [
       record('a', Date.parse('2026-09-01T11:00:00Z')),
       record('b', Date.parse('2026-11-22T11:00:00Z')),
     ]
     const service = createUsageService({ ...options, openCodeReader: reader })
     expect(openCodeRecords(await service.getSummary(wideQuery, true))).toBe(2)
+    // Keep the same live reader: a drain would recycle the injected instance.
 
-    // A later database change means the background phase really reads again.
-    await writeFile(join(options.home!, 'opencode-data', 'opencode.db'), 'sqlite-placeholder-grown')
+    await writeFile(join(options.home!, 'opencode-data', 'opencode.db'), 'sqlite-placeholder-held')
     const parked = gate()
-    state.gate = parked
-    const first = await service.getSummaryPanel(narrowQuery, { refresh: true, twoPhase: true })
-    await waitFor(() => state.fullCalls.length === 2 ? true : undefined, 'the held background read')
+    state.gate = undefined
+    state.narrowGate = parked
+    const pending = service.getSummaryPanel(narrowQuery, { refresh: true, twoPhase: true })
+    await waitFor(() => state.narrowCalls.length === 1 ? true : undefined, 'the held narrow read')
 
     // The narrow overlay cannot answer this wider detail; the complete snapshot
-    // must, without waiting for the parked background pass.
+    // must, without waiting for the parked narrow pass.
     const detail = await Promise.race([
       service.getSummary(wideQuery),
       new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('detail waited for the background read')), 1_000)),
+        setTimeout(() => reject(new Error('detail waited for the narrow read')), 1_000)),
     ])
     expect(openCodeRecords(detail)).toBe(2)
 
-    // The panel does not follow that shortcut: a wider panel keeps waiting for
-    // the new background commit instead of answering the prior snapshot.
-    let widePanelResolved = false
-    const widePanel = service.getSummaryPanel(wideQuery)
-      .then(result => { widePanelResolved = true; return result })
-    await new Promise(resolveWait => setTimeout(resolveWait, 40))
-    expect(widePanelResolved).toBe(false)
-
     parked.release()
-    await service.awaitUsageRefresh(first.refreshId!)
-    expect(openCodeRecords((await widePanel).summary)).toBe(2)
+    const result = await pending
+    expect(result.refreshId).toBeUndefined()
+    expect(openCodeRecords(result.summary)).toBe(1)
     await service.drain()
   })
 
@@ -472,13 +501,13 @@ describe('two-phase windowed refresh', { timeout: 20_000 }, () => {
       record('late', Date.parse('2026-11-22T11:00:00Z')),
     ]
     const service = createUsageService({ ...options, openCodeReader: reader })
-    const wideQuery = { sinceDay: '2026-08-26', untilDay: '2026-11-24', timeZone: 'UTC' }
     const result = await service.getSummaryPanel(wideQuery, { refresh: true, twoPhase: true })
-    // No foreground phase, no refresh id: one complete 92-day pass.
+    // No overlay, no refresh id: one complete 92-day pass.
     expect(result.refreshId).toBeUndefined()
     expect(state.narrowCalls).toHaveLength(0)
     expect(state.fullCalls).toHaveLength(1)
     expect(openCodeRecords(result.summary)).toBe(2)
+    await service.drain()
   })
 
   it('does not publish a foreground measured under a superseded config', async () => {
@@ -492,9 +521,9 @@ describe('two-phase windowed refresh', { timeout: 20_000 }, () => {
     const service = createUsageService({ ...options, openCodeReader: reader })
 
     const pending = service.getSummaryPanel(narrowQuery, { refresh: true, twoPhase: true })
-    await waitFor(() => state.narrowCalls.length === 1 ? true : undefined, 'the first foreground read')
+    await waitFor(() => state.narrowCalls.length === 1 ? true : undefined, 'the first narrow read')
 
-    // Invalidate the account and move the provider mid-foreground.
+    // Invalidate the account and move the provider while the scan is held.
     const movedDir = join(home, 'opencode-replacement')
     await mkdir(movedDir, { recursive: true })
     await writeFile(join(movedDir, 'opencode.db'), 'sqlite-placeholder-b')
@@ -504,20 +533,18 @@ describe('two-phase windowed refresh', { timeout: 20_000 }, () => {
 
     narrow.release()
     const first = await pending
-    // The stale pass was thrown away and the foreground rebuilt under B.
+    expect(first.refreshId).toBeUndefined()
+    // The stale pass was thrown away and the window rebuilt under B.
     expect(state.narrowCalls).toHaveLength(2)
+    expect(state.fullCalls).toHaveLength(0)
     expect(openCodeRecords(first.summary)).toBe(1)
-    await service.awaitUsageRefresh(first.refreshId!)
+    // The narrow path never writes the OpenCode shard at all.
     await service.drain()
-
-    const persisted = await shardRecords(options.userData, 'opencode')
-    expect(persisted).toHaveLength(1)
-    expect(persisted[0].model).toBe('opencode/new-model')
+    await expect(readFile(join(options.userData, 'scan-cache-opencode.json'), 'utf8')).rejects.toThrow()
   })
 
   it('keeps the previous entries when the reader crashes and rebuilds on the next change', async () => {
     const { options } = await fixture()
-    const wideQuery = { sinceDay: '2026-08-26', untilDay: '2026-11-24', timeZone: 'UTC' }
     const seed = makeReader()
     seed.state.records = () => [
       record('kept-a', Date.parse('2026-09-01T11:00:00Z')),
@@ -552,105 +579,69 @@ describe('two-phase windowed refresh', { timeout: 20_000 }, () => {
     await service.drain()
   })
 
-  it('starts a new task when the account config changed before a refresh', async () => {
+  it('refreshes OpenCode inside the live overlay without touching the shard', async () => {
     const { home, userData, options } = await fixture()
     const { state, reader } = makeReader()
-    const old = record('old', Date.parse('2026-11-22T11:00:00Z'), 'opencode/old-model')
-    const replacement = record('new', Date.parse('2026-11-22T11:01:00Z'), 'opencode/new-model')
-    state.records = (file) => file.includes('opencode-data') ? [old] : [replacement]
-    const parked = gate()
-    state.gate = parked
+    let records = [record('a', Date.parse('2026-11-22T11:00:00Z'))]
+    state.records = () => records
     const service = createUsageService({ ...options, openCodeReader: reader })
 
-    const first = await service.getSummaryPanel(narrowQuery, { refresh: true, twoPhase: true })
-    expect(first.refreshId).toBeDefined()
-    // The background pass has read its own account/path signature already.
-    await waitFor(() => state.fullCalls.length === 1 ? true : undefined, 'the first full read')
+    const first = await service.getSummaryPanel(sevenDayQuery, { refresh: true, twoPhase: true })
+    expect(openCodeRecords(first.summary)).toBe(1)
 
-    // Invalidate the old account and point the provider at a different data dir
-    // while stage 2 is blocked.
-    const movedDir = join(home, 'opencode-replacement')
-    await mkdir(movedDir, { recursive: true })
-    await writeFile(join(movedDir, 'opencode.db'), 'sqlite-placeholder-b')
-    const config = await readConfig(userData)
-    config.accounts = [{ id: 'opencode-new', provider: 'opencode', displayName: 'OpenCode', dataDir: movedDir }]
-    await writeConfig(userData, config)
-
-    // A refresh must not join the task started under the old config: it
-    // detaches it and starts its own foreground under the current one, without
-    // waiting for the stale pass to finish.
-    const next = service.getSummaryPanel(narrowQuery, { refresh: true, twoPhase: true })
-    await waitFor(() => state.narrowCalls.length === 2 ? true : undefined, 'the superseding foreground')
-    expect(state.fullCalls).toHaveLength(1)
-
-    parked.release()
-    const nextResult = await next
-    expect(nextResult.refreshId).not.toBe(first.refreshId)
-    expect(openCodeRecords(nextResult.summary)).toBe(1)
-    // The stale id still settles so its renderer spinner stops.
-    await expect(service.awaitUsageRefresh(first.refreshId!)).resolves.toBeUndefined()
-    await service.awaitUsageRefresh(nextResult.refreshId!)
-
-    // One stale pass (rejected) plus one pass under the new config; the stale
-    // pass never ran again.
-    expect(state.fullCalls).toHaveLength(2)
+    // A changed DB plus a new model inside the window.
+    await writeFile(join(home, 'opencode-data', 'opencode.db'), 'sqlite-placeholder-provider')
+    records = [
+      record('a', Date.parse('2026-11-22T11:00:00Z')),
+      record('b', Date.parse('2026-11-23T11:00:00Z')),
+    ]
+    const refreshed = await service.getSummaryPanel(sevenDayQuery, {
+      refresh: true, refreshProvider: 'opencode', twoPhase: true,
+    })
+    expect(refreshed.refreshId).toBeUndefined()
     expect(state.narrowCalls).toHaveLength(2)
+    expect(openCodeRecords(refreshed.summary)).toBe(2)
 
-    const settled = await service.getSummaryPanel(narrowQuery)
-    expect(openCodeRecords(settled.summary)).toBe(1)
-
+    // The overlay answers the same window without another read.
+    const follow = await service.getSummaryPanel(sevenDayQuery)
+    expect(openCodeRecords(follow.summary)).toBe(2)
+    expect(state.narrowCalls).toHaveLength(2)
+    // The provider refresh never commits the OpenCode shard.
     await service.drain()
-    const persisted = await shardRecords(userData, 'opencode')
-    expect(persisted).toHaveLength(1)
-    expect(persisted[0].model).toBe('opencode/new-model')
+    await expect(readFile(join(userData, 'scan-cache-opencode.json'), 'utf8')).rejects.toThrow()
   })
-  it('supersedes a task whose shard write is still held when the config changed', async () => {
+
+  it('refreshes another provider into the overlay and commits its shard', async () => {
     const { home, userData, options } = await fixture()
+    const claudeDir = await addClaudeAccount(
+      userData, home, claudeLine('a', Date.parse('2026-11-22T10:00:00Z'))
+    )
     const { state, reader } = makeReader()
-    const old = record('old', Date.parse('2026-11-22T11:00:00Z'), 'opencode/old-model')
-    const replacement = record('new', Date.parse('2026-11-22T11:01:00Z'), 'opencode/new-model')
-    state.records = (file) => file.includes('opencode-data') ? [old] : [replacement]
-    const parked = gate()
-    writes.hold = parked.wait
+    state.records = () => [record('fresh', Date.parse('2026-11-22T11:00:00Z'))]
     const service = createUsageService({ ...options, openCodeReader: reader })
 
     const first = await service.getSummaryPanel(narrowQuery, { refresh: true, twoPhase: true })
-    // The memory commit already landed; settlement is stuck on its shard write.
-    await waitFor(() => writes.calls > 0 ? true : undefined, 'the held shard write')
+    expect(claudeRecords(first.summary)).toBe(1)
 
-    // Replace the account config while that write is blocked.
-    const movedDir = join(home, 'opencode-replacement')
-    await mkdir(movedDir, { recursive: true })
-    await writeFile(join(movedDir, 'opencode.db'), 'sqlite-placeholder-b')
-    const config = await readConfig(userData)
-    config.accounts = [{ id: 'opencode-new', provider: 'opencode', displayName: 'OpenCode', dataDir: movedDir }]
-    await writeConfig(userData, config)
+    await writeFile(
+      join(claudeDir, 'projects', 'session.jsonl'),
+      claudeLine('a', Date.parse('2026-11-22T10:00:00Z')) + claudeLine('b', Date.parse('2026-11-23T10:00:00Z'))
+    )
+    writes.providers.length = 0
+    const refreshed = await service.getSummaryPanel(narrowQuery, {
+      refresh: true, refreshProvider: 'claude', twoPhase: true,
+    })
+    expect(claudeRecords(refreshed.summary)).toBe(2)
+    // No new OpenCode window read: only the requested provider scanned.
+    expect(state.narrowCalls).toHaveLength(1)
 
-    const next = await service.getSummaryPanel(narrowQuery, { refresh: true, twoPhase: true })
-    expect(next.refreshId).not.toBe(first.refreshId)
-
-    // The old task stays stuck in its held write until released, and its stale
-    // committed snapshot must never answer a detail request.
-    let firstSettled = false
-    void service.awaitUsageRefresh(first.refreshId!).then(() => { firstSettled = true })
-    const wideQuery = { sinceDay: '2026-10-20', untilDay: '2026-11-24', timeZone: 'UTC' }
-    const detail = await service.getSummary(wideQuery)
-    expect(detail.buckets.find(bucket => bucket.provider === 'opencode')?.model).toBe('opencode/new-model')
-    expect(firstSettled).toBe(false)
-
-    parked.release()
-    writes.hold = undefined
-    await service.awaitUsageRefresh(next.refreshId!)
-    await service.awaitUsageRefresh(first.refreshId!)
+    // The overlay is updated: a non-refresh read sees the new Claude row at once.
+    const follow = await service.getSummaryPanel(narrowQuery)
+    expect(claudeRecords(follow.summary)).toBe(2)
+    expect(state.narrowCalls).toHaveLength(1)
     await service.drain()
-
-    // The stale shard entry may stay on disk until retention, but it belongs to
-    // a root the current config no longer allows: a fresh worker reading disk
-    // must still answer only with the new account's model.
-    const cold = createUsageService({ ...options, openCodeReader: makeReader().reader })
-    const fromDisk = await cold.getSummary(wideQuery)
-    expect(fromDisk.buckets.find(bucket => bucket.provider === 'opencode')?.model).toBe('opencode/new-model')
-    await cold.drain()
+    expect(await shardRecords(userData, 'claude')).toHaveLength(2)
+    expect(writes.providers).not.toContain('opencode')
   })
 
   it('anchors a DST day window at the exact local midnight', async () => {
@@ -664,7 +655,6 @@ describe('two-phase windowed refresh', { timeout: 20_000 }, () => {
     // 05:00Z the next day starts at.
     expect(state.narrowCalls[0].windowStartMs).toBe(Date.parse('2026-11-01T04:00:00.000Z'))
     expect(openCodeRecords(result.summary)).toBe(1)
-    await service.awaitUsageRefresh(result.refreshId!)
     await service.drain()
   })
 
@@ -683,26 +673,12 @@ describe('two-phase windowed refresh', { timeout: 20_000 }, () => {
     }
     const result = await service.getSummaryPanel(query, { refresh: true, twoPhase: true })
     expect(state.narrowCalls[0].windowStartMs).toBe(Date.parse('2026-11-23T09:00:00.000Z'))
-    expect(result.refreshId).toBeDefined()
-    await service.awaitUsageRefresh(result.refreshId!)
+    expect(result.refreshId).toBeUndefined()
     await service.drain()
   })
-  it('a foreground pass that never commits leaves the accepted 92-day shard intact', async () => {
-    const home = await mkdtemp(join(tmpdir(), 'usage-two-phase-crash-'))
-    cleanups.push(() => rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }))
-    const userData = join(home, 'app')
-    const opencodeDir = join(home, 'opencode-data')
-    await seedDatabase(opencodeDir, [
-      { id: 'kept-a', timestamp: Date.parse('2026-09-01T11:00:00Z') },
-      { id: 'kept-b', timestamp: Date.parse('2026-11-22T11:00:00Z') },
-    ])
-    const config = await readConfig(userData)
-    config.accounts = [{ id: 'opencode', provider: 'opencode', displayName: 'OpenCode', dataDir: opencodeDir }]
-    await writeConfig(userData, config)
-    const options = { home, env: {}, userData, bundledSnapshot, now: () => NOW, writeDebounceMs: 0 }
-    const wideQuery = { sinceDay: '2026-08-26', untilDay: '2026-11-24', timeZone: 'UTC' }
 
-    // One accepted full pass writes the shard this test then leaves untouched.
+  it('a narrow pass never commits the accepted 92-day OpenCode shard', async () => {
+    const { userData, options } = await fixture()
     const seed = makeReader()
     seed.state.records = () => [
       record('kept-a', Date.parse('2026-09-01T11:00:00Z')),
@@ -714,21 +690,20 @@ describe('two-phase windowed refresh', { timeout: 20_000 }, () => {
     const shardPath = join(userData, 'scan-cache-opencode.json')
     const before = await readFile(shardPath, 'utf8')
 
-    // A second instance only produces a foreground pass; its background pass is
-    // parked as if the worker were killed before phase 2 could commit.
+    // A narrow pass reads only the window and is never allowed to commit it.
     const { state, reader } = makeReader()
     state.records = () => [record('narrow-only', Date.parse('2026-11-22T11:00:00Z'))]
-    state.gate = gate()
-    const crashed = createUsageService({ ...options, openCodeReader: reader })
-    const first = await crashed.getSummaryPanel(narrowQuery, { refresh: true, twoPhase: true })
-    expect(first.refreshId).toBeDefined()
-    await new Promise(resolveWait => setTimeout(resolveWait, 30))
+    const service = createUsageService({ ...options, openCodeReader: reader })
+    const first = await service.getSummaryPanel(narrowQuery, { refresh: true, twoPhase: true })
+    expect(first.refreshId).toBeUndefined()
+    await new Promise(resolveWait => setTimeout(resolveWait, 40))
 
     expect(await readFile(shardPath, 'utf8')).toBe(before)
     const held = [...(await readScanCache(userData)).values()]
       .filter(entry => entry.provider === 'opencode')
       .flatMap(entry => entry.records)
     expect(held).toHaveLength(2)
+    await service.drain()
   })
 })
 
@@ -745,9 +720,11 @@ describe('warmup without a scan', { timeout: 20_000 }, () => {
     await expect(readFile(join(userData, 'scan-cache-opencode.json'), 'utf8')).rejects.toThrow()
 
     const summary = await service.getSummaryPanel(narrowQuery, { refresh: true, twoPhase: true })
-    // The first real request still establishes the data (foreground first).
+    // The first real request still establishes the data in one window pass.
     expect(openCodeRecords(summary.summary)).toBe(1)
+    expect(summary.refreshId).toBeUndefined()
     expect(state.narrowCalls).toHaveLength(1)
-    await service.awaitUsageRefresh(summary.refreshId!)
+    expect(state.fullCalls).toHaveLength(0)
+    await service.drain()
   })
 })

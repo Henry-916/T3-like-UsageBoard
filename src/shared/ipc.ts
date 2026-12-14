@@ -11,6 +11,7 @@ export const usageChannels = {
   hide: 'usage:window-hide',
   mainSafeToEvict: 'usage:window-safe-to-evict',
   mainLoadFailure: 'usage:window-load-failure',
+  mainReopened: 'usage:window-reopened',
   refreshRequested: 'usage:refresh-requested',
   summary: 'usage:get-summary',
   summaryPanel: 'usage:get-summary-panel',
@@ -75,6 +76,7 @@ export interface UsageApi {
   hide(): Promise<void>
   setMainSafeToEvict(safe: boolean): Promise<void>
   reportMainLoadFailure(): Promise<void>
+  onMainReopened(listener: () => void): () => void
   getSummary(query: UsageSummaryInput, refresh?: boolean, refreshProvider?: UsageProviderKind): Promise<UsageSummary>
   getSummaryPanel(query: UsageSummaryInput, options?: UsageSummaryPanelOptions): Promise<UsageSummaryPanelResult>
   awaitUsageRefresh(refreshId: string): Promise<void>

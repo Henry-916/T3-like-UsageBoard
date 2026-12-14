@@ -971,6 +971,46 @@ describe('useUsageData startup and period refresh', () => {
   })
 })
 
+  it('advances 24h window on model and hourly period refresh, preserving anchor only when the opened hour rolls out', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date(2026, 11, 14, 10, 1, 0, 0))
+      const data = summary([bucket()])
+      const getSummary = vi.fn().mockResolvedValue(data)
+      stubWindow(getSummary)
+      renderHook(() => useUsageData('24h'))
+      await Promise.resolve()
+
+      const tenHour = new Date(2026, 11, 14, 10, 0, 0, 0).toISOString()
+      const oldestHour = new Date(2026, 11, 13, 11, 0, 0, 0).toISOString()
+      const firstQuery = getSummary.mock.calls[0]![0] as UsageSummaryInput
+
+      // Advancing across an hour boundary: standalone model refresh advances the 24h window.
+      vi.setSystemTime(new Date(2026, 11, 14, 11, 5, 0, 0))
+      const modelHook = renderHook(() => useUsageData('24h'))
+      await modelHook.refreshProvider('opencode')
+      const nextEnd = new Date(2026, 11, 14, 12, 0, 0, 0).toISOString()
+      expect((getSummary.mock.calls[1]![0] as UsageSummaryInput).untilTime).toBe(nextEnd)
+
+      // Opening an hour modal never triggers an extra range fetch; refreshing an hour still inside the 24h window advances.
+      const beforeOpenCalls = getSummary.mock.calls.length
+      const insideHook = renderHook(() => useUsageData('24h', tenHour))
+      expect(getSummary).toHaveBeenCalledTimes(beforeOpenCalls)
+      await insideHook.refreshPeriod()
+      expect((getSummary.mock.calls.at(-1)![0] as UsageSummaryInput).untilTime).toBe(nextEnd)
+
+      // Opening the oldest hour that already rolled out keeps the prior anchor so the dialog stays populated.
+      vi.setSystemTime(new Date(2026, 11, 14, 12, 5, 0, 0))
+      const rolledOutHook = renderHook(() => useUsageData('24h', oldestHour))
+      const anchorBeforeRollout = getSummary.mock.calls.at(-1)![0] as UsageSummaryInput
+      await rolledOutHook.refreshPeriod()
+      expect(getSummary.mock.calls.at(-1)![0]).toEqual(anchorBeforeRollout)
+      expect(firstQuery.untilTime).toBe(new Date(2026, 11, 14, 11, 0, 0, 0).toISOString())
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
 describe('day chart bins', () => {
   const pricing = {
     rates: new Map(), status: { status: 'unavailable', source: 'test', fetchedAt: null, knownModels: 0 }

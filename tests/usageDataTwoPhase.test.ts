@@ -14,8 +14,8 @@ import {
   type UsageSummaryPanelOptions, type UsageSummaryPanelResult
 } from '../src/shared/types'
 
-// SPEC 022 §4.2: the main-panel two-phase state machine. These tests drive the
-// hook without a DOM, committing hook slots between renders like the renderer.
+// SPEC 024 §4.2: the hook asks for one on-demand window scan, stops the spinner
+// as soon as it returns, and offers a cooldown-guarded reopen refresh.
 const reactHooks = vi.hoisted(() => ({
   slots: [] as unknown[],
   cursor: 0,
@@ -74,6 +74,7 @@ afterEach(async () => {
   reactHooks.effects.length = 0
   Reflect.deleteProperty(globalThis, 'localStorage')
   vi.unstubAllGlobals()
+  vi.restoreAllMocks()
   resetModelsDevState()
 })
 
@@ -86,7 +87,7 @@ function deferred<T>(): Deferred<T> {
   return { promise, resolve, reject }
 }
 
-/** Let the phase-one/settle promise chains finish (each step costs a few ticks). */
+/** Let the panel promise chains finish (each step costs a few ticks). */
 async function flush() {
   for (let index = 0; index < 24; index++) await Promise.resolve()
 }
@@ -112,9 +113,6 @@ function summaryOf(readAt: string, extra: Partial<UsageSummary> = {}): UsageSumm
 }
 
 function panelFixture() {
-  // `respond` yields the panel's phase-one/alignment results; the recorded
-  // wrapper refuses a fabricated background id on a non-forced read, because a
-  // real non-forced panel read never starts a two-phase task.
   const respond = vi.fn<
     (query: UsageSummaryInput, options?: UsageSummaryPanelOptions) => Promise<UsageSummaryPanelResult>
   >()
@@ -161,52 +159,44 @@ function mountHook<T>(hook: () => T) {
   return { first, run, rerender, remount, unmount }
 }
 
-describe('useUsageData two-phase refresh', () => {
-  it('refreshes on the first effective mount, then aligns the 92-day inventory', async () => {
+describe('useUsageData on-demand refresh', () => {
+  it('stops the spinner as soon as the window scan returns and keeps the data', async () => {
     const { getSummaryPanel, respond, awaitUsageRefresh, getSummary } = panelFixture()
     const phase = deferred<UsageSummaryPanelResult>()
-    const quiet = deferred<UsageSummaryPanelResult>()
-    respond.mockReturnValueOnce(phase.promise).mockReturnValueOnce(quiet.promise)
+    respond.mockReturnValueOnce(phase.promise)
 
     const mounted = mountHook(() => useUsageData('7d', false, false))
     mounted.run()
     expect(getSummaryPanel).not.toHaveBeenCalled()
 
-    // The first effective sync is a phase-one refresh for the saved range.
+    // The first effective sync is one on-demand refresh for the saved range.
     mounted.rerender(() => useUsageData('7d', false, true))
     mounted.run()
     const query = makeUsageQuery('7d')
     expect(getSummaryPanel).toHaveBeenCalledExactlyOnceWith(query, { refresh: true, twoPhase: true })
 
     const fast = summaryOf('2026-12-09T12:00:00.000Z', { seenModels: ['a'] })
-    phase.resolve({ summary: fast, refreshId: '3:1' })
+    phase.resolve({ summary: fast })
     await flush()
 
     expect(mounted.rerender(() => useUsageData('7d'))).toMatchObject({
-      range: '7d', summary: fast, query, pending: false, refreshing: true, failed: false
+      range: '7d', summary: fast, query, pending: false, refreshing: false, failed: false
     })
-    expect(awaitUsageRefresh).toHaveBeenCalledExactlyOnceWith('3:1')
-    // Only the pure summary reaches the snapshot cache.
+    // No background phase exists any more: no await, no long spinner.
+    expect(awaitUsageRefresh).not.toHaveBeenCalled()
     expect(readCachedUsageSummary('7d')).toEqual({ query, summary: fast })
     expect(storage.values.get(cacheKey)).not.toContain('refreshId')
-    expect(storage.values.get(cacheKey)).not.toContain('3:1')
     expect(getSummary).not.toHaveBeenCalled()
 
-    const aligned = summaryOf('2026-12-09T12:00:05.000Z', {
-      seenModels: ['a', 'b'], unpricedModels: ['b'], seenModelTokens: { b: 42 }
-    })
-    quiet.resolve({ summary: aligned })
+    // The button is free again immediately.
+    const shown = mounted.rerender(() => useUsageData('7d'))
+    void shown.refresh()
     await flush()
-
-    expect(mounted.rerender(() => useUsageData('7d'))).toMatchObject({
-      summary: aligned, query, pending: false, refreshing: false, failed: false
-    })
-    // The quiet alignment is a plain read of the same anchor, never a new refresh.
-    expect(getSummaryPanel).toHaveBeenNthCalledWith(2, query, { refresh: false })
-    expect(readCachedUsageSummary('7d')).toEqual({ query, summary: aligned })
+    expect(getSummaryPanel).toHaveBeenCalledTimes(2)
+    expect(getSummaryPanel).toHaveBeenNthCalledWith(2, query, { refresh: true, twoPhase: true })
   })
 
-  it('follows a later range change without forcing a refresh', async () => {
+  it('follows a later range change without forcing a refresh or a second read', async () => {
     const { getSummaryPanel, respond } = panelFixture()
     const boot = deferred<UsageSummaryPanelResult>()
     const switched = deferred<UsageSummaryPanelResult>()
@@ -227,15 +217,14 @@ describe('useUsageData two-phase refresh', () => {
     expect(mounted.rerender(() => useUsageData('30d'))).toMatchObject({
       range: '30d', summary: summaryOf('2026-12-09T12:02:00.000Z'), pending: false, refreshing: false
     })
+    // No quiet alignment read follows a range switch.
+    expect(getSummaryPanel).toHaveBeenCalledTimes(2)
   })
 
   it('joins the in-flight mount request instead of duplicating it on a StrictMode remount', async () => {
     const { getSummaryPanel, respond, awaitUsageRefresh } = panelFixture()
     const phase = deferred<UsageSummaryPanelResult>()
-    const quiet = deferred<UsageSummaryPanelResult>()
-    respond.mockReturnValueOnce(phase.promise).mockReturnValueOnce(quiet.promise)
-    const settleWait = deferred<void>()
-    awaitUsageRefresh.mockReturnValueOnce(settleWait.promise)
+    respond.mockReturnValueOnce(phase.promise)
 
     const mounted = mountHook(() => useUsageData('7d'))
     mounted.run()
@@ -247,17 +236,12 @@ describe('useUsageData two-phase refresh', () => {
     expect(getSummaryPanel).toHaveBeenCalledTimes(1)
 
     const fast = summaryOf('2026-12-09T12:00:00.000Z')
-    phase.resolve({ summary: fast, refreshId: '3:1' })
+    phase.resolve({ summary: fast })
     await flush()
     expect(mounted.rerender(() => useUsageData('7d'))).toMatchObject({
-      summary: fast, pending: false, refreshing: true
+      summary: fast, pending: false, refreshing: false
     })
-    expect(awaitUsageRefresh).toHaveBeenCalledExactlyOnceWith('3:1')
-
-    quiet.resolve({ summary: fast })
-    settleWait.resolve()
-    await flush()
-    expect(mounted.rerender(() => useUsageData('7d'))).toMatchObject({ refreshing: false })
+    expect(awaitUsageRefresh).not.toHaveBeenCalled()
   })
 
   it('starts a fresh mount refresh after a cold remount', async () => {
@@ -292,7 +276,7 @@ describe('useUsageData two-phase refresh', () => {
     mounted.rerender(() => useUsageData('30d'))
     mounted.run()
 
-    boot.resolve({ summary: summaryOf('2026-12-09T12:00:00.000Z'), refreshId: '3:1' })
+    boot.resolve({ summary: summaryOf('2026-12-09T12:00:00.000Z') })
     await flush()
 
     expect(mounted.rerender(() => useUsageData('30d'))).toMatchObject({
@@ -308,14 +292,11 @@ describe('useUsageData two-phase refresh', () => {
     })
   })
 
-  it('keeps the exact hour anchor through a forced period refresh and refuses a second one while settling', async () => {
+  it('keeps the exact hour anchor through a forced period refresh and joins a second one in flight', async () => {
     const { getSummaryPanel, respond, awaitUsageRefresh } = panelFixture()
     const boot = deferred<UsageSummaryPanelResult>()
     const phase = deferred<UsageSummaryPanelResult>()
-    const quiet = deferred<UsageSummaryPanelResult>()
-    respond.mockReturnValueOnce(boot.promise).mockReturnValueOnce(phase.promise).mockReturnValueOnce(quiet.promise)
-    const settleWait = deferred<void>()
-    awaitUsageRefresh.mockReturnValueOnce(settleWait.promise)
+    respond.mockReturnValueOnce(boot.promise).mockReturnValueOnce(phase.promise)
 
     const mounted = mountHook(() => useUsageData('24h'))
     mounted.run()
@@ -329,25 +310,21 @@ describe('useUsageData two-phase refresh', () => {
     // A period refresh reuses the open hour's exact bin anchor.
     expect(getSummaryPanel).toHaveBeenNthCalledWith(2, anchor, { refresh: true, twoPhase: true })
 
-    const refreshId = '3:2'
-    phase.resolve({ summary: summaryOf('2026-12-09T11:30:00.000Z'), refreshId })
-    await task
-    await flush()
-
-    expect(mounted.rerender(() => useUsageData('24h'))).toMatchObject({ pending: false, refreshing: true })
-    expect(awaitUsageRefresh).toHaveBeenCalledExactlyOnceWith(refreshId)
-
-    // The top bar is disabled meanwhile; a menu refresh joins the same task.
+    // A menu refresh joins the same in-flight task.
     void shown.refresh()
     await flush()
     expect(getSummaryPanel).toHaveBeenCalledTimes(2)
 
-    quiet.resolve({ summary: summaryOf('2026-12-09T11:31:00.000Z') })
-    settleWait.resolve()
+    phase.resolve({ summary: summaryOf('2026-12-09T11:30:00.000Z') })
+    await task
     await flush()
-    expect(mounted.rerender(() => useUsageData('24h'))).toMatchObject({ refreshing: false })
-    // The settle aligns on the same anchor the panel was showing.
-    expect(getSummaryPanel).toHaveBeenNthCalledWith(3, anchor, { refresh: false })
+    expect(mounted.rerender(() => useUsageData('24h'))).toMatchObject({ pending: false, refreshing: false })
+    expect(awaitUsageRefresh).not.toHaveBeenCalled()
+
+    // No background wait keeps the next refresh locked.
+    void shown.refresh()
+    await flush()
+    expect(getSummaryPanel).toHaveBeenCalledTimes(3)
   })
 
   it('asks for one full pass on 90d and stops without a background wait', async () => {
@@ -374,90 +351,79 @@ describe('useUsageData two-phase refresh', () => {
     expect(awaitUsageRefresh).not.toHaveBeenCalled()
   })
 
-  it('never shows a narrow range under a wider one and settles against the range in view', async () => {
-    const { getSummaryPanel, respond, awaitUsageRefresh } = panelFixture()
+  it('never shows a narrow range under a wider one', async () => {
+    const { getSummaryPanel, respond } = panelFixture()
     const phase = deferred<UsageSummaryPanelResult>()
     const quiet = deferred<UsageSummaryPanelResult>()
     respond.mockReturnValueOnce(phase.promise).mockReturnValueOnce(quiet.promise)
-    const settleWait = deferred<void>()
-    awaitUsageRefresh.mockReturnValueOnce(settleWait.promise)
 
     const mounted = mountHook(() => useUsageData('7d'))
     mounted.run()
-    phase.resolve({ summary: summaryOf('2026-12-09T12:00:00.000Z'), refreshId: '3:3' })
+    phase.resolve({ summary: summaryOf('2026-12-09T12:00:00.000Z') })
     await flush()
 
     // Switching wider keeps the skeleton: 7d data never sits under a wider range.
     const switched = mounted.rerender(() => useUsageData('30d'))
-    expect(switched).toMatchObject({ range: '30d', summary: null, query: null, pending: true, refreshing: true })
+    mounted.run()
+    expect(switched).toMatchObject({ range: '30d', summary: null, query: null, pending: true, refreshing: false })
 
     quiet.resolve({ summary: summaryOf('2026-12-09T12:06:00.000Z', { seenModels: ['b'] }) })
-    settleWait.resolve()
     await flush()
 
     expect(mounted.rerender(() => useUsageData('30d'))).toMatchObject({
       range: '30d', summary: summaryOf('2026-12-09T12:06:00.000Z', { seenModels: ['b'] }),
       pending: false, refreshing: false
     })
-    // The settle followed the range still on screen, not the 7d query.
-    expect(getSummaryPanel).toHaveBeenNthCalledWith(2, makeUsageQuery('30d'), { refresh: false })
+    expect(getSummaryPanel).toHaveBeenNthCalledWith(2, makeUsageQuery('30d'), { refresh: false, twoPhase: true })
     expect(readCachedUsageSummary('7d')?.summary).toEqual(summaryOf('2026-12-09T12:00:00.000Z'))
     expect(readCachedUsageSummary('30d')?.summary.seenModels).toEqual(['b'])
   })
 
-  it('keeps the phase-one snapshot and stops the spinner when the settle fails', async () => {
-    const { getSummaryPanel, respond, awaitUsageRefresh } = panelFixture()
-    const phase = deferred<UsageSummaryPanelResult>()
-    const quiet = deferred<UsageSummaryPanelResult>()
-    respond.mockReturnValueOnce(phase.promise).mockReturnValueOnce(quiet.promise)
-    const settleWait = deferred<void>()
-    awaitUsageRefresh.mockReturnValueOnce(settleWait.promise)
+  it('keeps the previous snapshot and stops the spinner when a refresh fails', async () => {
+    const { getSummaryPanel, respond } = panelFixture()
+    const boot = deferred<UsageSummaryPanelResult>()
+    const failed = deferred<UsageSummaryPanelResult>()
+    respond.mockReturnValueOnce(boot.promise).mockReturnValueOnce(failed.promise)
 
     const mounted = mountHook(() => useUsageData('7d'))
     mounted.run()
     const fast = summaryOf('2026-12-09T12:00:00.000Z')
-    phase.resolve({ summary: fast, refreshId: '3:4' })
+    boot.resolve({ summary: fast })
     await flush()
 
-    settleWait.reject(new Error('worker restarted'))
-    quiet.reject(new Error('offline'))
+    const shown = mounted.rerender(() => useUsageData('7d'))
+    const task = shown.refresh()
+    failed.reject(new Error('offline'))
+    await task
     await flush()
 
     expect(mounted.rerender(() => useUsageData('7d'))).toMatchObject({
-      summary: fast, pending: false, refreshing: false, failed: false
+      summary: fast, pending: false, refreshing: false, failed: true
     })
     expect(getSummaryPanel).toHaveBeenCalledTimes(2)
   })
 
-  it('ignores a settle that arrives after the panel unmounted', async () => {
-    const { getSummaryPanel, respond, awaitUsageRefresh } = panelFixture()
+  it('ignores a response that arrives after the panel unmounted', async () => {
+    const { getSummaryPanel, respond } = panelFixture()
     const phase = deferred<UsageSummaryPanelResult>()
-    const quiet = deferred<UsageSummaryPanelResult>()
-    respond.mockReturnValueOnce(phase.promise).mockReturnValueOnce(quiet.promise)
-    const settleWait = deferred<void>()
-    awaitUsageRefresh.mockReturnValueOnce(settleWait.promise)
+    respond.mockReturnValueOnce(phase.promise)
 
     const mounted = mountHook(() => useUsageData('7d'))
     mounted.run()
-    phase.resolve({ summary: summaryOf('2026-12-09T12:00:00.000Z'), refreshId: '3:5' })
-    await flush()
     mounted.unmount()
 
-    quiet.resolve({ summary: summaryOf('2026-12-09T12:09:00.000Z') })
-    settleWait.resolve()
+    phase.resolve({ summary: summaryOf('2026-12-09T12:09:00.000Z') })
     await flush()
     expect(getSummaryPanel).toHaveBeenCalledTimes(1)
-    expect(readCachedUsageSummary('7d')?.summary).toEqual(summaryOf('2026-12-09T12:00:00.000Z'))
+    expect(readCachedUsageSummary('7d')).toBeNull()
   })
 
-  it('reuses the settle lane for a provider refresh instead of a second full scan', async () => {
+  it('updates from a provider refresh then catches the other providers up in the same window shape', async () => {
     const { getSummaryPanel, respond, awaitUsageRefresh, getSummary } = panelFixture()
     const boot = deferred<UsageSummaryPanelResult>()
     const phase = deferred<UsageSummaryPanelResult>()
-    const quiet = deferred<UsageSummaryPanelResult>()
-    respond.mockReturnValueOnce(boot.promise).mockReturnValueOnce(phase.promise).mockReturnValueOnce(quiet.promise)
-    const settleWait = deferred<void>()
-    awaitUsageRefresh.mockReturnValueOnce(settleWait.promise)
+    const rest = deferred<UsageSummaryPanelResult>()
+    respond.mockReturnValueOnce(boot.promise).mockReturnValueOnce(phase.promise).mockReturnValueOnce(rest.promise)
 
     const mounted = mountHook(() => useUsageData('7d'))
     mounted.run()
@@ -469,20 +435,23 @@ describe('useUsageData two-phase refresh', () => {
     expect(getSummaryPanel).toHaveBeenNthCalledWith(2, makeUsageQuery('7d'),
       { refresh: true, refreshProvider: 'claude', twoPhase: true })
 
-    phase.resolve({ summary: summaryOf('2026-12-09T12:01:00.000Z'), refreshId: '3:6' })
+    phase.resolve({ summary: summaryOf('2026-12-09T12:01:00.000Z') })
     await task
     await flush()
-    expect(mounted.rerender(() => useUsageData('7d'))).toMatchObject({ refreshing: true })
-    expect(getSummary).not.toHaveBeenCalled()
-
-    quiet.resolve({ summary: summaryOf('2026-12-09T12:02:00.000Z') })
-    settleWait.resolve()
-    await flush()
-    expect(getSummaryPanel).toHaveBeenCalledTimes(3)
     expect(mounted.rerender(() => useUsageData('7d'))).toMatchObject({ refreshing: false })
+    expect(getSummary).not.toHaveBeenCalled()
+    // The catch-up stays an on-demand short-window refresh.
+    expect(getSummaryPanel).toHaveBeenNthCalledWith(3, makeUsageQuery('7d'), { refresh: true, twoPhase: true })
+
+    rest.resolve({ summary: summaryOf('2026-12-09T12:02:00.000Z') })
+    await flush()
+    expect(mounted.rerender(() => useUsageData('7d'))).toMatchObject({
+      summary: summaryOf('2026-12-09T12:02:00.000Z'), refreshing: false
+    })
+    expect(awaitUsageRefresh).not.toHaveBeenCalled()
   })
 
-  it('keeps the provider catch-up read when the panel answers without a refresh id', async () => {
+  it('keeps the provider catch-up a full pass on 90d', async () => {
     const { getSummaryPanel, respond } = panelFixture()
     const boot = deferred<UsageSummaryPanelResult>()
     const phase = deferred<UsageSummaryPanelResult>()
@@ -496,6 +465,8 @@ describe('useUsageData two-phase refresh', () => {
 
     const shown = mounted.rerender(() => useUsageData('90d'))
     const task = shown.refreshProvider('codex')
+    expect(getSummaryPanel).toHaveBeenNthCalledWith(2, makeUsageQuery('90d'),
+      { refresh: true, refreshProvider: 'codex', twoPhase: false })
     phase.resolve({ summary: summaryOf('2026-12-09T12:03:00.000Z') })
     await task
     await flush()
@@ -536,50 +507,39 @@ describe('useUsageData two-phase refresh', () => {
     })
   })
 
-  it('takes the spinner and the data from a config-change refresh over a running background phase', async () => {
+  it('takes the spinner and the data from a config-change refresh over a running one', async () => {
     const { getSummaryPanel, respond, awaitUsageRefresh } = panelFixture()
     const boot = deferred<UsageSummaryPanelResult>()
     const next = deferred<UsageSummaryPanelResult>()
-    const quietNew = deferred<UsageSummaryPanelResult>()
-    respond.mockReturnValueOnce(boot.promise).mockReturnValueOnce(next.promise).mockReturnValueOnce(quietNew.promise)
-    const oldWait = deferred<void>()
-    const newWait = deferred<void>()
-    awaitUsageRefresh.mockReturnValueOnce(oldWait.promise).mockReturnValueOnce(newWait.promise)
+    const forced = deferred<UsageSummaryPanelResult>()
+    respond.mockReturnValueOnce(boot.promise).mockReturnValueOnce(forced.promise).mockReturnValueOnce(next.promise)
 
     const mounted = mountHook(() => useUsageData('7d'))
     mounted.run()
     const fast = summaryOf('2026-12-09T12:00:00.000Z', { seenModels: ['a'] })
-    boot.resolve({ summary: fast, refreshId: '3:1' })
+    boot.resolve({ summary: fast })
     await flush()
-    let shown = mounted.rerender(() => useUsageData('7d'))
-    expect(shown).toMatchObject({ summary: fast, refreshing: true })
 
+    let shown = mounted.rerender(() => useUsageData('7d'))
+    void shown.refresh()
     shown.refreshForConfigChange()
-    expect(getSummaryPanel).toHaveBeenNthCalledWith(2, expect.anything(), { refresh: true, twoPhase: true })
+    expect(getSummaryPanel).toHaveBeenNthCalledWith(3, expect.anything(), { refresh: true, twoPhase: true })
     shown = mounted.rerender(() => useUsageData('7d'))
     expect(shown.refreshing).toBe(true)
 
-    // The obsolete background phase must neither align nor stop the new spinner.
-    oldWait.resolve()
-    await flush()
-    expect(mounted.rerender(() => useUsageData('7d')).refreshing).toBe(true)
-    expect(getSummaryPanel).toHaveBeenCalledTimes(2)
-
     const fresh = summaryOf('2026-12-09T12:08:00.000Z', { seenModels: ['claude-new'] })
-    next.resolve({ summary: fresh, refreshId: '3:9' })
+    next.resolve({ summary: fresh })
     await flush()
-    expect(mounted.rerender(() => useUsageData('7d'))).toMatchObject({ summary: fresh, refreshing: true })
-    expect(awaitUsageRefresh).toHaveBeenLastCalledWith('3:9')
+    expect(mounted.rerender(() => useUsageData('7d'))).toMatchObject({ summary: fresh, refreshing: false })
 
-    quietNew.resolve({ summary: summaryOf('2026-12-09T12:09:00.000Z', { seenModels: ['claude-new'] }) })
-    newWait.resolve()
+    // The obsolete refresh response can no longer overwrite the newer state.
+    forced.resolve({ summary: summaryOf('2026-12-09T12:20:00.000Z') })
     await flush()
-    expect(mounted.rerender(() => useUsageData('7d'))).toMatchObject({
-      summary: summaryOf('2026-12-09T12:09:00.000Z', { seenModels: ['claude-new'] }), refreshing: false
-    })
+    expect(mounted.rerender(() => useUsageData('7d'))).toMatchObject({ summary: fresh, refreshing: false })
+    expect(awaitUsageRefresh).not.toHaveBeenCalled()
   })
 
-  it('never swallows a config-change refresh behind an in-flight one and stops only its own spinner', async () => {
+  it('stops only its own spinner when a config-change refresh fails', async () => {
     const { getSummaryPanel, respond } = panelFixture()
     const boot = deferred<UsageSummaryPanelResult>()
     const forced = deferred<UsageSummaryPanelResult>()
@@ -594,9 +554,6 @@ describe('useUsageData two-phase refresh', () => {
 
     const shown = mounted.rerender(() => useUsageData('7d'))
     const forcedTask = shown.refresh()
-    expect(getSummaryPanel).toHaveBeenNthCalledWith(2, expect.anything(), { refresh: true, twoPhase: true })
-
-    // The dedupe slot and the settle lane must not swallow the config change.
     shown.refreshForConfigChange()
     expect(getSummaryPanel).toHaveBeenCalledTimes(3)
 
@@ -606,8 +563,8 @@ describe('useUsageData two-phase refresh', () => {
       summary: bootSummary, pending: false, refreshing: false, failed: true
     })
 
-    // An obsolete refresh response can no longer overwrite the newer state.
-    forced.resolve({ summary: summaryOf('2026-12-09T12:20:00.000Z'), refreshId: '3:7' })
+    // The obsolete refresh cannot revive the failed state.
+    forced.resolve({ summary: summaryOf('2026-12-09T12:20:00.000Z') })
     await forcedTask
     await flush()
     expect(mounted.rerender(() => useUsageData('7d'))).toMatchObject({
@@ -615,68 +572,81 @@ describe('useUsageData two-phase refresh', () => {
     })
   })
 
-  it('ignores an older refresh id that arrives after a newer config refresh settled', async () => {
-    const { getSummaryPanel, respond, awaitUsageRefresh } = panelFixture()
-    const boot = deferred<UsageSummaryPanelResult>()
-    const forced = deferred<UsageSummaryPanelResult>()
-    const config = deferred<UsageSummaryPanelResult>()
-    const quiet = deferred<UsageSummaryPanelResult>()
-    respond.mockReturnValueOnce(boot.promise).mockReturnValueOnce(forced.promise)
-      .mockReturnValueOnce(config.promise).mockReturnValueOnce(quiet.promise)
-    const configWait = deferred<void>()
-    awaitUsageRefresh.mockReturnValueOnce(configWait.promise)
+  it('skips a reopen sync inside the 30 second window, then refreshes once it is stale', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(100_000)
+    const { getSummaryPanel, respond } = panelFixture()
+    respond.mockResolvedValue({ summary: summaryOf('2026-12-09T12:00:00.000Z') })
 
     const mounted = mountHook(() => useUsageData('7d'))
     mounted.run()
-    boot.resolve({ summary: summaryOf('2026-12-09T12:00:00.000Z') })
     await flush()
+    expect(getSummaryPanel).toHaveBeenCalledTimes(1)
 
-    // A manual refresh is still in flight when the account config changes.
-    const shown = mounted.rerender(() => useUsageData('7d'))
-    const forcedTask = shown.refresh()
-    shown.refreshForConfigChange()
+    // An in-flight scan also suppresses the reopen sync.
+    const pending = mounted.rerender(() => useUsageData('7d'))
+    void pending.refresh()
+    await flush()
+    mounted.rerender(() => useUsageData('7d')).refreshIfStale(30_000)
+    await flush()
+    expect(getSummaryPanel).toHaveBeenCalledTimes(2)
+
+    // 29.9 s after the successful sync: no new scan.
+    clock.mockReturnValue(100_000 + 29_900)
+    mounted.rerender(() => useUsageData('7d')).refreshIfStale(30_000)
+    await flush()
+    expect(getSummaryPanel).toHaveBeenCalledTimes(2)
+
+    // Exactly 30 s after the successful sync: the reopen sync runs.
+    clock.mockReturnValue(100_000 + 30_000)
+    mounted.rerender(() => useUsageData('7d')).refreshIfStale(30_000)
+    await flush()
     expect(getSummaryPanel).toHaveBeenCalledTimes(3)
+    expect(getSummaryPanel).toHaveBeenLastCalledWith(makeUsageQuery('7d'), { refresh: true, twoPhase: true })
+  })
 
-    config.resolve({ summary: summaryOf('2026-12-09T12:10:00.000Z'), refreshId: '3:9' })
-    await flush()
-    const aligned = summaryOf('2026-12-09T12:11:00.000Z', { seenModels: ['claude-new'] })
-    quiet.resolve({ summary: aligned })
-    configWait.resolve()
-    await flush()
+  it('does not cool the timer down when a refresh fails', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(100_000)
+    const { getSummaryPanel, respond } = panelFixture()
+    respond.mockResolvedValueOnce({ summary: summaryOf('2026-12-09T12:00:00.000Z') })
+    // A manual refresh 10 ms later fails.
+    respond.mockRejectedValueOnce(new Error('offline'))
 
-    expect(mounted.rerender(() => useUsageData('7d'))).toMatchObject({
-      summary: aligned, pending: false, refreshing: false, failed: false
-    })
-    expect(awaitUsageRefresh).toHaveBeenCalledExactlyOnceWith('3:9')
-    const panelsBefore = getSummaryPanel.mock.calls.length
-
-    // The superseded refresh finally answers with its own background id, after
-    // the newer task settled and the spinner already stopped.
-    forced.resolve({ summary: summaryOf('2026-12-09T12:30:00.000Z'), refreshId: '3:7' })
-    await forcedTask
+    const mounted = mountHook(() => useUsageData('7d'))
+    mounted.run()
     await flush()
 
-    expect(mounted.rerender(() => useUsageData('7d'))).toMatchObject({
-      summary: aligned, pending: false, refreshing: false, failed: false
-    })
-    // No stale await, no stale alignment read, no restarted spinner.
-    expect(awaitUsageRefresh).toHaveBeenCalledExactlyOnceWith('3:9')
-    expect(getSummaryPanel).toHaveBeenCalledTimes(panelsBefore)
-    expect(readCachedUsageSummary('7d')?.summary).toEqual(aligned)
+    clock.mockReturnValue(100_010)
+    const shown = mounted.rerender(() => useUsageData('7d'))
+    await shown.refresh()
+    await flush()
+    expect(getSummaryPanel).toHaveBeenCalledTimes(2)
+
+    // 30 s after the last *success*, not the failure: the reopen sync runs.
+    clock.mockReturnValue(130_000)
+    mounted.rerender(() => useUsageData('7d')).refreshIfStale(30_000)
+    await flush()
+    expect(getSummaryPanel).toHaveBeenCalledTimes(3)
+  })
+
+  it('does nothing on a stale reopen when the hook is disabled', async () => {
+    const { getSummaryPanel } = panelFixture()
+    const mounted = mountHook(() => useUsageData('7d', false, false))
+    mounted.run()
+    mounted.rerender(() => useUsageData('7d', false, false)).refreshIfStale(0)
+    await flush()
+    expect(getSummaryPanel).not.toHaveBeenCalled()
   })
 })
 
 // ---------------------------------------------------------------------------
-// The same state machine against the real worker service: no fabricated
-// response, the panel lane and the settle lane both come from
-// `createUsageService`, and the phase-two OpenCode read is held open so the
-// spinner can be observed while the 92-day pass is unfinished.
+// The same hook against the real service: one window scan, no 92-day pass, no
+// background wait to unlock the refresh button.
 // ---------------------------------------------------------------------------
 
 describe('useUsageData against the real usage service', () => {
-  it('routes phase one and the settle through the service while the full OpenCode pass is held', async () => {
+  it('runs one narrow scan and unlocks the refresh without a background pass', async () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')))
-    const root = await mkdtemp(join(tmpdir(), 'usage-two-phase-'))
+    const root = await mkdtemp(join(tmpdir(), 'usage-on-demand-'))
     cleanups.push(() => rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }))
     const userData = join(root, 'app')
     const claudeDir = join(root, 'claude')
@@ -698,8 +668,6 @@ describe('useUsageData against the real usage service', () => {
     await writeConfig(userData, config)
 
     const windowStarts: Array<number | undefined> = []
-    const fullPassStarted = deferred<void>()
-    const releaseFullPass = deferred<void>()
     const openCodeRecord: UsageRecord = {
       provider: 'opencode', model: 'opencode-test', timestampMs: Date.now() - 1_800_000, sessionId: 'oc',
       speed: 'standard', dedupeKey: 'oc:1', reportedCostUsd: 0,
@@ -708,10 +676,6 @@ describe('useUsageData against the real usage service', () => {
     const reader: OpenCodeWindowReader = {
       async read(_filePath, _cutoffMs, windowStartMs) {
         windowStarts.push(windowStartMs)
-        if (windowStartMs === undefined) {
-          fullPassStarted.resolve()
-          await releaseFullPass.promise
-        }
         return {
           mode: 'replace', records: windowStartMs === undefined ? [] : [openCodeRecord],
           cursors: {}, readerVersion: OPENCODE_READER_VERSION, complete: windowStartMs === undefined
@@ -742,39 +706,34 @@ describe('useUsageData against the real usage service', () => {
     const mounted = mountHook(() => useUsageData('7d'))
     mounted.run()
     const view = () => mounted.rerender(() => useUsageData('7d'))
-    try {
-      await waitFor(() => view().refreshing && !view().pending, 'phase one')
 
-      const phaseOne = view()
-      expect(getSummaryPanel).toHaveBeenCalledTimes(1)
-      expect(getSummaryPanel.mock.calls[0][1]).toEqual({ refresh: true, twoPhase: true })
-      // Real phase-one data: both providers came from the temporary fixture.
-      expect(phaseOne.summary?.buckets.map(bucket => bucket.provider)).toEqual(
-        expect.arrayContaining(['claude', 'opencode']))
-      expect(awaitUsageRefresh).toHaveBeenCalledTimes(1)
-      expect(awaitUsageRefresh.mock.calls[0][0]).toMatch(/^0:\d+$/)
-      expect(windowStarts.some(windowStartMs => windowStartMs !== undefined)).toBe(true)
+    await waitFor(() => view().summary !== null && !view().pending, 'the window scan')
+    const first = view()
+    expect(first.refreshing).toBe(false)
+    expect(getSummaryPanel).toHaveBeenCalledTimes(1)
+    expect(getSummaryPanel.mock.calls[0][1]).toEqual({ refresh: true, twoPhase: true })
+    // Both providers came from the temporary fixture.
+    expect(first.summary?.buckets.map(bucket => bucket.provider)).toEqual(
+      expect.arrayContaining(['claude', 'opencode']))
+    // Only one narrow read: the background 92-day OpenCode pass never runs.
+    expect(windowStarts).toEqual([expect.any(Number)])
+    expect(windowStarts.every(windowStartMs => windowStartMs !== undefined)).toBe(true)
+    expect(awaitUsageRefresh).not.toHaveBeenCalled()
 
-      // The 92-day OpenCode pass is held open; the panel keeps its phase-one
-      // data and the spinner because the background task is unfinished.
-      await fullPassStarted.promise
-      await new Promise(done => setTimeout(done, 40))
-      const held = view()
-      expect(held.summary?.buckets).toEqual(phaseOne.summary?.buckets)
-      expect(held.refreshing).toBe(true)
-      expect(getSummaryPanel).toHaveBeenCalledTimes(1)
-    } finally {
-      releaseFullPass.resolve()
-    }
+    // No settling spinner and no OpenCode shard from the narrow pass.
+    await new Promise(done => setTimeout(done, 40))
+    expect(view().refreshing).toBe(false)
+    expect(await readCachedUsageSummary('7d')?.summary.readAt).toBe(first.summary?.readAt)
+    const { readFile } = await import('node:fs/promises')
+    await expect(readFile(join(userData, 'scan-cache-opencode.json'), 'utf8')).rejects.toThrow()
 
-    await waitFor(() => !view().refreshing, 'background settle')
-    const settled = view()
-    expect(settled.pending).toBe(false)
-    expect(settled.failed).toBe(false)
-    // The settle aligned quietly with a non-forced read of the same range.
-    expect(getSummaryPanel).toHaveBeenCalledTimes(2)
-    expect(getSummaryPanel.mock.calls[1][1]).toEqual({ refresh: false })
-    expect(windowStarts.filter(windowStartMs => windowStartMs === undefined)).toHaveLength(1)
-    expect(readCachedUsageSummary('7d')?.summary.readAt).toBe(settled.summary?.readAt)
+    // The button works immediately: a second refresh starts its own narrow scan.
+    const shown = view()
+    const task = shown.refresh()
+    await task
+    await waitFor(() => getSummaryPanel.mock.calls.length === 2, 'the second refresh')
+    expect(windowStarts).toHaveLength(2)
+    expect(windowStarts.every(windowStartMs => windowStartMs !== undefined)).toBe(true)
+    expect(view().refreshing).toBe(false)
   })
 })

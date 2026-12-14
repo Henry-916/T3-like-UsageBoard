@@ -28,8 +28,14 @@ export function createMainPanel(options: Options) {
 
   function updateUsageVisible(visible: boolean): void {
     if (usageVisible === visible) return
+    const reopened = visible && ready && !stopping &&
+      panel !== undefined && !panel.isDestroyed()
     usageVisible = visible
     options.onUsageVisible(visible)
+    // Only an existing, already-ready window coming back from hide/minimize is
+    // a reopen: first display, an already-visible refocus and blur/refocus
+    // never reach this transition.
+    if (reopened) send(usageChannels.mainReopened)
   }
 
   function cancelEviction(): void {

@@ -206,4 +206,26 @@ describe('main window startup and eviction', () => {
     expect(onLoadError).toHaveBeenCalledOnce()
     expect(replacement.visible).toBe(true)
   })
+
+  it('sends mainReopened only when a ready live window returns from tray hide or minimize', () => {
+    const { main, open } = setup()
+    main.initialize(true)
+    const window = open()
+    const reopenedCalls = () => window.webContents.send.mock.calls.filter(([ch]) => ch === 'usage:window-reopened')
+
+    // Initial ready-to-show and refocusing an already visible window must not emit mainReopened.
+    expect(reopenedCalls()).toHaveLength(0)
+    main.requestMain()
+    expect(reopenedCalls()).toHaveLength(0)
+
+    // Returning from tray hide emits once.
+    window.close()
+    main.requestMain()
+    expect(reopenedCalls()).toHaveLength(1)
+
+    // Returning from minimize via restore emits once.
+    window.minimize()
+    window.restore()
+    expect(reopenedCalls()).toHaveLength(2)
+  })
 })

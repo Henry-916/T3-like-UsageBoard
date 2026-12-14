@@ -37,8 +37,6 @@ const CACHE_WRITE_DEBOUNCE_MS = 100
 const NARROW_WINDOW_MAX_MS = 31 * DAY_MS
 /** The retained window every full pass and every cache entry is bounded by. */
 const RETENTION_MS = 92 * DAY_MS
-/** Settled refresh ids remembered so a race cannot hang the renderer. */
-const SETTLED_REFRESH_LIMIT = 16
 type Reader = (file: string, cutoffMs?: number) => Promise<UsageRecord[]>
 
 /** The dedicated OpenCode SQLite reader (a child worker in production). */
@@ -646,8 +644,6 @@ export function createUsageService({
   /** Account/path signature the current snapshot was accepted under. */
   let snapshotSignature: string | undefined
   let fullScan: Promise<FullRefreshOutcome | undefined> | undefined
-  /** The task whose background pass owns `fullScan`, when it has one. */
-  let fullScanOwner: ActiveRefresh | undefined
   const providerScans = new Map<UsageProviderKind, Promise<ScanOutput>>()
   // Incremented when a provider scan starts; a full scan preserves providers
   // whose local refresh started after it did.
@@ -666,67 +662,36 @@ export function createUsageService({
   const summaryMemo: SummaryMemo[] = []
   let overridesMemo: { json: string; value: PriceOverrides } | undefined
 
-  // --- Two-phase refresh (SPEC 022) -----------------------------------------
+  // --- On-demand window refresh (SPEC 024) ----------------------------------
 
-  /** One foreground pass: queryable now, never written to the scan cache. */
+  /**
+   * A narrow-window view: queryable now, published in memory only. OpenCode
+   * rows never enter the authoritative scan cache from this path, so the disk
+   * shard always keeps the last complete 92-day read.
+   */
   interface ForegroundPhase {
     seq: number
     windowStartMs: number
-    /** Clock instant phase 1 covered; queries must start at or before it. */
+    /** Exclusive end of the initiating query's window. */
     coveredUntilMs: number
     result: ScanResult
-    /** Inventory stays on the last complete 92-day snapshot, never the narrow window. */
     inventoryByProvider: ReadonlyMap<UsageProviderKind, readonly UsageRecord[]>
     inventoryRevisions: string
-    /** Staged foreground slices, used to carry complete reads into the background phase. */
-    staged: Map<UsageProviderKind, Map<string, ScanCacheEntry>>
-    /** OpenCode DB keys this pass read fully (safe for the background phase to reuse). */
-    openCodeFullKeys: Set<string>
     configSignature: string
   }
 
-  interface ActiveRefresh {
-    id: string
-    generation: number
+  interface NarrowScanState {
     windowStartMs: number
-    /** Exclusive end of the initiating query's window: the phase-1 coverage end. */
     coveredUntilMs: number
-    /** Account/path signature this task was started under (updated by its phase). */
     configSignature: string
-    /** Set when a newer config superseded this task: it must never publish. */
-    superseded: boolean
-    phase1?: ForegroundPhase
-    phase1Promise: Promise<ForegroundPhase>
-    /** Background 92-day commit plus this round's shard-write settlement. */
-    full: Promise<ScanResult | undefined>
-    /** Providers whose shards this round's acceptance dirtied. */
-    round?: UsageProviderKind[]
-    settled: Promise<void>
+    promise: Promise<ReadTarget>
   }
 
-  const emptyByProvider: ReadonlyMap<UsageProviderKind, readonly UsageRecord[]> = new Map()
   let foreground: ForegroundPhase | undefined
   let foregroundSequence = 0
-  let activeRefresh: ActiveRefresh | undefined
-  let refreshSequence = 0
+  let narrowScan: NarrowScanState | undefined
   let readerInstance: OpenCodeWindowReader | undefined = injectedOpenCodeReader
   let readerUnavailable = false
-  const pendingRefreshes = new Map<string, Promise<void>>()
-  const settledRefreshes = new Map<string, true>()
-  const settledOrder: string[] = []
-
-  function recordSettledRefresh(id: string): void {
-    if (!settledRefreshes.has(id)) {
-      settledRefreshes.set(id, true)
-      settledOrder.push(id)
-      while (settledOrder.length > SETTLED_REFRESH_LIMIT) {
-        const oldest = settledOrder.shift()
-        if (oldest !== undefined) settledRefreshes.delete(oldest)
-      }
-    }
-    pendingRefreshes.delete(id)
-  }
-
   function configSignatureFor(accounts: Accounts): string {
     return accounts
       .map(account => [
@@ -816,8 +781,6 @@ export function createUsageService({
   let cacheWrites: Promise<void> = Promise.resolve()
   const dirtyProviders = new Set<UsageProviderKind>()
   const queuedProviders = new Set<UsageProviderKind>()
-  /** Last serialized write job per provider; used to settle one round's shards. */
-  const providerWriteTails = new Map<UsageProviderKind, Promise<void>>()
   /** Bumped on every accepted cache mutation; keys cache-only summaries. */
   let cacheEpoch = 0
   /** Shards whose last write failed; only a drain retries them, so no hot loop. */
@@ -873,9 +836,6 @@ export function createUsageService({
       cacheWrites = cacheWrites.then(task, task).catch(() => {
         console.warn('T3-like UsageBoard: unable to save scan cache')
       })
-      // The per-provider tail lets a two-phase settlement await just this
-      // round's shard jobs instead of the global write chain.
-      providerWriteTails.set(provider, cacheWrites)
       cacheWrites = cacheWrites.finally(() => {
         queuedProviders.delete(provider)
         if (dirtyProviders.has(provider) && !failedProviders.has(provider)) requestDrain()
@@ -953,33 +913,6 @@ export function createUsageService({
     if (dirtyProviders.size || (migrationReady && pendingLegacyMigration)) drainCacheWrites()
     await cacheWrites
     if (!hasPendingWrites()) cancelDrainTimer()
-  }
-
-  /**
-   * Wait for the shard writes that carry one accepted round's providers. It
-   * forces the debounced writer to enqueue now, then awaits only those
-   * providers' job tails: never the global drain, never a summary, never an
-   * unrelated provider. A failed write resolves here (the task keeps the shard
-   * dirty for one explicit-drain retry), so `awaitUsageRefresh` cannot hang.
-   */
-  async function settleProviderWrites(round: readonly UsageProviderKind[]): Promise<void> {
-    if (!round.length) return
-    cancelDrainTimer()
-    for (let pass = 0; pass < 5; pass++) {
-      if (round.some(provider => dirtyProviders.has(provider) && !failedProviders.has(provider))) {
-        drainCacheWrites()
-      }
-      const tails: Promise<void>[] = []
-      for (const provider of round) {
-        const job = providerWriteTails.get(provider)
-        if (job) tails.push(job)
-      }
-      if (tails.length) await Promise.all(tails)
-      const pending = round.some(provider =>
-        queuedProviders.has(provider) ||
-        (dirtyProviders.has(provider) && !failedProviders.has(provider)))
-      if (!pending) return
-    }
   }
 
   /**
@@ -1432,6 +1365,11 @@ export function createUsageService({
     snapshot = { ...merged, revisions: revisionKey() }
     snapshotSignature = output.configSignature
     providerApplied.set(provider, epoch)
+    // A valid narrow overlay keeps answering the current window: fold the
+    // refreshed provider into it so a model-detail refresh is visible at once.
+    if (foreground && foreground.configSignature === output.configSignature) {
+      foreground = syncForegroundProvider(foreground, provider, output.result, snapshot?.revisions)
+    }
     return snapshot
   }
 
@@ -1512,65 +1450,31 @@ export function createUsageService({
     // One immutable signature for this accepted snapshot.
     snapshot = { ...merged, revisions: revisionKey() }
     snapshotSignature = output.configSignature
+    // A complete retained-window pass replaces any narrow overlay.
+    foreground = undefined
     return { result: snapshot, accepted }
   }
 
   function refreshFullShared(
-    options: FullRefreshOptions = {},
-    owner?: ActiveRefresh
+    options: FullRefreshOptions = {}
   ): Promise<FullRefreshOutcome | undefined> {
     if (fullScan) return fullScan
     const task = runFullRefresh(options)
     fullScan = task
-    fullScanOwner = owner
     // Settle the dedupe slot on failure too, so the next request retries.
     void task.finally(() => {
-      if (fullScan === task) {
-        fullScan = undefined
-        fullScanOwner = undefined
-      }
+      if (fullScan === task) fullScan = undefined
     }).catch(() => undefined)
     return task
   }
 
-  /**
-   * A pass owned by a superseded task must not be reused: wait for it to finish
-   * (the per-shard reads stay serialized) so the caller can start its own pass
-   * under the configuration that is current now.
-   */
-  async function settleSupersededFullScan(): Promise<void> {
-    for (;;) {
-      const running = fullScan
-      const owner = fullScanOwner
-      if (!running || !owner?.superseded) return
-      await running.catch(() => undefined)
-      if (fullScan === running) {
-        fullScan = undefined
-        fullScanOwner = undefined
-      }
-    }
-  }
-
   async function refreshAll(): Promise<ScanResult> {
-    // A running two-phase background task already owns the full pass: join it
-    // instead of starting a second 92-day scan, but only while its config still
-    // stands. A replaced config detaches it so its stale commit cannot answer.
-    const active = activeRefresh
-    if (active) {
-      const context = await loadScanContext()
-      if (active.configSignature !== context.signature) {
-        supersede(active, context.signature)
-      } else {
-        const joined = await active.full.catch(() => undefined)
-        if (joined) return joined
-      }
-    }
-    await settleSupersededFullScan()
+    // Any complete pass supersedes the narrow overlay: the accepted snapshot
+    // covers the retained window again.
     const outcome = await refreshFullShared()
     if (outcome) return outcome.result
     // The account/path config changed while the pass ran: retry once under the
     // configuration that is current now.
-    await settleSupersededFullScan()
     const retry = await refreshFullShared()
     if (!retry) throw new Error('Usage configuration changed during refresh')
     return retry.result
@@ -1616,64 +1520,211 @@ export function createUsageService({
     }
   }
 
-  /**
-   * One foreground pass: short window for OpenCode, complete reads elsewhere.
-   * `coveredUntilMs` is the initiating query's exclusive end, the widest window
-   * its rows can answer: the scan reads every row from `windowStartMs` onward,
-   * so the overlay is exact for any range inside that half-open interval.
-   */
-  async function runPhaseOne(windowStartMs: number, coveredUntilMs: number): Promise<ForegroundPhase> {
-    // Publish only a foreground measured under the configuration that is
-    // current after the scan. A late config change rebuilds instead of
-    // publishing a stale account/path view to every detail request.
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const context = await loadScanContext()
-      const output = await scan({ context, windowStartMs })
-      const check = await loadScanContext()
-      if (check.signature !== output.configSignature) continue
-      const seq = ++foregroundSequence
-      const result: ScanResult = {
-        ...output.result,
-        // A foreground view is a distinct revision from every accepted snapshot.
-        revisions: `fg:${generation}:${seq}`,
-      }
-      return {
-        seq,
-        windowStartMs,
-        coveredUntilMs,
-        result,
-        inventoryByProvider: snapshot?.byProvider ?? emptyByProvider,
-        inventoryRevisions: snapshot?.revisions ?? 'fg:no-snapshot',
-        staged: output.staged,
-        openCodeFullKeys: output.openCodeFullKeys,
-        configSignature: output.configSignature,
-      }
+  function foregroundRead(phase: ForegroundPhase): ReadTarget {
+    return {
+      result: phase.result,
+      inventoryByProvider: phase.inventoryByProvider,
+      inventoryRevisions: phase.inventoryRevisions,
     }
-    throw new Error('Usage configuration changed during the foreground scan')
   }
 
   /**
-   * The phase-2 starting cache: complete reads carried over from phase 1, on
-   * top of the last authoritative state. OpenCode databases that were only
-   * narrow-read are deliberately left out so the background phase reads them
-   * completely again.
+   * The 92-day inventory for OpenCode while only a narrow window was read:
+   * the baseline rows outside the window (last complete snapshot, or the disk
+   * shard for the current roots) plus every row this round covers from the
+   * window start onward. Model pricing suggestions therefore never lose an old
+   * model and never miss a new one.
    */
-  function baseFromForeground(phase: ForegroundPhase): Map<UsageProviderKind, Map<string, ScanCacheEntry>> {
-    const base = new Map<UsageProviderKind, Map<string, ScanCacheEntry>>()
-    for (const provider of providers) {
-      if (provider !== 'opencode') {
-        base.set(provider, phase.staged.get(provider) ?? new Map(cacheFor(provider)))
-        continue
+  async function openCodeInventory(
+    windowStartMs: number,
+    currentRecords: readonly UsageRecord[],
+    configSignature: string,
+    context: ScanContext
+  ): Promise<UsageRecord[]> {
+    const baseline: UsageRecord[] = []
+    if (snapshot && snapshotSignature === configSignature) {
+      for (const record of snapshot.byProvider.get('opencode') ?? []) {
+        if (record.timestampMs < windowStartMs) baseline.push(record)
       }
-      const slice = new Map(cacheFor('opencode'))
-      const staged = phase.staged.get('opencode')
-      for (const key of phase.openCodeFullKeys) {
-        const entry = staged?.get(key)
-        if (entry) slice.set(key, entry)
+    } else {
+      const allowed = (await configuredRoots(context.accounts)).get('opencode') ?? new Set<string>()
+      for (const entry of cacheFor('opencode').values()) {
+        if (!allowed.has(entry.root)) continue
+        for (const record of entry.records) {
+          if (record.timestampMs < windowStartMs) baseline.push(record)
+        }
       }
-      base.set('opencode', slice)
     }
-    return base
+    const merged = new Map<string, UsageRecord>()
+    const anonymous: UsageRecord[] = []
+    const absorb = (record: UsageRecord): void => {
+      if (record.dedupeKey === null) anonymous.push(record)
+      else merged.set(record.dedupeKey, record)
+    }
+    for (const record of baseline) absorb(record)
+    for (const record of currentRecords) {
+      if (record.timestampMs >= windowStartMs) absorb(record)
+    }
+    return [...merged.values(), ...anonymous]
+  }
+
+  /** Fold one provider's freshly committed data into the live narrow overlay. */
+  function syncForegroundProvider(
+    phase: ForegroundPhase,
+    provider: UsageProviderKind,
+    result: ScanResult,
+    snapshotRevisions: string | undefined
+  ): ForegroundPhase {
+    const seq = ++foregroundSequence
+    const byProvider = new Map(phase.result.byProvider)
+    byProvider.set(provider, result.byProvider.get(provider) ?? [])
+    const sources = [...phase.result.sources]
+    const replacement = result.sources.find(source => source.provider === provider)
+    if (replacement) {
+      const index = sources.findIndex(source => source.provider === provider)
+      if (index >= 0) sources[index] = replacement
+      else sources.push(replacement)
+    }
+    const inventory = new Map(phase.inventoryByProvider)
+    inventory.set(provider, result.byProvider.get(provider) ?? [])
+    const nextResult: ScanResult = {
+      ...phase.result,
+      byProvider,
+      sources,
+      revisions: `fg:${generation}:${seq}`,
+    }
+    return {
+      ...phase,
+      seq,
+      result: nextResult,
+      inventoryByProvider: inventory,
+      inventoryRevisions: `${nextResult.revisions}|${snapshotRevisions ?? 'none'}`,
+    }
+  }
+
+  /** Commit every provider of a scan that read the full retained window. */
+  function commitWholeOutput(output: ScanOutput): ScanResult {
+    publishLegacyMigration()
+    for (const provider of providers) {
+      const staged = output.staged.get(provider)
+      if (staged) commitProviderCache(provider, staged)
+      const view = output.views.get(provider)
+      if (view) acceptProviderView(provider, view)
+      const trimDay = output.trimDays.get(provider)
+      if (trimDay !== undefined) lastTrimDay.set(provider, trimDay)
+    }
+    // One immutable signature for this accepted snapshot.
+    snapshot = { ...output.result, revisions: revisionKey() }
+    snapshotSignature = output.configSignature
+    foreground = undefined
+    return snapshot
+  }
+
+  /**
+   * Commit the complete providers of a narrow pass. OpenCode is deliberately
+   * excluded: its staged slice and its shard stay untouched so the disk keeps
+   * the last 92-day cache and a crash loses nothing.
+   */
+  function commitNarrowProviders(output: ScanOutput): UsageProviderKind[] {
+    publishLegacyMigration()
+    const committed: UsageProviderKind[] = []
+    for (const provider of providers) {
+      if (provider === 'opencode') continue
+      const staged = output.staged.get(provider)
+      if (staged && commitProviderCache(provider, staged)) committed.push(provider)
+      const view = output.views.get(provider)
+      if (view) acceptProviderView(provider, view)
+      const trimDay = output.trimDays.get(provider)
+      if (trimDay !== undefined) lastTrimDay.set(provider, trimDay)
+    }
+    return committed
+  }
+
+  /**
+   * Turn one narrow scan into either a complete snapshot (when OpenCode fell
+   * back to a full read) or a published memory overlay (when OpenCode really
+   * read only the window). It never waits for a shard write.
+   */
+  async function acceptNarrowOutput(
+    output: ScanOutput,
+    windowStartMs: number,
+    coveredUntilMs: number,
+    context: ScanContext
+  ): Promise<ReadTarget> {
+    // No narrow OpenCode key: every provider was read completely, so this pass
+    // is the new retained snapshot and the overlay is obsolete.
+    if (output.openCodeNarrowKeys.size === 0) {
+      const result = commitWholeOutput(output)
+      return { result, inventoryByProvider: result.byProvider, inventoryRevisions: result.revisions }
+    }
+
+    commitNarrowProviders(output)
+    const seq = ++foregroundSequence
+    const result: ScanResult = {
+      ...output.result,
+      // An overlay is a distinct revision from every accepted snapshot.
+      revisions: `fg:${generation}:${seq}`,
+    }
+    const inventory = new Map<UsageProviderKind, readonly UsageRecord[]>()
+    for (const provider of providers) {
+      inventory.set(provider, output.result.byProvider.get(provider) ?? [])
+    }
+    inventory.set('opencode', await openCodeInventory(
+      windowStartMs, output.result.byProvider.get('opencode') ?? [], output.configSignature, context
+    ))
+    const phase: ForegroundPhase = {
+      seq,
+      windowStartMs,
+      coveredUntilMs,
+      result,
+      inventoryByProvider: inventory,
+      inventoryRevisions: `${result.revisions}|${snapshot?.revisions ?? 'none'}`,
+      configSignature: output.configSignature,
+    }
+    // A completion from an older request must never replace a newer overlay.
+    if (!foreground || seq > foreground.seq) foreground = phase
+    return foregroundRead(phase)
+  }
+
+  /**
+   * One on-demand narrow scan: 24h / 7d / 30d OpenCode reads only the window,
+   * every other provider reads the retained 92 days. A config change during
+   * the pass discards the result and retries under the current config.
+   */
+  async function runNarrowScan(
+    windowStartMs: number,
+    coveredUntilMs: number,
+    providedContext?: ScanContext
+  ): Promise<ReadTarget> {
+    let context = providedContext
+    let state: NarrowScanState | undefined
+    const task = (async (): Promise<ReadTarget> => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        context ??= await loadScanContext()
+        const current = context
+        const output = await scan({ context: current, windowStartMs })
+        const check = await loadScanContext()
+        if (check.signature !== output.configSignature) {
+          context = check
+          continue
+        }
+        if (state && narrowScan === state) state.configSignature = output.configSignature
+        return await acceptNarrowOutput(output, windowStartMs, coveredUntilMs, current)
+      }
+      throw new Error('Usage configuration changed during the foreground scan')
+    })()
+    state = {
+      windowStartMs,
+      coveredUntilMs,
+      configSignature: providedContext?.signature ?? '',
+      promise: task,
+    }
+    narrowScan = state
+    try {
+      return await task
+    } finally {
+      if (narrowScan === state) narrowScan = undefined
+    }
   }
 
   /** A published foreground may only answer requests while its config stands. */
@@ -1683,108 +1734,77 @@ export function createUsageService({
   }
 
   /**
-   * A running task can answer this query from its own coverage window: the
-   * initiating query's `[windowStartMs, coveredUntilMs)` interval. Before the
-   * phase exists that interval is already known; afterwards the phase applies
-   * the same bounds, so a wider, later or future range waits for the full pass.
-   * The config check stays separate because it needs an await.
+   * OpenCode-only narrow refresh for the model-detail dialog: it updates the
+   * live overlay and its inventory, and never touches the disk shard.
    */
-  function coversActive(active: ActiveRefresh, query: UsageSummaryInput): boolean {
-    return insideForeground(active, query)
+  async function refreshOpenCodeForeground(
+    phase: ForegroundPhase,
+    windowStartMs: number,
+    context: ScanContext
+  ): Promise<ForegroundPhase | undefined> {
+    if (context.signature !== phase.configSignature) {
+      if (foreground === phase) foreground = undefined
+      return undefined
+    }
+    const output = await scan({ onlyProvider: 'opencode', context, windowStartMs })
+    const check = await loadScanContext()
+    if (check.signature !== output.configSignature) {
+      if (foreground === phase) foreground = undefined
+      return undefined
+    }
+    const records = output.result.byProvider.get('opencode') ?? []
+    const seq = ++foregroundSequence
+    const byProvider = new Map(phase.result.byProvider)
+    byProvider.set('opencode', records)
+    const sources = [...phase.result.sources]
+    const replacement = output.result.sources.find(source => source.provider === 'opencode')
+    if (replacement) {
+      const index = sources.findIndex(source => source.provider === 'opencode')
+      if (index >= 0) sources[index] = replacement
+      else sources.push(replacement)
+    }
+    const inventory = new Map(phase.inventoryByProvider)
+    inventory.set('opencode', await openCodeInventory(windowStartMs, records, output.configSignature, context))
+    const result: ScanResult = { ...phase.result, byProvider, sources, revisions: `fg:${generation}:${seq}` }
+    const next: ForegroundPhase = {
+      ...phase,
+      seq,
+      result,
+      inventoryByProvider: inventory,
+      inventoryRevisions: `${result.revisions}|${snapshot?.revisions ?? 'none'}`,
+    }
+    if (!foreground || seq > foreground.seq) foreground = next
+    return next
   }
 
   /**
-   * A newer account/path config invalidates the running task: detach it so no
-   * caller can join its commit, clear the snapshot it accepted, and let its own
-   * promises finish without publishing anything. The in-flight background pass
-   * is left running only to keep the per-shard reads serialized; its acceptance
-   * is rejected by its stale guard.
+   * Refresh one complete provider into the live overlay when no snapshot exists
+   * yet: its shard commits normally and only that provider's records change.
    */
-  function supersede(task: ActiveRefresh, signature: string): void {
-    task.superseded = true
-    if (activeRefresh === task) activeRefresh = undefined
-    if (task.phase1 && foreground === task.phase1) foreground = undefined
-    if (snapshot && snapshotSignature !== undefined && snapshotSignature !== signature) snapshot = undefined
-  }
-
-  function startRefresh(windowStartMs: number, coveredUntilMs: number, configSignature: string): ActiveRefresh {
-    const id = `${generation}:${++refreshSequence}`
-    // Promises are attached below; each one may reference this object, so the
-    // shell must exist first.
-    const task = {
-      id,
-      generation,
-      windowStartMs,
-      coveredUntilMs,
-      configSignature,
-      superseded: false,
-      phase1: undefined,
-    } as ActiveRefresh
-
-    task.phase1Promise = runPhaseOne(windowStartMs, coveredUntilMs).then((phase) => {
-      // A superseded task keeps its private phase for base-cache bookkeeping but
-      // never publishes it as the global overlay.
-      task.phase1 = phase
-      task.configSignature = phase.configSignature
-      if (!task.superseded && activeRefresh === task) foreground = phase
-      return phase
-    })
-
-    task.full = (async (): Promise<ScanResult | undefined> => {
-      let phase = await task.phase1Promise
-      // A config change mid-scan discards its acceptance. Rebuild the foreground
-      // and the full pass under the new config; the same refresh id settles only
-      // after the currently valid configuration is accepted.
-      for (let attempt = 0; attempt < 3; attempt++) {
-        if (task.superseded) return undefined
-        const context = await loadScanContext()
-        const baseCaches = context.signature === phase.configSignature ? baseFromForeground(phase) : undefined
-        await settleSupersededFullScan()
-        const outcome = await refreshFullShared(
-          { context, baseCaches, verifyConfig: true, isStale: () => task.superseded },
-          task
-        )
-        if (task.superseded) return undefined
-        if (outcome) {
-          // Publish the memory commit now; persistence waits in `settled` so a
-          // slow shard write never delays the panel's wider-range reply.
-          if (task.phase1 && foreground === task.phase1) foreground = undefined
-          task.round = outcome.accepted
-          return outcome.result
-        }
-        phase = await runPhaseOne(windowStartMs, coveredUntilMs)
-        if (task.superseded) return undefined
-        task.phase1 = phase
-        task.configSignature = phase.configSignature
-        if (activeRefresh === task) foreground = phase
-      }
-      // Exhausted: the last published view may predate a late config change.
-      if (task.phase1 && foreground === task.phase1) foreground = undefined
-      console.warn('T3-like UsageBoard: usage configuration changed during the background refresh')
+  async function refreshOverlayProvider(
+    provider: UsageProviderKind,
+    phase: ForegroundPhase,
+    context: ScanContext
+  ): Promise<ForegroundPhase | undefined> {
+    // OpenCode short views use the narrow reader path above; a complete
+    // OpenCode read belongs to `refreshProviderSnapshot`.
+    if (provider === 'opencode') return undefined
+    const output = await scan({ onlyProvider: provider, context })
+    const check = await loadScanContext()
+    if (check.signature !== output.configSignature) {
+      if (foreground === phase) foreground = undefined
       return undefined
-    })()
-
-    task.settled = (async () => {
-      try {
-        await task.full
-        // Settlement covers only this round's dirty shard jobs, never the
-        // global drain or unrelated in-flight summaries.
-        if (task.round?.length) await settleProviderWrites(task.round)
-      } catch (error) {
-        console.warn('T3-like UsageBoard: unable to finish the background usage refresh', error)
-      } finally {
-        if (task.phase1 && foreground === task.phase1) foreground = undefined
-        if (activeRefresh === task) activeRefresh = undefined
-        recordSettledRefresh(id)
-      }
-    })()
-
-    activeRefresh = task
-    pendingRefreshes.set(id, task.settled)
-    // Registered before phase 1 returns so the idle drain cannot reclaim the
-    // worker in the two-phase gap.
-    track(task.full)
-    return task
+    }
+    publishLegacyMigration()
+    const staged = output.staged.get(provider)
+    if (staged) commitProviderCache(provider, staged)
+    const view = output.views.get(provider)
+    if (view) acceptProviderView(provider, view)
+    const trimDay = output.trimDays.get(provider)
+    if (trimDay !== undefined) lastTrimDay.set(provider, trimDay)
+    const next = syncForegroundProvider(phase, provider, output.result, snapshot?.revisions)
+    if (!foreground || next.seq > foreground.seq) foreground = next
+    return next
   }
 
   async function summarize(
@@ -1928,49 +1948,13 @@ export function createUsageService({
     const phase = foreground
     if (!phase || !insideForeground(phase, query)) return undefined
     if (!(await phaseIsCurrent(phase))) return undefined
-    return {
-      result: phase.result,
-      inventoryByProvider: phase.inventoryByProvider,
-      inventoryRevisions: phase.inventoryRevisions,
-      // A narrower range switch keeps following the active task's settlement.
-      refreshId: activeRefresh?.phase1 === phase ? activeRefresh.id : undefined,
-    }
-  }
-
-  /**
-   * Join the one running task. Only a foreground phase inside its own coverage
-   * and config may answer; any wider range waits for the complete commit and
-   * never borrows the narrow phase-1 result.
-   */
-  async function activeTarget(active: ActiveRefresh, query: UsageSummaryInput): Promise<ReadTarget | undefined> {
-    if (insideForeground(active, query)) {
-      const joined = await active.phase1Promise.catch(() => undefined)
-      if (joined && insideForeground(joined, query) && await phaseIsCurrent(joined)) {
-        return {
-          result: joined.result,
-          inventoryByProvider: joined.inventoryByProvider,
-          inventoryRevisions: joined.inventoryRevisions,
-          refreshId: active.id,
-        }
-      }
-    }
-    const result = await active.full.catch(() => undefined)
-    if (!result) return undefined
-    return {
-      result,
-      inventoryByProvider: result.byProvider,
-      inventoryRevisions: result.revisions,
-      refreshId: active.id,
-    }
+    return foregroundRead(phase)
   }
 
   /** Join a one-pass full refresh already reading; `undefined` when it failed. */
   async function fullScanTarget(): Promise<ReadTarget | undefined> {
     const running = fullScan
     if (!running) return undefined
-    // A pass owned by a superseded task is not reusable: its commit will be
-    // rejected, so the caller must start its own pass instead of joining it.
-    if (fullScanOwner?.superseded) return undefined
     const outcome = await running.catch(() => undefined)
     if (!outcome) return undefined
     return {
@@ -1988,47 +1972,20 @@ export function createUsageService({
   }
 
   /**
-   * Legacy detail (`getSummary`) never scans. Priority: a covering, config-current
-   * foreground view, then the last complete snapshot (a running pass must not
-   * make an already-answered detail wait), then a joined task or one-pass full,
-   * then the accepted disk cache (a valid, possibly empty, answer).
+   * Legacy detail (`getSummary`) never starts a scan. Priority: a covering,
+   * config-current foreground view, then the last complete snapshot, then a
+   * running one-pass refresh it can join, then the accepted disk cache (a
+   * valid, possibly empty, answer).
    */
   async function readWithoutScan(query: UsageSummaryInput): Promise<ReadTarget> {
     const overlay = await foregroundTarget(query)
     if (overlay) return overlay
     const held = snapshotTarget()
     if (held) return held
-    const active = activeRefresh
-    if (active) {
-      const joined = await activeTarget(active, query)
-      if (joined) return joined
-    }
     const running = await fullScanTarget()
     if (running) return running
     const disk = await diskCacheResult()
     return { result: disk, inventoryByProvider: disk.byProvider, inventoryRevisions: disk.revisions }
-  }
-
-  /**
-   * Panel read with no refresh requested. The panel keeps its rule that a wider
-   * range waits for the running task (active before a complete snapshot); it
-   * returns `undefined` only when the worker is cold, so the caller can start
-   * the exact-range refresh a cold UI mount needs instead of freezing on disk.
-   */
-  async function readPanelWithoutScan(query: UsageSummaryInput): Promise<ReadTarget | undefined> {
-    const overlay = await foregroundTarget(query)
-    if (overlay) return overlay
-    const active = activeRefresh
-    if (active) {
-      const joined = await activeTarget(active, query)
-      if (joined) return joined
-      // A failed task must not start a second pass in this request.
-      const held = snapshotTarget()
-      if (held) return held
-    }
-    const running = await fullScanTarget()
-    if (running) return running
-    return snapshotTarget()
   }
 
   /**
@@ -2041,58 +1998,80 @@ export function createUsageService({
     if (snapshot && snapshotSignature !== undefined && snapshotSignature !== context.signature) {
       snapshot = undefined
     }
-    const active = activeRefresh
-    if (active && active.configSignature !== context.signature) supersede(active, context.signature)
+    if (foreground && foreground.configSignature !== context.signature) foreground = undefined
     return context
   }
 
   /**
-   * The one scan a panel request may start. A running task is reused only while
-   * its account/path signature still stands: a config change detaches it and
-   * this request starts a new task under the current config instead of joining
-   * a stale commit. It then runs the exact range: a two-phase foreground when
-   * the caller asked for it and the window is narrow, otherwise one pass.
+   * The exact range a panel request serves. A non-refresh read follows the
+   * overlay, then the complete snapshot, and only scans when the requested
+   * range is outside both. A forced refresh always scans the requested range;
+   * only an identical in-flight scan is joined.
    */
-  async function refreshTarget(
+  async function panelTarget(
     query: UsageSummaryInput,
+    refresh: boolean,
     twoPhaseStart: number | undefined,
     coveredUntilMs: number | undefined
   ): Promise<ReadTarget> {
     const context = await currentRefreshContext()
-    let active = activeRefresh
-    if (active) {
-      const target = await activeTarget(active, query)
-      if (target) return target
-      const held = snapshotTarget()
-      if (held) return held
+    const wantNarrow = twoPhaseStart !== undefined && coveredUntilMs !== undefined
+
+    if (!refresh) {
+      const phase = foreground
+      if (phase && phase.configSignature === context.signature) {
+        if (insideForeground(phase, query)) return foregroundRead(phase)
+      }
+      const running = narrowScan
+      if (running && running.configSignature === context.signature && insideForeground(running, query)) {
+        return await running.promise
+      }
+      // No overlay at all: a complete snapshot answers without touching disk.
+      if (!foreground) {
+        const held = snapshotTarget()
+        if (held) return held
+      }
+    } else if (wantNarrow) {
+      const running = narrowScan
+      if (running && running.configSignature === context.signature && insideForeground(running, query)) {
+        return await running.promise
+      }
+    } else {
+      const running = await fullScanTarget()
+      if (running) return running
     }
-    const running = await fullScanTarget()
-    if (running) return running
-    // A task may have started while this request awaited the one-pass join.
-    // Re-check before starting; the start itself must not yield first, or two
-    // cold mounts could each create a task.
-    active = activeRefresh
-    if (active && active.configSignature !== context.signature) {
-      supersede(active, context.signature)
-      active = undefined
-    }
-    if (active) {
-      const target = await activeTarget(active, query)
-      if (target) return target
-      const held = snapshotTarget()
-      if (held) return held
-    }
-    if (twoPhaseStart !== undefined && coveredUntilMs !== undefined) {
-      const task = startRefresh(twoPhaseStart, coveredUntilMs, context.signature)
-      const phase = await task.phase1Promise
-      return {
-        result: phase.result,
-        inventoryByProvider: phase.inventoryByProvider,
-        inventoryRevisions: phase.inventoryRevisions,
-        refreshId: task.id,
+
+    if (wantNarrow) return runNarrowScan(twoPhaseStart!, coveredUntilMs!, context)
+    const result = await refreshAll()
+    return { result, inventoryByProvider: result.byProvider, inventoryRevisions: result.revisions }
+  }
+
+  /**
+   * Model-detail provider refresh. OpenCode on a short view only re-reads its
+   * window into the live overlay; every other provider commits its shard and
+   * folds into the overlay when one exists.
+   */
+  async function providerPanelTarget(
+    provider: UsageProviderKind,
+    refresh: boolean,
+    twoPhaseStart: number | undefined,
+    coveredUntilMs: number | undefined
+  ): Promise<ReadTarget> {
+    const context = await currentRefreshContext()
+    const phase = foreground && foreground.configSignature === context.signature ? foreground : undefined
+    if (refresh && phase && twoPhaseStart !== undefined && coveredUntilMs !== undefined) {
+      if (provider === 'opencode') {
+        const updated = await refreshOpenCodeForeground(phase, twoPhaseStart, context)
+        if (updated) return foregroundRead(updated)
+      } else if (!snapshot) {
+        // A cold narrow view has no complete snapshot to merge into: refresh
+        // just this provider and keep the overlay answering the short window
+        // instead of starting a 92-day pass.
+        const updated = await refreshOverlayProvider(provider, phase, context)
+        if (updated) return foregroundRead(updated)
       }
     }
-    const result = await refreshAll()
+    const result = await refreshProviderSnapshot(provider)
     return { result, inventoryByProvider: result.byProvider, inventoryRevisions: result.revisions }
   }
 
@@ -2165,72 +2144,34 @@ export function createUsageService({
           const refresh = options.refresh === true
           const bounds = queryWindowBounds(query)
           const nowMs = now()
-          // `twoPhase` only chooses the scan shape; eligibility stays derived
-          // from the parsed query (a narrow window inside retention).
-          const twoPhaseStart = options.twoPhase === true ? narrowWindowStart(query, nowMs) : undefined
+          // A forced refresh only scans the window when the caller opts into
+          // `twoPhase`; a range read follows the target range itself, so a
+          // grown/shrunk view scans on demand even without that flag.
+          const narrowStart = narrowWindowStart(query, nowMs)
+          const twoPhaseStart = refresh
+            ? (options.twoPhase === true ? narrowStart : undefined)
+            : narrowStart
           const coveredUntilMs = bounds?.endMs
 
           if (refresh && options.refreshProvider) {
-            // A provider refresh is still a refresh: never join a task whose
-            // account/path config has been replaced since it started.
-            await currentRefreshContext()
-            const active = activeRefresh
-            if (active) {
-              // A running global task owns the pass: join it instead of issuing
-              // a second provider read. A front-compatible window answers from
-              // its foreground view and keeps the same refresh id.
-              if (coversActive(active, query)) {
-                const phase = await active.phase1Promise
-                if (insideForeground(phase, query) && await phaseIsCurrent(phase)) {
-                  return {
-                    summary: await summarize(
-                      query, window, phase.result, phase.inventoryByProvider, phase.inventoryRevisions
-                    ),
-                    refreshId: active.id,
-                  }
-                }
-              }
-              const result = await active.full.catch(() => undefined) ?? snapshot
-              if (!result) throw new Error('Usage refresh failed')
-              return { summary: await summarize(query, window, result, result.byProvider, result.revisions) }
-            }
-            // A one-pass global full already covers every provider: join it
-            // instead of kicking a conflicting provider read. A superseded pass
-            // is ignored above, so this never reuses a stale commit.
-            const running = await fullScanTarget()
-            if (running) {
-              return {
-                summary: await summarize(
-                  query, window, running.result, running.inventoryByProvider, running.inventoryRevisions
-                ),
-                refreshId: running.refreshId,
-              }
-            }
-            // No global task: refresh just that provider's agent.
-            const result = await refreshProviderSnapshot(options.refreshProvider)
-            return { summary: await summarize(query, window, result, result.byProvider, result.revisions) }
-          }
-
-          if (refresh) {
-            const read = await refreshTarget(query, twoPhaseStart, coveredUntilMs)
+            const read = await providerPanelTarget(
+              options.refreshProvider, refresh, twoPhaseStart, coveredUntilMs
+            )
             return {
               summary: await summarize(
                 query, window, read.result, read.inventoryByProvider, read.inventoryRevisions
               ),
-              refreshId: read.refreshId,
             }
           }
 
-          // Non-refresh panel: follow the foreground, the running task, or a
-          // complete snapshot. Only a truly cold worker starts its exact range
-          // here; disk alone is never a terminal panel answer.
-          const read = await readPanelWithoutScan(query)
-          const target = read ?? await refreshTarget(query, twoPhaseStart, coveredUntilMs)
+          // A forced request scans its exact range. A non-forced one follows a
+          // covering overlay or the complete snapshot, and only a cold worker
+          // (or a range outside the overlay) starts a new on-demand scan.
+          const read = await panelTarget(query, refresh, twoPhaseStart, coveredUntilMs)
           return {
             summary: await summarize(
-              query, window, target.result, target.inventoryByProvider, target.inventoryRevisions
+              query, window, read.result, read.inventoryByProvider, read.inventoryRevisions
             ),
-            refreshId: target.refreshId,
           }
         } finally {
           activeSummaries--
@@ -2239,15 +2180,11 @@ export function createUsageService({
       })())
     },
     /**
-     * Resolve when the given background refresh and this round's shard writes
-     * are settled. An id from an older worker generation, an already settled
-     * id, or an unknown one resolves immediately instead of hanging the UI.
+     * Kept for IPC/worker compatibility with SPEC 022: there is no background
+     * 92-day task any more, so every refresh id resolves at once.
      */
-    async awaitUsageRefresh(refreshId: string): Promise<void> {
-      if (!refreshId || !refreshId.startsWith(`${generation}:`)) return
-      if (settledRefreshes.has(refreshId)) return
-      const pending = pendingRefreshes.get(refreshId)
-      if (pending) await pending.catch(() => undefined)
+    async awaitUsageRefresh(_refreshId: string): Promise<void> {
+      return
     },
     getPricePresets() {
       return track(loadPricePresets({ userData, bundledSnapshot }))

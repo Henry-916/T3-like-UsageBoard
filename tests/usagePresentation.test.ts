@@ -8,7 +8,7 @@ import { Segmented, views } from '../src/renderer/components/TopBar'
 import { UsageShareBar } from '../src/renderer/components/UsageShareBar'
 import { TotalsStrip } from '../src/renderer/components/TotalsStrip'
 import {
-  cacheHitRate, formatCacheHitRate, trendTitle, usageDayFormat, usageFigures, usageSegments, visibleUsageSummary
+  cacheHitRate, formatCacheHitRate, makeUsageQuery, trendTitle, usageDayFormat, usageFigures, usageSegments, visibleUsageSummary
 } from '../src/renderer/usagePresentation'
 
 const bucket = (patch: Partial<UsageBucket> = {}): UsageBucket => ({
@@ -246,6 +246,32 @@ describe('usage overview presentation', () => {
         cacheReadCostPerMillionTokens: '0.125',
         cacheWriteCostPerMillionTokens: ''
       }
+    })
+  })
+
+  it('aligns 24h queries to 24 local clock hours ending at the next top of the hour', () => {
+    const mid = new Date(2026, 11, 14, 10, 21, 35, 500)
+    const midQuery = makeUsageQuery('24h', mid)
+    const midEnd = new Date(2026, 11, 14, 11, 0, 0, 0)
+    const midStart = new Date(midEnd.getTime() - 86_400_000)
+    expect(midQuery).toMatchObject({
+      resolution: 'hour',
+      sinceDay: '2026-12-13',
+      untilDay: '2026-12-14',
+      sinceTime: midStart.toISOString(),
+      untilTime: midEnd.toISOString()
+    })
+
+    const late = new Date(2026, 11, 14, 23, 45, 0, 0)
+    const lateQuery = makeUsageQuery('24h', late)
+    const lateEnd = new Date(2026, 11, 15, 0, 0, 0, 0)
+    const lateStart = new Date(lateEnd.getTime() - 86_400_000)
+    expect(lateQuery).toMatchObject({
+      resolution: 'hour',
+      sinceDay: '2026-12-14',
+      untilDay: '2026-12-14',
+      sinceTime: lateStart.toISOString(),
+      untilTime: lateEnd.toISOString()
     })
   })
 })

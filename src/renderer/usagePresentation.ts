@@ -32,10 +32,13 @@ function localDay(date: Date): string {
 export function makeUsageQuery(range: UsageRange, now = new Date()): UsageSummaryInput {
   const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
   if (range === '24h') {
-    const start = new Date(now.getTime() - 86_400_000)
+    // Align to local clock hours: [H:00, H+1:00) for the current hour, spanning 24 clock hours.
+    const currentHourStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), now.getHours(), 0, 0, 0)
+    const end = new Date(currentHourStart.getTime() + 3_600_000)
+    const start = new Date(end.getTime() - 86_400_000)
     return {
-      sinceDay: localDay(start), untilDay: localDay(new Date(now.getTime() - 1)),
-      timeZone, resolution: 'hour', sinceTime: start.toISOString(), untilTime: now.toISOString()
+      sinceDay: localDay(start), untilDay: localDay(new Date(end.getTime() - 1)),
+      timeZone, resolution: 'hour', sinceTime: start.toISOString(), untilTime: end.toISOString()
     }
   }
   const days = Number.parseInt(range, 10)

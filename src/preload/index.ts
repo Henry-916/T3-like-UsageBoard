@@ -18,6 +18,11 @@ const usageApi: UsageApi = {
   hide: () => ipcRenderer.invoke(usageChannels.hide),
   setMainSafeToEvict: safe => ipcRenderer.invoke(usageChannels.mainSafeToEvict, safe),
   reportMainLoadFailure: () => ipcRenderer.invoke(usageChannels.mainLoadFailure),
+  onMainReopened(listener) {
+    const handler = () => listener()
+    ipcRenderer.on(usageChannels.mainReopened, handler)
+    return () => ipcRenderer.removeListener(usageChannels.mainReopened, handler)
+  },
   getSummary: (query, refresh, refreshProvider) =>
     ipcRenderer.invoke(usageChannels.summary, query, refresh, refreshProvider),
   getSummaryPanel: (query, options) =>
