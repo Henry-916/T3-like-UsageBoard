@@ -29,11 +29,11 @@
 - **缓存命中率**：token 视图「总计」第 5 项显示缓存命中率，费用视图仍显示「缓存节省」。总计栏与模型、时段详情统一按缓存读取占全部输入（含缓存创建）的比例计算，无输入显示 `—`。仅模型详情在原趋势图底层叠加青绿色缓存命中率面积折线与右侧 `0%`–`100%` 灰色副轴，保留原版纯标题，不加图例，适用于费用和 token 趋势（含天详情下钻及未定价模型回落）。曲线在有数据处从基线平滑拱起并落回，真实 `0%` 仍绘于基线，连续无输入空档不画贴底横线，悬浮提示显示 `—` 且不重复显示单提供方的 `总计` 行。主界面与时段详情不显示命中率曲线，小时详情下钻的模型详情不显示趋势。
   - 主界面与时段详情的模型明细表数值列依次为「占比 | 费用 | token | 缓存命中率」，数值高亮随当前排序列联动。按缓存命中率排序时，无输入的模型始终置底；小时/天时间明细表保持不变。
 - **时段详情**：小时/天明细时间行整行可点击。核心统计和分类占比位于内容顶部，天详情接着展示本地自然日的逐小时趋势（考虑夏令时），底部为同口径模型明细。从时段下钻的模型详情只统计当前时段，且仅天详情下钻时展示当天逐小时趋势。点击模型详情标题中的模型名可展开下拉（无箭头），原地切换同一时段或当前筛选范围内的模型。时段、模型、价格设置以原生 `<dialog>` Top Layer 叠放，保留底层滚动位置和图表；`×` / `Esc` 只关闭当前层，露出下一层或回到主界面，价格设置的「取消」同理。`R` 仅刷新当前顶层的时段或模型详情；下拉打开时，`Esc` 先收起下拉，`R` 不刷新。
-- **统一设置窗口（[SettingsDialog.tsx](../src/renderer/components/SettingsDialog.tsx)）**：顶栏设置与额度页账号引导直达「账号」。固定双栏原生 `<dialog>` 左侧分为通用（「账号」「模型价格」「偏好设置」）、自动化（「自动唤醒」「自动重置」「执行记录」）和系统（「关于与更新」），右侧详情独立滚动。`AccountsPanel` 在写操作期间锁定离开，浏览器登录中须先取消才能离开；`PriceOverridesPanel` 内嵌保存后留在原页，未保存时切页或关闭需确认。模型详情仍使用堆叠的 `PriceOverridesDialog`。三个自动化页面共享设置窗口级快照与账号数据。
+- **统一设置窗口（[SettingsDialog.tsx](../src/renderer/components/SettingsDialog.tsx)）**：顶栏设置与额度页账号引导直达「账号」。固定双栏原生 `<dialog>` 左侧分为通用（「账号」「外部渠道」「模型价格」「偏好设置」）、自动化（「自动唤醒」「自动重置」「执行记录」）和系统（「关于与更新」），右侧详情独立滚动。`AccountsPanel` 在写操作期间锁定离开，浏览器登录中须先取消才能离开；`ExternalChannelsPanel` 与 `PriceOverridesPanel` 均在未保存/校验中接入离开确认。模型详情仍使用堆叠的 `PriceOverridesDialog`。三个自动化页面共享设置窗口级快照与账号数据。
 - **偏好设置**：开机自启默认关，启动到托盘和显示币种切换默认开，显示币种默认 USD。手动和登录后冷启动均遵循「启动到托盘」；静默启动时不弹升级公告，待用户打开主面板再按现有规则展示。「自定义汇率」输入框可选中编辑，占位符显示两位自动汇率；有效正数失焦或回车保存，留空或点击「重置为默认汇率」恢复自动。重置在有草稿或手动覆盖时可用，不发起联网刷新。未修改的新增偏好不写入 `config.json`。
 - **窗口按需创建与回收**：启动到托盘不创建主窗口、不启动用量 Worker；初始化前的再次启动或激活请求会锁存至初始化完成。主窗口关闭到托盘后闲置 5 分钟回收并保留位置、尺寸及最大化状态，普通任务栏最小化不回收。原生目录弹窗、账号登录、切号和渲染层模态框/编辑态阻止回收；解除阻塞后重新计时。托盘小面板和重置券提醒隐藏后分别闲置 30 秒和 15 秒回收，隐藏期间暂停倒计时。三种窗口按角色动态加载渲染代码，沿用同一字体。
 - **自动汇率（[exchangeRate.ts](../src/main/usage/exchangeRate.ts)）**：主进程先返回 `userData/exchange-rate.json` 内的缓存或 `6.67` 离线兜底值，不等待联网；读取旧缓存与拉取的新汇率均四舍五入到两位后用于换算。打开主窗口时检查缓存，窗口可见期间每小时复查；缓存缺失或超过 24 小时才在后台合并刷新，优先 ExchangeRate-API，失败后用 Frankfurter（每个源限时 8 秒）。成功后原子保存并将新汇率推给主面板；失败保留旧缓存，手动汇率优先于自动汇率。
-- **应用内更新公告（[releaseNotes.ts](../src/shared/releaseNotes.ts)、[ReleaseNotesDialog.tsx](../src/renderer/components/ReleaseNotesDialog.tsx)）**：内置 v0.7.4 中英文更新日志和 v0.7.3 至 v0.5.0 历史版本；应用内显示简体中文 Markdown，经轻量解析（`###` 小节、`- ` 列表、`**加粗**`、`` `行内代码` ``，不使用 `dangerouslySetInnerHTML`）渲染；按 `config.json` 历史配置痕迹与 `preferences.lastSeenVersion` 区分全新安装（静默记录当前版本）与旧版升级（主面板可见且无其他模态框时自动弹出）。「关于与更新」可堆叠打开公告，在同一滚动区按版本倒序浏览，不改变首次提示状态。
+- **应用内更新公告（[releaseNotes.ts](../src/shared/releaseNotes.ts)、[ReleaseNotesDialog.tsx](../src/renderer/components/ReleaseNotesDialog.tsx)）**：内置 v0.8.0 中英文更新日志和 v0.7.4 至 v0.5.0 历史版本；应用内显示简体中文 Markdown，经轻量解析（`###` 小节、`- ` 列表、`**加粗**`、`` `行内代码` ``，不使用 `dangerouslySetInnerHTML`）渲染；按 `config.json` 历史配置痕迹与 `preferences.lastSeenVersion` 区分全新安装（静默记录当前版本）与旧版升级（主面板可见且无其他模态框时自动弹出）。「关于与更新」可堆叠打开公告，在同一滚动区按版本倒序浏览，不改变首次提示状态。
 - **提供方图标**：[ProviderMark.tsx](../src/renderer/components/ProviderMark.tsx) 中 `Antigravity` 1:1 采用 T3 原版实心多色渐变图标（128×128 PNG data URI）。
 
 ### 2.2 账号发现、历史扫描、应用内登录、身份归并与快捷切号
@@ -132,5 +132,7 @@
 | 022 | `v0.7.4` | [022-v0.7.4-two-phase-windowed-refresh.md](specs/022-v0.7.4-two-phase-windowed-refresh.md) | OpenCode SQLite 隔离读取子 Worker 与时间窗窄读基础设施 |
 | 023 | `v0.7.4` | [023-v0.7.4-antigravity-anti-risk-hardening.md](specs/023-v0.7.4-antigravity-anti-risk-hardening.md) | 移除 Antigravity 自动唤醒（仅保留 Codex）、非活跃 AGY 探针串行错峰与 10 分钟冷却、切号不连带探测非活跃号 |
 | 024 | `v0.7.4` | [024-v0.7.4-on-demand-window-refresh.md](specs/024-v0.7.4-on-demand-window-refresh.md) | 纯按需时间窗扫描（取消后台 92 天自动补扫）、托盘/最小化恢复 ≥30 秒自动刷新与 24h 自然整点小时分桶 |
+| 025 | `v0.8.0` | [025-v0.8.0-external-channels-foundation.md](specs/025-v0.8.0-external-channels-foundation.md) | 外部渠道声明式钱包与 ACS3 代金券底座、独立加密存储与缓存、环境变量自动发现与凭据指纹隔离（首批 DeepSeek / 阿里云代金券） |
+| 027 | `v0.8.0` | [027-v0.8.0-external-channels-ui.md](specs/027-v0.8.0-external-channels-ui.md) | 外部渠道主面板单账号余额卡片与代金券比例条、统一环境变量展示文案、阿里云 RAM 策略直达链接与分步 AI 引导提示词 |
 
 > 后续每轮新需求在 `docs/specs/` 下按 `NNN-vX.Y.Z-<slug>.md` 递增新建；合入并完成版本发布后，如改变了全局默认行为，同步更新本页对应条目。

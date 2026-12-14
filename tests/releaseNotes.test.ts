@@ -5,8 +5,8 @@ import pkg from '../package.json'
 import { latestReleaseNote, releaseNote, releaseNotes } from '../src/shared/releaseNotes'
 import { ReleaseNotesDialog } from '../src/renderer/components/ReleaseNotesDialog'
 
-const historyVersions = ['0.7.3', '0.7.2', '0.7.1', '0.7.0', '0.6.1', '0.6.0', '0.5.4', '0.5.3', '0.5.2', '0.5.1', '0.5.0']
-const historyDates = ['2026-12-09', '2026-12-08', '2026-12-08', '2026-12-07', '2026-12-03', '2026-12-03', '2026-11-28', '2026-11-27', '2026-11-26', '2026-11-26', '2026-11-25']
+const historyVersions = ['0.7.4', '0.7.3', '0.7.2', '0.7.1', '0.7.0', '0.6.1', '0.6.0', '0.5.4', '0.5.3', '0.5.2', '0.5.1', '0.5.0']
+const historyDates = ['2026-12-14', '2026-12-09', '2026-12-08', '2026-12-08', '2026-12-07', '2026-12-03', '2026-12-03', '2026-11-28', '2026-11-27', '2026-11-26', '2026-11-26', '2026-11-25']
 
 function render(stacked = false): string {
   return renderToStaticMarkup(createElement(ReleaseNotesDialog, { note: releaseNote, onClose: () => {}, stacked }))
@@ -18,31 +18,31 @@ function firstLine(markdown: string): string {
 
 describe('release notes', () => {
   it('keeps the packaged version and the single current note in sync', () => {
-    expect(pkg.version).toBe('0.7.4')
+    expect(pkg.version).toBe('0.8.0')
     expect(releaseNote.version).toBe(pkg.version)
     expect(latestReleaseNote(pkg.version)).toBe(releaseNote)
   })
 
-  it('announces the on-demand refresh, clock-hour 24h bins, and Antigravity anti-risk updates in both languages', () => {
+  it('announces external channels, env discovery, and accounts/tray integration in both languages', () => {
     expect(releaseNote.markdown).toBe([
-      '### 用量刷新与响应',
-      '- 重新打开主面板时立即展示上次缓存的用量与视图状态，并在后台静默同步最新数据；从托盘或最小化恢复且距上次同步满 30 秒时自动刷新。',
-      '- 改为按需时间窗扫描并隔离 OpenCode 数据库读取，`24 小时`、`7 天`、`30 天` 及模型详情刷新大幅提速，仅切至更大范围时按需补扫。',
-      '- 过去 24 小时视图改为自然整点小时分桶，同一小时内刷新原地更新且时段标题稳定，跨整点自动滚动。',
+      '### 外部渠道余额与代金券',
+      '- 新增外部渠道余额看板，首批内置 **DeepSeek** 与 **阿里云代金券**，与现有本地 4 家用量/额度配置及缓存物理隔离。',
+      '- 自动发现本机 `DEEPSEEK_API_KEY` 环境变量（主面板、设置与托盘统一显示「来自环境变量」，悬停可查看变量名），支持切换 Key 时自动清理旧缓存并独立启动轮询；手动添加的账号凭据仅在本机加密保存。',
+      '- 统一设置新增「外部渠道」管理页，支持账号增删改、启用开关与连通验证；阿里云代金券表单内置最小权限 RAM 策略教程、控制台直达链接、一键复制策略与分步 AI 引导提示词。',
       '',
-      '### Antigravity 与自动唤醒',
-      '- 为降低风控风险，移除 Antigravity 自动唤醒（仅保留 Codex 周额度自动唤醒）；非活跃 Antigravity 账号探测改为串行错峰并加入 10 分钟冷却，切号后不再顺带探测其他非活跃账号。',
-      '- 修复 Codex 周额度提前重置时未能触发自动唤醒的问题。'
+      '### 账号页、筛选与托盘',
+      '- 主面板「账号」页新增外部渠道区块：单账号钱包采用大字号纯余额卡片，多账号自动分币种合计；阿里云代金券展示剩余余额比例条、最早到期日与有效券明细浮层，到期自动本地重算。',
+      '- 顶栏提供方筛选在「账号」页支持显隐外部渠道；托盘小面板支持按账号独立开关「固定到托盘」，互不影响主面板筛选。'
     ].join('\n'))
     expect(releaseNote.markdownEn).toBe([
-      '### Usage Refresh & Startup',
-      '- Reopening the main window now displays cached usage summaries and view preferences immediately while syncing fresh data in the background; restoring from tray or minimized state automatically refreshes when over 30 seconds have elapsed.',
-      '- Switched to on-demand window scanning with isolated OpenCode database reads, accelerating 24-hour, 7-day, 30-day, and model detail refreshes while only scanning wider ranges when requested.',
-      '- Aligned the 24-hour view to natural clock-hour bins so refreshes within the same hour update in place with stable labels and roll forward cleanly on the hour.',
+      '### External Channels & Vouchers',
+      '- Added an external channel balance board starting with **DeepSeek** and **Aliyun Cash Coupons**, stored and cached independently from the four local providers.',
+      '- Automatically discovers host `DEEPSEEK_API_KEY` environment variables (labeled as environment-sourced across the main panel, settings, and tray with the variable name on hover), isolates cached balances when credentials change, and encrypts manually added credentials locally.',
+      '- Added an **External Channels** section in Settings with connectivity validation and per-account toggles; Aliyun Cash Coupons includes a least-privilege RAM setup guide with direct console links, one-click policy copy, and a step-by-step AI guide prompt.',
       '',
-      '### Antigravity & Auto Wakeup',
-      '- Removed Antigravity auto-wakeup for account safety (retaining Codex weekly auto-wakeup only), throttled inactive Antigravity probes to staggered serial runs with a 10-minute cooldown, and stopped probing inactive accounts after switching.',
-      '- Fixed Codex auto-wakeup missing weekly quota resets that happen earlier than previously scheduled.'
+      '### Accounts View, Filtering & Tray',
+      '- Added an external channels section to the Accounts view: single-account wallets show a clean large-type balance card while multi-account wallets aggregate per currency; Aliyun Cash Coupons displays a remaining-balance bar, earliest expiry date, and coupon breakdown popover with automatic local expiry recalculation.',
+      '- Extended the Accounts toolbar filter to toggle external channel visibility, and added independent per-account tray pinning so pinned external accounts stay visible in the tray panel regardless of main-panel filters.'
     ].join('\n'))
   })
 
@@ -59,6 +59,7 @@ describe('release notes', () => {
 
   it('never falls back to an older bundled history', () => {
     expect(latestReleaseNote('99.9.9')).toBeUndefined()
+    expect(latestReleaseNote('0.7.4')).toBeUndefined()
     expect(latestReleaseNote('0.7.3')).toBeUndefined()
     expect(latestReleaseNote('0.7.2')).toBeUndefined()
     expect(latestReleaseNote('0.7.1')).toBeUndefined()
@@ -80,7 +81,7 @@ describe('release notes', () => {
 
   it('renders the current note first with a current tag and every historical note below it', () => {
     const html = render()
-    expect(html).toContain('<h3 class="release-notes-version">v0.7.4</h3>')
+    expect(html).toContain('<h3 class="release-notes-version">v0.8.0</h3>')
     expect(html).toContain('<span class="release-notes-current">当前</span>')
     expect(html).toContain('<h4>Antigravity</h4>')
     expect(html).toContain('<h4>Codex</h4>')
