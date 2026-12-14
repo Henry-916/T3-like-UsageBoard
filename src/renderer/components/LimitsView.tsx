@@ -784,9 +784,6 @@ export function ChannelDetails({ id, definition, state }: {
                   <span>{formatChannelMoney(voucher.nominalCents, 'CNY')}</span>
                 </p>
                 <p className="channel-voucher-meta">{voucher.expiresOn ?? '—'} 到期</p>
-                {voucher.applicableProducts && (
-                  <p className="channel-voucher-meta">{voucher.applicableProducts}</p>
-                )}
               </li>
             ))}
           </ul>

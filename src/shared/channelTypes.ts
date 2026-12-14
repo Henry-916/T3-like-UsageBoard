@@ -107,13 +107,31 @@ export const channelCredentialFieldSchema = z.strictObject({
 })
 export type ChannelCredentialField = z.infer<typeof channelCredentialFieldSchema>
 
+/** A console shortcut inside a guide. HTTPS only; the host whitelist still decides what opens. */
+export const channelSetupGuideLinkSchema = z.strictObject({
+  label: z.string().trim().min(1).max(120),
+  url: z.string().max(2048).refine(value => {
+    try {
+      return new URL(value).protocol === 'https:'
+    } catch {
+      return false
+    }
+  }, { message: '教程链接必须是 HTTPS URL' })
+})
+export type ChannelSetupGuideLink = z.infer<typeof channelSetupGuideLinkSchema>
+
 export const channelSetupGuideSchema = z.strictObject({
   title: z.string().trim().min(1).max(200),
   /** SPEC 027 §3.2 — optional lead line shown before the numbered steps. */
   note: z.string().trim().min(1).max(2000).optional(),
   steps: z.array(z.string().trim().min(1).max(2000)).min(1).max(20),
+  /** SPEC 027 §3.2 — console shortcuts rendered above the copy buttons. */
+  links: z.array(channelSetupGuideLinkSchema).max(4).optional(),
   copyableLabel: z.string().trim().min(1).max(120).optional(),
-  copyableText: z.string().max(8000).optional()
+  copyableText: z.string().max(8000).optional(),
+  /** SPEC 027 §3.2 — second, independent copy action (e.g. an AI prompt). */
+  aiPromptLabel: z.string().trim().min(1).max(120).optional(),
+  aiPromptText: z.string().max(8000).optional()
 })
 export type ChannelSetupGuide = z.infer<typeof channelSetupGuideSchema>
 

@@ -1,5 +1,7 @@
 const allowedHosts = new Set([
-  'accounts.google.com', 'antigravity.google', 'auth.openai.com', 'chatgpt.com', 'github.com'
+  'accounts.google.com', 'antigravity.google', 'auth.openai.com', 'chatgpt.com', 'github.com',
+  // SPEC 027 §3.2 — the Aliyun RAM console links in the AccessKey guide.
+  'ram.console.aliyun.com'
 ])
 
 export function validateExternalUrl(raw: string): URL {

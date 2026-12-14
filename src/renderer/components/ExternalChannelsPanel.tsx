@@ -1,4 +1,4 @@
-import { Check, Copy, Eye, EyeOff, LoaderCircle, Plus, Trash2 } from 'lucide-react'
+import { Check, Copy, Eye, EyeOff, ExternalLink, LoaderCircle, Plus, Trash2 } from 'lucide-react'
 import {
   Fragment, useCallback, useEffect, useId, useLayoutEffect, useRef, useState,
   type FormEvent, type Ref
@@ -16,6 +16,10 @@ type Tone = 'quiet' | 'warning'
 
 type Editing = { channelId: string; instanceId?: string; initialName: string }
 type Draft = { displayName: string; credentials: Record<string, string> }
+/** SPEC 027 §3.2 — the two copy actions report success and failure independently. */
+type CopyTarget = 'policy' | 'prompt'
+type CopyFeedback = 'idle' | 'copied' | 'failed'
+const idleCopyFeedback: Record<CopyTarget, CopyFeedback> = { policy: 'idle', prompt: 'idle' }
 
 /**
  * Every message shown here is local copy. Upstream text never reaches the
@@ -175,7 +179,8 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
   const [formError, setFormError] = useState('')
   const [actionError, setActionError] = useState('')
   const [leaveNotice, setLeaveNotice] = useState(false)
-  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle')
+  const [copyFeedback, setCopyFeedback] = useState<Record<CopyTarget, CopyFeedback>>(idleCopyFeedback)
+  const [linkError, setLinkError] = useState('')
   const [guideOpen, setGuideOpen] = useState(false)
   const [pendingIds, setPendingIds] = useState<ReadonlySet<string>>(() => new Set())
   const [removingId, setRemovingId] = useState<string | null>(null)
@@ -184,7 +189,7 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
   const credentialFields = useRef(new Map<string, HTMLInputElement>())
   const addButtons = useRef(new Map<string, HTMLButtonElement>())
   const formTrigger = useRef<HTMLButtonElement | null>(null)
-  const copyTimer = useRef<number | null>(null)
+  const copyTimers = useRef(new Map<CopyTarget, number>())
 
   const definitions: ChannelDefinition[] = report?.definitions ?? []
   const installedIds: string[] = report?.installedChannelIds ?? []
@@ -230,8 +235,16 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
   }, [editingKey])
 
   useEffect(() => () => {
-    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
+    for (const timer of copyTimers.current.values()) window.clearTimeout(timer)
+    copyTimers.current.clear()
   }, [])
+
+  function resetGuideFeedback() {
+    for (const timer of copyTimers.current.values()) window.clearTimeout(timer)
+    copyTimers.current.clear()
+    setCopyFeedback(idleCopyFeedback)
+    setLinkError('')
+  }
 
   function openForm(definition: ChannelDefinition, instance: ChannelState | null, trigger: HTMLButtonElement | null) {
     const next: Editing = {
@@ -250,7 +263,7 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
     setFormError('')
     setActionError('')
     setRevealed({})
-    setCopyState('idle')
+    resetGuideFeedback()
     // SPEC 027 §3.2 — the guide opens for a new form and folds for an existing one;
     // nothing below re-initialises it while this form stays open.
     setGuideOpen(!next.instanceId)
@@ -266,20 +279,35 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
     setRevealed({})
     setFormError('')
     setLeaveNotice(false)
-    setCopyState('idle')
+    resetGuideFeedback()
     setGuideOpen(false)
     if (restoreFocus) trigger?.focus()
   }
 
-  async function copyPolicy(text: string) {
+  /** SPEC 027 §3.2 — copy feedback is per button and never touches the rest of the form. */
+  async function copyGuideText(target: CopyTarget, text: string) {
     try {
       await window.usageApi.copyText(text)
-      setCopyState('copied')
+      setCopyFeedback((state) => ({ ...state, [target]: 'copied' }))
     } catch {
-      setCopyState('failed')
+      setCopyFeedback((state) => ({ ...state, [target]: 'failed' }))
     }
-    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
-    copyTimer.current = window.setTimeout(() => setCopyState('idle'), 2400)
+    const pending = copyTimers.current.get(target)
+    if (pending !== undefined) window.clearTimeout(pending)
+    copyTimers.current.set(target, window.setTimeout(() => {
+      copyTimers.current.delete(target)
+      setCopyFeedback((state) => ({ ...state, [target]: 'idle' }))
+    }, 2400))
+  }
+
+  /** Console shortcuts go through the host bridge; a refusal only shows an inline hint. */
+  async function openGuideLink(url: string) {
+    setLinkError('')
+    try {
+      await window.usageApi.openExternalUrl(url)
+    } catch {
+      setLinkError('无法打开该链接，请手动在浏览器访问对应页面。')
+    }
   }
 
   async function submitForm(event: FormEvent<HTMLFormElement>) {
@@ -371,7 +399,15 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
     const adding = !current.instanceId
     const guide = definition.setupGuide
     const fieldId = (key: string) => `${formId}-${key}`
-    const copyLabel = copyState === 'copied' ? '已复制' : copyState === 'failed' ? '复制失败' : guide?.copyableLabel ?? '复制'
+    const copyLabel = (target: CopyTarget, fallback: string) => {
+      const feedback = copyFeedback[target]
+      if (feedback === 'copied') return '已复制'
+      if (feedback === 'failed') return '复制失败'
+      return fallback
+    }
+    const copyIcon = (target: CopyTarget) => copyFeedback[target] === 'copied'
+      ? <Check size={13} aria-hidden="true" />
+      : <Copy size={13} aria-hidden="true" />
 
     return (
       <form className="channel-form" onSubmit={(event) => void submitForm(event)} noValidate
@@ -428,15 +464,36 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
             <div className="channel-guide-body">
               {guide.note && <p className="channel-guide-note">{guide.note}</p>}
               {guide.steps.length > 0 && <ol>{guide.steps.map((step) => <li key={step}>{step}</li>)}</ol>}
-              {guide.copyableText && (
-                <div className="channel-guide-copy">
-                  <button type="button" className="action-button channel-guide-button"
-                    onClick={() => void copyPolicy(guide.copyableText ?? '')}>
-                    {copyState === 'copied' ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
-                    {copyLabel}
-                  </button>
+              {guide.links && guide.links.length > 0 && (
+                <div className="channel-guide-links">
+                  {guide.links.map((link) => (
+                    <button key={link.url} type="button" className="action-button channel-guide-link"
+                      onClick={() => void openGuideLink(link.url)}>
+                      <ExternalLink size={13} aria-hidden="true" />
+                      {link.label}
+                    </button>
+                  ))}
                 </div>
               )}
+              {(guide.copyableText || guide.aiPromptText) && (
+                <div className="channel-guide-copy">
+                  {guide.copyableText && (
+                    <button type="button" className="action-button channel-guide-button"
+                      onClick={() => void copyGuideText('policy', guide.copyableText ?? '')}>
+                      {copyIcon('policy')}
+                      {copyLabel('policy', guide.copyableLabel ?? '复制权限策略')}
+                    </button>
+                  )}
+                  {guide.aiPromptText && (
+                    <button type="button" className="action-button channel-guide-button"
+                      onClick={() => void copyGuideText('prompt', guide.aiPromptText ?? '')}>
+                      {copyIcon('prompt')}
+                      {copyLabel('prompt', guide.aiPromptLabel ?? '复制 AI 引导提示词')}
+                    </button>
+                  )}
+                </div>
+              )}
+              {linkError && <p className="channel-guide-hint" role="status">{linkError}</p>}
             </div>
           </details>
         )}

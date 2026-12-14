@@ -350,11 +350,13 @@ export interface ChannelVoucherDetail {
   nominalCents: string
   expiresAt: string
   expiresOn: string | null
-  applicableProducts?: string
   description?: string
 }
 
-/** All currently valid vouchers, soonest expiry first. */
+/**
+ * All currently valid vouchers, soonest expiry first. The engine still parses
+ * `ApplicableProducts`; SPEC 027 §4 only drops it from the details popover.
+ */
 export function channelVoucherDetails(metric: QuotaMetric | null): ChannelVoucherDetail[] {
   if (!metric || metric.kind !== 'expiring_vouchers') return []
   return metric.items
@@ -369,7 +371,6 @@ export function channelVoucherDetails(metric: QuotaMetric | null): ChannelVouche
       nominalCents: item.nominalCents,
       expiresAt: item.expiresAt,
       expiresOn: channelLocalDate(item.expiresAt),
-      ...(item.applicableProducts ? { applicableProducts: item.applicableProducts } : {}),
       ...(item.description ? { description: item.description } : {})
     }))
 }
@@ -402,7 +403,7 @@ export function trayChannelDateText(row: ChannelAccountRow): string {
 }
 
 /**
- * SPEC 027 §2 — a host-discovered env account shows 「环境变量」 everywhere while the
+ * SPEC 027 §2 — a host-discovered env account shows 「来自环境变量」 everywhere while the
  * variable name stays reachable as the tooltip and the accessible description.
  * Manual accounts are never rewritten, even when they share the same name.
  */
@@ -414,7 +415,7 @@ export interface ChannelAccountName {
 
 export function channelAccountName(state: ChannelInstanceState): ChannelAccountName {
   const env = state.source === 'env'
-  return { text: env ? '环境变量' : state.displayName, full: state.displayName, env }
+  return { text: env ? '来自环境变量' : state.displayName, full: state.displayName, env }
 }
 
 /** SPEC 027 §1.1 — one enabled wallet account uses the focused balance layout. */
@@ -424,7 +425,7 @@ export function isSingleWalletGroup(group: ChannelGroup): boolean {
 
 /**
  * SPEC 027 §2 — the tray must show the full variable name on hover even when
- * 「环境变量」 is short enough not to be truncated.
+ * 「来自环境变量」 is short enough not to be truncated.
  */
 export interface ChannelNameTooltip {
   text: string
@@ -444,7 +445,9 @@ export function channelAccountLabel(state: ChannelInstanceState, definition: Cha
 }
 
 export function channelRowCaption(row: ChannelAccountRow, definition: ChannelDefinition): string {
-  const parts = [row.state.source === 'env' ? `环境变量 ${row.state.displayName}` : row.state.displayName]
+  const parts = [row.state.source === 'env'
+    ? `来自环境变量（${row.state.displayName}）`
+    : row.state.displayName]
   if (row.kind === 'wallet') {
     parts.push(row.hasReading
       ? `${row.walletLines.map(line => formatChannelMoney(line.totalCents, line.currency)).join('，')}`

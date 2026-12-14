@@ -53,6 +53,14 @@ describe('login external URLs', () => {
       expect(() => validateExternalUrl(url)).toThrow('不允许打开此链接。')
     }
   })
+  it('allows only the aliyun RAM console host for the AccessKey guide', () => {
+    expect(validateExternalUrl('https://ram.console.aliyun.com/policies').hostname).toBe('ram.console.aliyun.com')
+    expect(validateExternalUrl('https://ram.console.aliyun.com/users').hostname).toBe('ram.console.aliyun.com')
+    for (const url of ['https://ram.console.aliyun.com.evil.test/users', 'https://console.aliyun.com/users',
+      'https://ram.console.aliyun.com@evil.test/users', 'http://ram.console.aliyun.com/users']) {
+      expect(() => validateExternalUrl(url)).toThrow('不允许打开此链接。')
+    }
+  })
   it.each([
     { host: 'claude.ai' }, { host: 'claude.com' }, { host: 'platform.claude.com' }, { host: 'console.anthropic.com' }
   ] as const)('rejects removed Claude login hosts ($host)', ({ host }) => {

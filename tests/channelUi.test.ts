@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ChannelDefinition, ChannelInstanceState, ChannelsReport, QuotaMetric } from '../src/shared/channelTypes'
 import { channelSetupGuideSchema } from '../src/shared/channelTypes'
 import { builtinDefinitions } from '../src/main/channels/builtinDefinitions'
+import { validateExternalUrl } from '../src/main/accounts/externalUrl'
 import type { LimitsReport } from '../src/shared/limitsTypes'
 import type { UsageProviderKind } from '../src/shared/types'
 import { SettingsDialog } from '../src/renderer/components/SettingsDialog'
@@ -165,13 +166,19 @@ const aliyun: ChannelDefinition = {
   ],
   setupGuide: {
     title: '如何获取 AccessKey？',
-    note: '仅支持阿里云中国站人民币账号。',
+    note: '仅支持阿里云中国站人民币账号。建议使用只读子用户，勿使用主账号 AccessKey。',
     steps: [
-      '在阿里云 RAM 控制台创建子用户。',
-      '仅授予查询代金券的权限（bss:DescribeCoupons）。'
+      '打开「权限策略」页，点击「创建权限策略」→ 切到「脚本编辑」，粘贴下方权限策略并保存（如命名为 ReadCoupons）。',
+      '打开「RAM 用户」页，点击「创建用户」，勾选「使用永久 AccessKey 访问」，创建后保存 AccessKey ID 与 Secret。'
+    ],
+    links: [
+      { label: '打开权限策略页', url: 'https://ram.console.aliyun.com/policies' },
+      { label: '打开 RAM 用户页', url: 'https://ram.console.aliyun.com/users' }
     ],
     copyableLabel: '复制权限策略',
-    copyableText: '{"Version":"1"}'
+    copyableText: '{"Version":"1"}',
+    aiPromptLabel: '复制 AI 引导提示词',
+    aiPromptText: '请每次只给我 1 步操作指令。'
   },
   auth: { type: 'aliyun-acs3', accessKeyIdKey: 'accessKeyId', accessKeySecretKey: 'accessKeySecret' },
   requests: [{
@@ -376,32 +383,67 @@ describe('channel money, expiry and update formatting', () => {
 })
 
 describe('built-in Aliyun setup guide', () => {
-  it('ships the SPEC 027 copy with the policy text verbatim and accepts an optional note', () => {
+  const policy = '{"Version":"1","Statement":[{"Effect":"Allow","Action":["bss:DescribeCoupons"],"Resource":["*"]}]}'
+
+  it('ships the SPEC 027 §3.2 copy with the policy text verbatim', () => {
     const guide = builtinDefinitions.find((definition) => definition.id === 'aliyun-coupons')!.setupGuide!
     expect(guide.title).toBe('如何获取 AccessKey？')
-    expect(guide.note).toBe('仅支持阿里云中国站人民币账号。')
+    expect(guide.note).toBe('仅支持阿里云中国站人民币账号。建议使用只读子用户，勿使用主账号 AccessKey。')
     expect(guide.steps).toEqual([
-      '在阿里云 RAM 控制台创建子用户。',
-      '仅授予查询代金券的权限（bss:DescribeCoupons）。',
-      '为该子用户创建 AccessKey，将 ID 和 Secret 填入上方表单。'
+      '打开「权限策略」页，点击「创建权限策略」→ 切到「脚本编辑」，粘贴下方权限策略并保存（如命名为 ReadCoupons）。',
+      '打开「RAM 用户」页，点击「创建用户」，勾选「使用永久 AccessKey 访问」，创建后保存 AccessKey ID 与 Secret。',
+      '在用户列表找到该用户，点击「添加权限」→ 切到「自定义策略」，勾选刚创建的策略并确认。',
+      '将 AccessKey ID 与 Secret 填入上方表单。'
+    ])
+    expect(guide.links).toEqual([
+      { label: '打开权限策略页', url: 'https://ram.console.aliyun.com/policies' },
+      { label: '打开 RAM 用户页', url: 'https://ram.console.aliyun.com/users' }
     ])
     expect(guide.copyableLabel).toBe('复制权限策略')
-    expect(guide.copyableText)
-      .toBe('{"Version":"1","Statement":[{"Effect":"Allow","Action":["bss:DescribeCoupons"],"Resource":["*"]}]}')
-    // Older guides without a note keep validating (backward-compatible optional field).
+    expect(guide.copyableText).toBe(policy)
+    expect(guide.aiPromptLabel).toBe('复制 AI 引导提示词')
+    expect(guide.aiPromptText).toContain(policy)
+    expect(guide.aiPromptText).toContain('https://ram.console.aliyun.com/policies')
+    expect(guide.aiPromptText).toContain('https://ram.console.aliyun.com/users')
+    expect(guide.aiPromptText).toContain('中国站')
+    expect(guide.aiPromptText).toContain('只读')
+    expect(guide.aiPromptText).toContain('每次只给我 1 步')
+  })
+
+  it('accepts guides that omit the new optional fields', () => {
     expect(channelSetupGuideSchema.safeParse({ title: '如何获取密钥？', steps: ['第一步'] }).success).toBe(true)
-    expect(channelSetupGuideSchema.safeParse({ title: '如何获取密钥？', note: '仅支持中国站。', steps: ['第一步'] }).success)
-      .toBe(true)
+    expect(channelSetupGuideSchema.safeParse({
+      title: '如何获取密钥？', note: '仅支持中国站。', steps: ['第一步'],
+      links: [{ label: '控制台', url: 'https://ram.console.aliyun.com/users' }],
+      aiPromptLabel: '复制提示词', aiPromptText: '只给 1 步'
+    }).success).toBe(true)
+  })
+
+  it('rejects a non-HTTPS guide link', () => {
+    expect(channelSetupGuideSchema.safeParse({
+      title: '如何获取密钥？', steps: ['第一步'], links: [{ label: '控制台', url: 'http://ram.console.aliyun.com/users' }]
+    }).success).toBe(false)
+  })
+
+  it('lets the host whitelist open both RAM console links and nothing else on that host', () => {
+    const guide = builtinDefinitions.find((definition) => definition.id === 'aliyun-coupons')!.setupGuide!
+    for (const link of guide.links!) {
+      expect(validateExternalUrl(link.url).hostname).toBe('ram.console.aliyun.com')
+    }
+    expect(() => validateExternalUrl('https://ram.console.aliyun.com.evil.test/users')).toThrow('不允许打开此链接。')
+    expect(() => validateExternalUrl('https://evil.test/policies')).toThrow('不允许打开此链接。')
   })
 })
 
 describe('environment variable account names', () => {
   const envState = walletState({ instanceId: 'env:deepseek', displayName: 'DEEPSEEK_API_KEY', source: 'env' })
 
-  it('shows 环境变量 for source env and never rewrites a manual account', () => {
-    expect(channelAccountName(envState)).toEqual({ text: '环境变量', full: 'DEEPSEEK_API_KEY', env: true })
+  it('shows 来自环境变量 for source env and never rewrites a manual account', () => {
+    expect(channelAccountName(envState)).toEqual({ text: '来自环境变量', full: 'DEEPSEEK_API_KEY', env: true })
     expect(channelAccountName(walletState({ displayName: 'DEEPSEEK_API_KEY' })))
       .toEqual({ text: 'DEEPSEEK_API_KEY', full: 'DEEPSEEK_API_KEY', env: false })
+    expect(channelAccountName(walletState({ displayName: '来自环境变量' })))
+      .toEqual({ text: '来自环境变量', full: '来自环境变量', env: false })
   })
 
   it('always offers the full variable name as the tray tooltip, truncated or not', () => {
@@ -544,12 +586,12 @@ describe('account view external channel rows', () => {
     expect(textOf(byClass(nodes, 'channel-status')[0].props.children)).toBe('部分过期')
   })
 
-  it('shows 环境变量 for a host env account and keeps the variable name for the keyboard', () => {
+  it('shows 来自环境变量 for a host env account and keeps the variable name for the keyboard', () => {
     const nodes = renderLimits(report({
       states: [walletState({ instanceId: 'env:deepseek', displayName: 'DEEPSEEK_API_KEY', source: 'env' })]
     }))
     const meta = byClass(nodes, 'channel-single-meta')[0]
-    expect(textOf(meta.props.children)).toContain('环境变量')
+    expect(textOf(meta.props.children)).toContain('来自环境变量')
     expect(textOf(byClass(nodes, 'channel-single-name')[0].props.children)).toContain('DEEPSEEK_API_KEY')
     expect(byClass(nodes, 'channel-single-name')[0].props.title).toBe('DEEPSEEK_API_KEY')
     expect(byClass(nodes, 'channel-wallet-card')[0].props['aria-label']).toContain('DEEPSEEK_API_KEY')
@@ -661,10 +703,12 @@ describe('channel balance details', () => {
     expect(textOf(nodes)).toContain('新用户礼包')
     expect(textOf(nodes)).toContain('¥88.00/¥100.00')
     expect(textOf(nodes)).toContain(`${expires} 到期`)
-    expect(textOf(nodes)).toContain('云服务器 ECS')
-    expect(textOf(nodes)).not.toContain('说明')
+    // SPEC 027 §4 — the scope line is gone even when the engine still parses it.
+    expect(textOf(nodes)).not.toContain('云服务器 ECS')
     expect(textOf(nodes)).not.toContain('适用范围')
+    expect(textOf(nodes)).not.toContain('说明')
     expect(textOf(nodes)).not.toContain('面额')
+    expect(textOf(nodes)).toContain('更新于')
   })
 
   it('falls back to 代金券 and separates multiple vouchers with dividers', () => {
@@ -830,6 +874,87 @@ describe('settings external channels page', () => {
     expect(renderPanel().find((node) => node.type === 'details')!.props.open).toBe(false)
   })
 
+  function stubHostBridge() {
+    const openExternalUrl = vi.fn(async () => {})
+    const copyText = vi.fn(async () => {})
+    vi.stubGlobal('window', {
+      usageApi: { openExternalUrl, copyText },
+      // The copy feedback timer is observed in its first 2.4s window; no real timer is needed.
+      setTimeout: () => 1,
+      clearTimeout: () => {}
+    })
+    return { openExternalUrl, copyText }
+  }
+
+  function openAliyunAddForm() {
+    hookState.channels = report({ states: [walletState()] })
+    const nodes = renderPanel()
+    byClass(nodes, 'channels-add')[1].props.onClick({ currentTarget: {} })
+    return renderPanel()
+  }
+
+  const nameInput = (nodes: readonly ReactElement<any>[]) =>
+    nodes.find((node) => node.type === 'input' && String(node.props.id).endsWith('-display-name'))!
+
+  it('opens the RAM console links through the host bridge without touching the draft', async () => {
+    const bridge = stubHostBridge()
+    const adding = openAliyunAddForm()
+    expect(byClass(adding, 'channel-guide-link').map((node) => textOf(node.props.children).trim()))
+      .toEqual(['打开权限策略页', '打开 RAM 用户页'])
+
+    nameInput(adding).props.onChange({ currentTarget: { value: '未保存的账号' } })
+    const typed = renderPanel()
+    byClass(typed, 'channel-guide-link')[0].props.onClick()
+    await flush()
+    expect(bridge.openExternalUrl).toHaveBeenCalledExactlyOnceWith('https://ram.console.aliyun.com/policies')
+    const after = renderPanel()
+    expect(after.find((node) => node.type === 'details')!.props.open).toBe(true)
+    expect(nameInput(after).props.value).toBe('未保存的账号')
+    expect(textOf(after)).not.toContain('无法打开该链接')
+    expect(bridge.copyText).not.toHaveBeenCalled()
+  })
+
+  it('shows a light hint when a console link is refused and keeps the form usable', async () => {
+    const bridge = stubHostBridge()
+    bridge.openExternalUrl.mockRejectedValueOnce(new Error('不允许打开此链接。'))
+    const adding = openAliyunAddForm()
+    nameInput(adding).props.onChange({ currentTarget: { value: '未保存的账号' } })
+    byClass(renderPanel(), 'channel-guide-link')[1].props.onClick()
+    await flush()
+    expect(bridge.openExternalUrl).toHaveBeenCalledExactlyOnceWith('https://ram.console.aliyun.com/users')
+    const after = renderPanel()
+    expect(textOf(after)).toContain('无法打开该链接')
+    expect(after.find((node) => node.type === 'details')!.props.open).toBe(true)
+    expect(nameInput(after).props.value).toBe('未保存的账号')
+    expect(textOf(after)).not.toContain('请填写账号名称。')
+  })
+
+  it('reports each copy action on its own without resetting the guide', async () => {
+    const bridge = stubHostBridge()
+    const adding = openAliyunAddForm()
+    expect(byClass(adding, 'channel-guide-button').map((node) => textOf(node.props.children).trim()))
+      .toEqual(['复制权限策略', '复制 AI 引导提示词'])
+
+    byClass(adding, 'channel-guide-button')[0].props.onClick()
+    await flush()
+    expect(bridge.copyText).toHaveBeenCalledExactlyOnceWith('{"Version":"1"}')
+    const copied = renderPanel()
+    expect(byClass(copied, 'channel-guide-button').map((node) => textOf(node.props.children).trim()))
+      .toEqual(['已复制', '复制 AI 引导提示词'])
+    expect(copied.find((node) => node.type === 'details')!.props.open).toBe(true)
+  })
+
+  it('keeps a failed copy inside its own button', async () => {
+    const bridge = stubHostBridge()
+    bridge.copyText.mockRejectedValueOnce(new Error('clipboard unavailable'))
+    const adding = openAliyunAddForm()
+    byClass(adding, 'channel-guide-button')[1].props.onClick()
+    await flush()
+    expect(bridge.copyText).toHaveBeenCalledExactlyOnceWith('请每次只给我 1 步操作指令。')
+    expect(byClass(renderPanel(), 'channel-guide-button').map((node) => textOf(node.props.children).trim()))
+      .toEqual(['复制权限策略', '复制失败'])
+  })
+
   it('hides edit and delete actions on host-discovered env instances while keeping switches', () => {
     hookState.channels = report({
       states: [
@@ -851,7 +976,7 @@ describe('settings external channels page', () => {
     expect(rows).toHaveLength(2)
     const envRow = elements(rows[0].props.children)
     const envName = byClass(envRow, 'channel-name')[0]
-    expect(textOf(envName.props.children)).toContain('环境变量')
+    expect(textOf(envName.props.children)).toContain('来自环境变量')
     expect(textOf(envName.props.children)).toContain('DEEPSEEK_API_KEY')
     expect(envName.props.title).toBe('DEEPSEEK_API_KEY')
     expect(byClass(envRow, 'channel-toggle')).toHaveLength(2)
@@ -905,7 +1030,7 @@ describe('tray external channels', () => {
     expect(textOf(row.props.children)).not.toContain(date.replaceAll('-', '/'))
   })
 
-  it('shows 环境变量 for a pinned env account while its row keeps the variable name', () => {
+  it('shows 来自环境变量 for a pinned env account while its row keeps the variable name', () => {
     hookState.channels = report({
       states: [walletState({
         instanceId: 'env:deepseek', displayName: 'DEEPSEEK_API_KEY', source: 'env', pinToTray: true
@@ -914,7 +1039,7 @@ describe('tray external channels', () => {
     const nodes = renderTray()
     const row = byClass(nodes, 'tray-channel-row')[0]
     const name = byClass(elements(row.props.children), 'tray-channel-name')[0]
-    expect(textOf(name.props.children)).toContain('环境变量')
+    expect(textOf(name.props.children)).toContain('来自环境变量')
     expect(textOf(name.props.children)).toContain('DEEPSEEK_API_KEY')
     expect(row.props['aria-label']).toContain('DEEPSEEK_API_KEY')
     // The hover entry is always wired for env names, even when nothing is truncated.
@@ -956,4 +1081,5 @@ beforeEach(() => {
   hookState.limits = null
   hookState.channelRefresh.mockClear()
   hookState.channelSaveHidden.mockClear()
+  vi.unstubAllGlobals()
 })
