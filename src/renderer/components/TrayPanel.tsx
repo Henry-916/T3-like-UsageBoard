@@ -1,11 +1,11 @@
 import { ArrowUpRight, LoaderCircle, RotateCw, Ticket, TriangleAlert } from 'lucide-react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent } from 'react'
-import type { ChannelDefinition, ChannelInstanceState } from '../../shared/channelTypes'
+import type { AnyChannelDefinition, ChannelInstanceState } from '../../shared/channelTypes'
 import type { UsageProviderKind } from '../../shared/types'
 import { accountSwitchErrorMessage } from '../accountSwitchErrors'
 import {
-  channelAccountName, channelAccountRow, channelIssueMessage, channelRowCaption, pinnedChannelGroups,
-  trayChannelAmountText, trayChannelDateText, trayChannelNameTooltip, type ChannelGroup
+  channelAccountName, channelAccountRow, channelIssueMessage, channelMarkDefinition, channelRowCaption,
+  pinnedChannelGroups, trayChannelAmountText, trayChannelDateText, trayChannelNameTooltip, type ChannelGroup
 } from '../channelPresentation'
 import { useChannelsData } from '../hooks/useChannelsData'
 import { useVisibleNow } from '../hooks/useVisibleNow'
@@ -350,7 +350,7 @@ function TrayChannelSection({ group, showTooltip, hideTooltip }: {
   const headingId = `tray-channel-${group.channelId}`
   return (
     <section className="tray-provider tray-channel" aria-labelledby={headingId}>
-      <h2 id={headingId}><ChannelMark definition={group.definition} size={16} />{group.definition.name}</h2>
+      <h2 id={headingId}><ChannelMark definition={channelMarkDefinition(group.definition)} size={16} />{group.definition.name}</h2>
       {group.states.map((state) => (
         <TrayChannelRow key={state.instanceId} state={state} definition={group.definition}
           showTooltip={showTooltip} hideTooltip={hideTooltip} />
@@ -361,7 +361,7 @@ function TrayChannelSection({ group, showTooltip, hideTooltip }: {
 
 function TrayChannelRow({ state, definition, showTooltip, hideTooltip }: {
   state: ChannelInstanceState
-  definition: ChannelDefinition
+  definition: AnyChannelDefinition
   showTooltip: ShowTooltip
   hideTooltip: (key: string) => void
 }) {
@@ -376,7 +376,11 @@ function TrayChannelRow({ state, definition, showTooltip, hideTooltip }: {
   const ratioKey = `channel-ratio:${state.instanceId}`
   const amountKey = `channel-amount:${state.instanceId}`
   const dateKey = `channel-date:${state.instanceId}`
-  const amountTip = !row.hasReading && issue ? issue : state.stale ? `${amount} · 缓存数据` : amount
+  const amountTip = !row.hasReading && issue
+    ? issue
+    : row.estimated
+      ? `估算余额 ${amount}${state.stale ? ' · 缓存数据' : ''}`
+      : state.stale ? `${amount} · 缓存数据` : amount
   return (
     <div className="tray-channel-row" role="group" aria-label={channelRowCaption(row, definition)}
       data-channel-kind={row.kind} data-issue={state.issue ? 'true' : undefined}

@@ -914,3 +914,274 @@
   from { opacity: 0; transform: translateY(-3px); }
   to { opacity: 1; transform: none; }
 }
+
+/* SPEC 026 §4 — 管理渠道: a quiet right-aligned entry on the channels page, then a
+   catalog list with installed rows first and a bordered confirmation card. */
+.channels-viewbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-block: -6px -14px;
+}
+
+.channels-manage {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.channels-manage .channels-manage-status {
+  margin-block-start: -4px;
+}
+
+.channels-manage .channels-manage-note {
+  margin-block-start: -4px;
+}
+
+.channels-manage .channel-dialog {
+  margin-block-start: 4px;
+}
+
+.channels-manage {
+  flex: none;
+}
+
+.channels-manage-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding-bottom: 9px;
+  border-bottom: 1px solid var(--color-divider);
+}
+
+.channels-manage-title {
+  display: flex;
+  flex: 1 1 12rem;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.channels-manage-title strong {
+  color: var(--color-ink);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.channels-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.channels-manage-actions {
+  display: flex;
+  flex-wrap: wrap;
+  flex: none;
+  gap: 6px;
+}
+
+.channels-manage-actions .action-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.channels-manage-status {
+  color: var(--color-subtle);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+}
+
+.channels-manage-note {
+  color: var(--color-subtle);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.channel-catalog {
+  display: grid;
+  min-width: 0;
+}
+
+.channel-catalog-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding-block: 10px;
+  border-bottom: 1px solid var(--color-row-divider);
+}
+
+.channel-catalog-ident {
+  display: grid;
+  flex: 1 1 auto;
+  gap: 3px;
+  min-width: 0;
+}
+
+.channel-catalog-name {
+  color: var(--color-ink);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.channel-catalog-row[data-status="revoked"] .channel-catalog-name,
+.channel-catalog-row[data-status="incompatible"] .channel-catalog-name {
+  color: var(--color-subtle);
+}
+
+.channel-catalog-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.channel-catalog-version {
+  color: var(--color-subtle);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.channel-catalog-source {
+  padding: 1px 6px;
+  border: 1px solid #232323;
+  border-radius: 999px;
+  color: var(--color-subtle);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.channel-catalog-source[data-source="local"] {
+  border-color: #26301f;
+  color: #9dbf7a;
+}
+
+.channel-catalog-status {
+  color: var(--warning-ink);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.channel-catalog-actions {
+  display: flex;
+  flex: none;
+  gap: 6px;
+}
+
+.channel-estimated {
+  margin-inline-start: 6px;
+  padding: 1px 5px;
+  border: 1px solid #232323;
+  border-radius: 999px;
+  color: var(--color-subtle);
+  font-size: 10px;
+  font-weight: 400;
+  vertical-align: 1px;
+}
+
+.channel-guide-url {
+  flex: 1 1 100%;
+  min-width: 0;
+  color: var(--color-subtle);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.channel-dialog {
+  display: grid;
+  gap: 10px;
+  padding: 13px 14px;
+  border: 1px solid var(--color-card-border);
+  border-radius: 8px;
+  background: linear-gradient(180deg, #141414, #0f0f0f);
+}
+
+.channel-dialog-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.channel-dialog-head strong {
+  color: var(--color-ink);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.channel-dialog-meta {
+  display: grid;
+  gap: 5px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.channel-dialog-meta > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.channel-dialog-meta dt {
+  flex: none;
+  min-width: 4.5rem;
+  color: var(--color-subtle);
+}
+
+.channel-dialog-meta dd {
+  flex: 1 1 10rem;
+  min-width: 0;
+  margin: 0;
+  color: var(--color-ink);
+  overflow-wrap: anywhere;
+}
+
+.channel-dialog-meta code {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11px;
+}
+
+.channel-dialog-line {
+  color: var(--color-subtle);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.channel-dialog-notice {
+  padding: 7px 9px;
+  border: 1px solid var(--warning-border);
+  border-radius: 6px;
+  background: var(--warning-surface);
+  color: var(--warning-ink);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+@media (max-width: 560px) {
+  .channels-viewbar {
+    justify-content: flex-start;
+    margin-block-start: 0;
+  }
+  .channels-manage-actions {
+    width: 100%;
+  }
+  .channel-catalog-row {
+    flex-wrap: wrap;
+  }
+  .channel-catalog-actions {
+    margin-inline-start: auto;
+  }
+}

@@ -1,13 +1,14 @@
 import { ArrowUpRight, CircleHelp, Clock3, Gauge, LoaderCircle, Ticket, TrendingDown, TrendingUp, TriangleAlert } from 'lucide-react'
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
   type CSSProperties, type KeyboardEvent, type ReactNode, type RefObject } from 'react'
-import type { ChannelDefinition, ChannelInstanceState, ChannelsReport } from '../../shared/channelTypes'
+import type { AnyChannelDefinition, ChannelInstanceState, ChannelsReport } from '../../shared/channelTypes'
 import { accountProviderOrder, type AccountView, type ConsumeResetCreditOutcome, type LimitAccountIssue, type LimitsReport } from '../../shared/limitsTypes'
 import type { UsageProviderKind } from '../../shared/types'
 import { poolUsageLimits, type PooledLimitAccount, type PooledLimitWindow } from '../../shared/usageLimits'
 import {
   channelAccountName, channelAccountRow, channelAggregate, channelAggregateScopeHint,
-  channelAggregateStatusLabels, channelIssueMessage, channelLocalDate, channelRowCaption,
+  channelAggregateStatusLabels, channelEmptyAmountText, channelIssueMessage, channelLocalDate,
+  channelMarkDefinition, channelMetricEstimated, channelRowCaption,
   channelUpdatedText, channelVoucherDetails, channelWalletAvailable, channelWalletDetails,
   formatChannelMoney, isSingleWalletGroup, visibleChannelGroups,
   type ChannelAccountRow, type ChannelGroup
@@ -516,7 +517,7 @@ function ChannelSection({ group, interaction }: {
       data-layout={single ? 'wallet-single' : undefined}>
       <div className="limits-provider-header">
         <h2 id={titleId} className="limits-provider-heading">
-          <ChannelMark definition={definition} size={16} />
+          <ChannelMark definition={channelMarkDefinition(definition)} size={16} />
           {definition.name}
         </h2>
         {singleState && accountName ? (
@@ -614,7 +615,7 @@ function ChannelIssueMarker({ state, interaction }: {
  */
 function ChannelWalletCard({ row, definition, interaction }: {
   row: ChannelAccountRow
-  definition: ChannelDefinition
+  definition: AnyChannelDefinition
   interaction: SegmentInteraction
 }) {
   const key = channelAccountKey(row.state.instanceId)
@@ -624,6 +625,7 @@ function ChannelWalletCard({ row, definition, interaction }: {
   return (
     <button type="button" className="channel-wallet-card"
       data-issue={row.state.issue ? 'true' : undefined} data-empty={hasAmounts ? undefined : 'true'}
+      data-estimated={row.estimated ? 'true' : undefined}
       style={{ '--limit-color': definition.color } as CSSProperties}
       aria-label={channelRowCaption(row, definition)} aria-controls={interaction.id} aria-expanded={open}
       onPointerEnter={(event) => { if (event.pointerType !== 'touch') interaction.enter(anchor(event.currentTarget)) }}
@@ -632,7 +634,7 @@ function ChannelWalletCard({ row, definition, interaction }: {
       onBlur={(event) => interaction.blur(anchor(event.currentTarget), event.relatedTarget)}
       onClick={(event) => interaction.click(anchor(event.currentTarget), event.detail === 0)}
       onKeyDown={(event) => interaction.keyDown(event, key)}>
-      <span className="channel-wallet-label">余额</span>
+      <span className="channel-wallet-label">{row.estimated ? '估算余额' : '余额'}</span>
       {hasAmounts
         ? <span className="channel-wallet-amounts">
           {row.walletLines.map((line) => (
@@ -641,7 +643,7 @@ function ChannelWalletCard({ row, definition, interaction }: {
             </span>
           ))}
         </span>
-        : <span className="channel-wallet-empty">暂无有效余额</span>}
+        : <span className="channel-wallet-empty">{channelEmptyAmountText(row.state)}</span>}
       {row.state.stale && <span className="channel-wallet-note">缓存数据，可能已过期</span>}
     </button>
   )
@@ -649,7 +651,7 @@ function ChannelWalletCard({ row, definition, interaction }: {
 
 function ChannelAccountPill({ state, definition, interaction }: {
   state: ChannelInstanceState
-  definition: ChannelDefinition
+  definition: AnyChannelDefinition
   interaction: SegmentInteraction
 }) {
   const accountName = channelAccountName(state)
@@ -688,7 +690,7 @@ function ChannelAccountPill({ state, definition, interaction }: {
 
 function ChannelAccountCell({ row, definition, interaction }: {
   row: ChannelAccountRow
-  definition: ChannelDefinition
+  definition: AnyChannelDefinition
   interaction: SegmentInteraction
 }) {
   const key = channelAccountKey(row.state.instanceId)
@@ -697,6 +699,7 @@ function ChannelAccountCell({ row, definition, interaction }: {
   return (
     <button type="button" className="channel-cell" data-channel-kind={row.kind}
       data-issue={row.state.issue ? 'true' : undefined} data-empty={!row.hasReading ? 'true' : undefined}
+      data-estimated={row.estimated ? 'true' : undefined}
       aria-label={channelRowCaption(row, definition)} aria-controls={interaction.id} aria-expanded={open}
       onPointerEnter={(event) => { if (event.pointerType !== 'touch') interaction.enter(anchor(event.currentTarget)) }}
       onPointerLeave={(event) => { if (event.pointerType !== 'touch') interaction.leave(anchor(event.currentTarget)) }}
@@ -704,11 +707,16 @@ function ChannelAccountCell({ row, definition, interaction }: {
       onBlur={(event) => interaction.blur(anchor(event.currentTarget), event.relatedTarget)}
       onClick={(event) => interaction.click(anchor(event.currentTarget), event.detail === 0)}
       onKeyDown={(event) => interaction.keyDown(event, key)}>
-      {row.kind === 'wallet' ? (row.hasReading ? row.walletLines.map((line) => (
-        <span key={line.currency} className="channel-cell-amount">
-          {formatChannelMoney(line.totalCents, line.currency)}
-        </span>
-      )) : <span className="channel-cell-empty">暂无有效余额</span>)
+      {row.kind === 'wallet' ? (row.hasReading ? (
+        <>
+          {row.walletLines.map((line) => (
+            <span key={line.currency} className="channel-cell-amount">
+              {formatChannelMoney(line.totalCents, line.currency)}
+            </span>
+          ))}
+          {row.estimated && <span className="channel-cell-note">估算余额</span>}
+        </>
+      ) : <span className="channel-cell-empty">{channelEmptyAmountText(row.state)}</span>)
         : row.hasReading ? (
           <>
             {row.voucherRatioPercent !== null && (
@@ -727,33 +735,35 @@ function ChannelAccountCell({ row, definition, interaction }: {
                 )}
             </span>
           </>
-        ) : <span className="channel-cell-empty">暂无有效余额</span>}
+        ) : <span className="channel-cell-empty">{channelEmptyAmountText(row.state)}</span>}
     </button>
   )
 }
 
 export function ChannelDetails({ id, definition, state }: {
   id: string
-  definition: ChannelDefinition
+  definition: AnyChannelDefinition
   state: ChannelInstanceState
 }) {
   const metric = state.metric
   const wallet = channelWalletDetails(metric)
   const multiCurrency = wallet.length > 1
   const available = channelWalletAvailable(metric)
+  const estimated = channelMetricEstimated(metric)
   const vouchers = channelVoucherDetails(metric)
   const updated = channelUpdatedText(state.lastSuccessAt)
   const currencySuffix = (currency: string) => multiCurrency ? `（${currency}）` : ''
   return (
     <>
       <h4 id={id}>
-        <ChannelMark definition={definition} size={16} />
+        <ChannelMark definition={channelMarkDefinition(definition)} size={16} />
         <span className="limit-account-name" title={state.displayName}>{state.displayName}</span>
       </h4>
       {metric?.kind === 'wallet_balance' && (
         <dl className="limit-metrics channel-detail-metrics">
           {wallet.map((balance) => (
-            <Detail key={`${balance.currency}-total`} label={`余额${currencySuffix(balance.currency)}`}>
+            <Detail key={`${balance.currency}-total`}
+              label={`${estimated ? '估算余额' : '余额'}${currencySuffix(balance.currency)}`}>
               {formatChannelMoney(balance.totalCents, balance.currency)}
             </Detail>
           ))}
@@ -789,7 +799,7 @@ export function ChannelDetails({ id, definition, state }: {
           </ul>
         ) : <p className="channel-voucher-empty">无可用券</p>
       )}
-      {!metric && <p className="limit-issue-guidance">暂无有效余额</p>}
+      {!metric && <p className="limit-issue-guidance">{channelEmptyAmountText(state)}</p>}
       {(updated || state.stale) && (
         <p className="channel-updated">
           {updated && <time dateTime={state.lastSuccessAt!}>{updated}</time>}

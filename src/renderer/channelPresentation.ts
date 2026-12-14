@@ -1,7 +1,8 @@
 import type {
-  ChannelCurrency, ChannelDefinition, ChannelErrorCode, ChannelIssue, ChannelInstanceState,
-  ChannelsReport, QuotaMetric
+  AnyChannelDefinition, ChannelCatalogEntry, ChannelCurrency, ChannelDefinition, ChannelIssue,
+  ChannelInstanceState, ChannelsReport, LocalLedgerInstanceConfig, QuotaMetric
 } from '../shared/channelTypes'
+import { isLocalUsageLedgerDefinition } from '../shared/channelTypes'
 
 /**
  * SPEC 025 §2.5 — renderer-side projections for external channels.
@@ -12,6 +13,31 @@ import type {
  */
 
 export const channelCurrencySymbols: Record<ChannelCurrency, string> = { CNY: '¥', USD: '$' }
+
+/* --------------------------------------------------------------------------------------------
+ * SPEC 026 §3.3 — definition branches
+ *
+ * `ChannelDefinition` stays the remote (network) branch; the local no-network branch is tagged
+ * with `kind: 'local_usage_ledger'`. Nothing here parses a definition: the panels only read it.
+ * ------------------------------------------------------------------------------------------ */
+
+/** The local no-network branch of the shared definition union. */
+export type LocalLedgerChannelDefinition = Extract<AnyChannelDefinition, { kind: 'local_usage_ledger' }>
+
+export function isLocalChannelDefinition(
+  definition: AnyChannelDefinition
+): definition is LocalLedgerChannelDefinition {
+  return isLocalUsageLedgerDefinition(definition)
+}
+
+/**
+ * `ChannelMark` only reads `color` and `iconKey`, which every definition branch carries.
+ * This keeps the shared mark component out of the remote/local split.
+ */
+export function channelMarkDefinition(definition: AnyChannelDefinition): ChannelDefinition {
+  return { color: definition.color, iconKey: definition.iconKey } as ChannelDefinition
+}
+
 
 const integerCents = /^-?\d+$/
 
@@ -71,8 +97,10 @@ export interface ChannelAggregate {
   status: ChannelAggregateStatus
 }
 
-export function channelKind(definition: ChannelDefinition): 'wallet' | 'vouchers' {
-  return definition.mapping.kind === 'aliyun_cash_coupons' ? 'vouchers' : 'wallet'
+export function channelKind(definition: AnyChannelDefinition): 'wallet' | 'vouchers' {
+  return !isLocalChannelDefinition(definition) && definition.mapping.kind === 'aliyun_cash_coupons'
+    ? 'vouchers'
+    : 'wallet'
 }
 
 function matchingMetric(state: ChannelInstanceState, kind: 'wallet' | 'vouchers') {
@@ -138,7 +166,7 @@ export const channelAggregateScopeHint = '已配置实例合计'
 
 export interface ChannelGroup {
   channelId: string
-  definition: ChannelDefinition
+  definition: AnyChannelDefinition
   /** Enabled instances in display order; `hiddenChannels` never filters inside a group. */
   states: ChannelInstanceState[]
 }
@@ -183,6 +211,7 @@ export function pinnedChannelGroups(report: ChannelsReport | null): ChannelGroup
 export interface ChannelFilterItem {
   channelId: string
   label: string
+  /** Mark-only projection: the filter only ever draws the brand glyph. */
   definition: ChannelDefinition
 }
 
@@ -191,7 +220,7 @@ export function channelFilterItems(report: ChannelsReport | null): ChannelFilter
   return buildChannelGroups(report, state => state.enabled).map(group => ({
     channelId: group.channelId,
     label: group.definition.name,
-    definition: group.definition
+    definition: channelMarkDefinition(group.definition)
   }))
 }
 
@@ -200,12 +229,19 @@ export interface ChannelAccountRow {
   kind: 'wallet' | 'vouchers'
   /** False only when no metric has ever been read; an empty voucher list still has a reading. */
   hasReading: boolean
+  /** SPEC 026 §3.3 — a local ledger reading is computed on this machine, never read upstream. */
+  estimated: boolean
   walletLines: ChannelCurrencyTotal[]
   voucherTotalCents: string | null
   voucherCount: number
   /** `总余额 / 总面额` as a 0–100 number, or null without a positive nominal total. */
   voucherRatioPercent: number | null
   voucherEarliestExpiry: string | null
+}
+
+/** `estimated` only ever arrives on a host-computed local ledger reading. */
+export function channelMetricEstimated(metric: QuotaMetric | null | undefined): boolean {
+  return metric?.kind === 'wallet_balance' && metric.estimated === true
 }
 
 export function channelEarliestExpiry(metric: QuotaMetric | null): string | null {
@@ -232,7 +268,7 @@ export function channelVoucherRatio(metric: QuotaMetric | null): number | null {
   return Math.max(0, Math.min(100, percent))
 }
 
-export function channelAccountRow(state: ChannelInstanceState, definition: ChannelDefinition): ChannelAccountRow {
+export function channelAccountRow(state: ChannelInstanceState, definition: AnyChannelDefinition): ChannelAccountRow {
   const kind = channelKind(definition)
   const metric = matchingMetric(state, kind)
   if (!metric) {
@@ -240,6 +276,7 @@ export function channelAccountRow(state: ChannelInstanceState, definition: Chann
       state,
       kind,
       hasReading: false,
+      estimated: false,
       walletLines: [],
       voucherTotalCents: null,
       voucherCount: 0,
@@ -252,6 +289,7 @@ export function channelAccountRow(state: ChannelInstanceState, definition: Chann
       state,
       kind,
       hasReading: true,
+      estimated: channelMetricEstimated(metric),
       walletLines: walletCurrencyTotals(metric),
       voucherTotalCents: null,
       voucherCount: 0,
@@ -263,6 +301,7 @@ export function channelAccountRow(state: ChannelInstanceState, definition: Chann
     state,
     kind,
     hasReading: true,
+    estimated: false,
     walletLines: [],
     voucherTotalCents: metric.kind === 'expiring_vouchers' ? metric.totalBalanceCents : '0',
     voucherCount: metric.kind === 'expiring_vouchers' ? metric.items.length : 0,
@@ -301,15 +340,19 @@ export function channelUpdatedText(value: string | null | undefined, now = Date.
   return `更新于 ${date.getFullYear() === current.getFullYear() ? day : `${date.getFullYear()}-${day}`} ${time}`
 }
 
-const issueMessages: Record<ChannelErrorCode, string> = {
+const issueMessages: Record<string, string> = {
   auth_failed: '凭据验证失败，请检查或重新填写密钥。',
   permission_denied: '凭据没有读取余额的权限，请按说明配置最小权限。',
   rate_limited: '请求过于频繁，请稍后重试。',
   service_unavailable: '服务暂时不可用，请稍后重试。',
+  channel_unavailable: '渠道规则暂不可用，账号信息已保留。',
+  channel_revoked: '该渠道已停用，账号信息已保留',
   invalid_data: '返回的余额数据无法识别，请稍后重试。',
   network_error: '网络连接失败，请检查网络后重试。',
   decrypt_failed: '无法解密已保存的凭据，请重新填写密钥。',
   policy_denied: '请求被安全策略拦截。',
+  /** SPEC 026 §3.3 — a local ledger that cannot be computed is never shown as a balance. */
+  insufficient_usage: '用量不足，暂时无法估算',
   unknown: '读取失败，请稍后重试。'
 }
 
@@ -319,7 +362,14 @@ export function channelIssueMessage(issue: ChannelIssue | null | undefined): str
   if (issue.code === 'rate_limited' && issue.retryAfterSec !== undefined) {
     return `请求过于频繁，请约 ${Math.max(1, Math.round(issue.retryAfterSec))} 秒后重试。`
   }
-  return issueMessages[issue.code]
+  return issueMessages[issue.code] ?? issueMessages.unknown
+}
+
+/** The one empty-reading line; a local ledger says why nothing can be estimated. */
+export function channelEmptyAmountText(state: ChannelInstanceState): string {
+  return state.issue?.code === 'insufficient_usage'
+    ? '用量不足，暂时无法估算'
+    : '暂无有效余额'
 }
 
 export interface ChannelWalletDetail {
@@ -377,11 +427,11 @@ export function channelVoucherDetails(metric: QuotaMetric | null): ChannelVouche
 
 /** The main-panel amount for one account cell; `暂无有效余额` only when no reading exists. */
 export function channelRowAmountText(row: ChannelAccountRow): string {
-  if (!row.hasReading) return '暂无有效余额'
+  if (!row.hasReading) return channelEmptyAmountText(row.state)
   if (row.kind === 'wallet') {
     return row.walletLines.length > 0
       ? row.walletLines.map(line => formatChannelMoney(line.totalCents, line.currency)).join(' · ')
-      : '暂无有效余额'
+      : channelEmptyAmountText(row.state)
   }
   return formatChannelMoney(row.voucherTotalCents ?? '0', 'CNY')
 }
@@ -420,7 +470,7 @@ export function channelAccountName(state: ChannelInstanceState): ChannelAccountN
 
 /** SPEC 027 §1.1 — one enabled wallet account uses the focused balance layout. */
 export function isSingleWalletGroup(group: ChannelGroup): boolean {
-  return group.definition.mapping.kind === 'wallet_balance' && group.states.length === 1
+  return channelKind(group.definition) === 'wallet' && group.states.length === 1
 }
 
 /**
@@ -444,22 +494,23 @@ export function channelAccountLabel(state: ChannelInstanceState, definition: Cha
   return `${definition.name} · ${state.displayName}`
 }
 
-export function channelRowCaption(row: ChannelAccountRow, definition: ChannelDefinition): string {
+export function channelRowCaption(row: ChannelAccountRow, definition: AnyChannelDefinition): string {
   const parts = [row.state.source === 'env'
     ? `来自环境变量（${row.state.displayName}）`
     : row.state.displayName]
   if (row.kind === 'wallet') {
     parts.push(row.hasReading
       ? `${row.walletLines.map(line => formatChannelMoney(line.totalCents, line.currency)).join('，')}`
-      : '暂无有效余额')
+      : channelEmptyAmountText(row.state))
   } else if (row.hasReading) {
     parts.push(`可用券 ${formatChannelMoney(row.voucherTotalCents ?? '0', 'CNY')}`)
     const expires = channelLocalDate(row.voucherEarliestExpiry)
     if (expires) parts.push(`最早到期 ${expires}`)
     if (row.voucherCount === 0) parts.push('无可用券')
   } else {
-    parts.push('暂无有效余额')
+    parts.push(channelEmptyAmountText(row.state))
   }
+  if (row.estimated && row.hasReading) parts.push('估算余额')
   if (row.state.stale) parts.push('缓存数据')
   if (row.state.issue) parts.push(channelIssueMessage(row.state.issue))
   return `${definition.name}，${parts.join('，')}`
@@ -470,4 +521,205 @@ export function channelGroupCaption(group: ChannelGroup): string {
   return status === 'complete'
     ? group.definition.name
     : `${group.definition.name}，${channelAggregateStatusLabels[status]}`
+}
+
+/* --------------------------------------------------------------------------------------------
+ * SPEC 026 §4 — the 管理渠道 surface: catalog, installed records and the registry status.
+ *
+ * All copy lives here so the panel only arranges it. Nothing in this section invents a state:
+ * an absent field is rendered as absent, never as an optimistic default.
+ * ------------------------------------------------------------------------------------------ */
+
+/** The registry section of the report; `null` only while an older preload is in use. */
+export type ChannelRegistryInfo = ChannelsReport['registry']
+
+export type ChannelSourceKind = 'bundled' | 'registry' | 'local'
+
+const channelSourceLabels: Record<ChannelSourceKind, string> = {
+  bundled: '随应用提供',
+  registry: '规则库',
+  local: '本地导入'
+}
+
+/** `随应用提供` / `规则库` / `本地导入`; an unknown source stays blank rather than guessing. */
+export function channelSourceLabel(source: string): string {
+  return (channelSourceLabels as Record<string, string>)[source] ?? ''
+}
+
+/** `尚未检查` or `上次检查：今天 14:30` / `上次检查：12-13 14:30`. */
+export function channelCheckText(lastCheckedAt: string | null | undefined, now = Date.now()): string {
+  const date = localParts(lastCheckedAt)
+  if (!date) return '尚未检查'
+  const current = new Date(now)
+  const time = `${pad(date.getHours())}:${pad(date.getMinutes())}`
+  const sameDay = date.getFullYear() === current.getFullYear() &&
+    date.getMonth() === current.getMonth() && date.getDate() === current.getDate()
+  const day = `${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+  const stamp = date.getFullYear() === current.getFullYear() ? day : `${date.getFullYear()}-${day}`
+  return `上次检查：${sameDay ? '今天' : stamp} ${time}`
+}
+
+/** The result line of one manual check; `null` while idle or still checking. */
+export function registryResultText(registry: ChannelRegistryInfo | null | undefined): string | null {
+  switch (registry?.status) {
+    case 'ok':
+      return (registry.updatedCount ?? 0) > 0 ? `已更新 ${registry.updatedCount} 个渠道` : '已是最新'
+    case 'partial':
+      return '部分渠道未更新，已保留原版本'
+    case 'error':
+      return '暂时无法检查更新，仍可使用已安装的渠道'
+    default:
+      return null
+  }
+}
+
+/** A catalog row that cannot be installed says why; an installable one adds nothing. */
+export function catalogStatusText(entry: { status?: string } | null | undefined): string | null {
+  if (entry?.status === 'incompatible') return '当前版本不支持该渠道'
+  if (entry?.status === 'revoked') return '该渠道已停用'
+  return null
+}
+
+/** An installed row whose rule is revoked or missing keeps its accounts and says so. */
+export function installedStatusText(record: { status?: string } | null | undefined): string | null {
+  if (record?.status === 'revoked') return '该渠道已停用，账号信息已保留'
+  if (record?.status === 'unavailable') return '规则文件暂时不可用，已保留原账号'
+  return null
+}
+
+export interface ChannelPermissionSummary {
+  url: string
+  method: string
+  authType: string
+  credentialKeys: string[]
+}
+
+/** The permission fields are read structurally: local copy never needs their exact schema. */
+type PermissionView = {
+  url?: unknown
+  method?: unknown
+  authType?: unknown
+  credentialKey?: unknown
+  credentialKeys?: unknown
+}
+
+function permissionCredentialKeys(value: PermissionView): string[] {
+  if (Array.isArray(value.credentialKeys)) {
+    return value.credentialKeys.filter((key): key is string => typeof key === 'string')
+  }
+  return typeof value.credentialKey === 'string' ? [value.credentialKey] : []
+}
+
+/**
+ * The permission summary of the install dialog: the exact request address and the credential
+ * fields. The catalog row's own `permissions` is authoritative; a known definition is only a
+ * fallback for bundled entries.
+ */
+export function channelPermissionSummary(
+  entry: Pick<ChannelCatalogEntry, 'permissions' | 'grant'> | null | undefined,
+  definition?: AnyChannelDefinition | null
+): ChannelPermissionSummary | null {
+  const permissions = entry?.permissions as PermissionView | undefined
+  if (permissions && typeof permissions.url === 'string') {
+    return {
+      url: permissions.url,
+      method: typeof permissions.method === 'string' ? permissions.method : 'GET',
+      authType: typeof permissions.authType === 'string' ? permissions.authType : 'bearer',
+      credentialKeys: permissionCredentialKeys(permissions)
+    }
+  }
+  if (entry?.grant) {
+    return {
+      url: entry.grant.url,
+      method: entry.grant.method,
+      authType: entry.grant.authType,
+      credentialKeys: [entry.grant.credentialKey]
+    }
+  }
+  if (definition && !isLocalChannelDefinition(definition)) {
+    const request = definition.requests[0]
+    const credentialKeys = definition.auth.type === 'bearer'
+      ? [definition.auth.credentialKey]
+      : [definition.auth.accessKeyIdKey]
+    if (request) {
+      return { url: request.url, method: request.method, authType: definition.auth.type, credentialKeys }
+    }
+  }
+  return null
+}
+
+/** `registry_entry_changed` means the dialog content moved on: refresh it and ask again. */
+export function isRegistryEntryChanged(error: unknown): boolean {
+  return error instanceof Error && error.message.includes('registry_entry_changed')
+}
+
+/** SPEC 026 §4 — the two uninstall guards have their own, actionable copy. */
+export function uninstallErrorText(error: unknown): string {
+  const message = error instanceof Error ? error.message : ''
+  if (message.includes('has_manual_instances')) return '请先删除该渠道下的账号。'
+  if (message.includes('has_env_instance')) return '检测到环境变量账号，请先移除对应环境变量并重启应用。'
+  return '卸载失败，请稍后重试。'
+}
+
+/* --------------------------------------------------------------------------------------------
+ * SPEC 026 §3.3 — local ledger instance form values (integer cents in, integer cents out)
+ * ------------------------------------------------------------------------------------------ */
+
+export type ChannelLedgerConfig = LocalLedgerInstanceConfig
+
+/** The stored non-secret ledger config of a local instance, or `null` for a network account. */
+export function channelLedgerConfig(state: ChannelInstanceState | null | undefined): ChannelLedgerConfig | null {
+  const config = state?.ledgerConfig
+  if (!config) return null
+  return { startedAt: config.startedAt, initialBalanceCents: config.initialBalanceCents }
+}
+
+/** `10000` → `100.00` for the balance input; anything else is left blank. */
+export function ledgerBalanceInput(cents: string | null | undefined): string {
+  const value = toCents(cents)
+  if (value === null || value < 0n) return ''
+  return `${value / 100n}.${(value % 100n).toString().padStart(2, '0')}`
+}
+
+/** `100.00` → `10000` cents without a float; `null` for a malformed or negative amount. */
+export function ledgerBalanceCents(value: string): string | null {
+  const match = /^\s*(\d{1,12})(?:\.(\d{0,2}))?\s*$/.exec(value)
+  if (!match) return null
+  const fraction = (match[2] ?? '').padEnd(2, '0')
+  return (BigInt(match[1]) * 100n + BigInt(fraction || '0')).toString()
+}
+
+/** ISO → the local `YYYY-MM-DDTHH:mm` a `datetime-local` input expects. */
+export function ledgerDateTimeInput(value: string | null | undefined): string {
+  const date = localParts(value)
+  if (!date) return ''
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}` +
+    `T${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+/** `datetime-local` value → ISO; `null` when the field is empty or not a real time. */
+export function ledgerStartedAtIso(value: string): string | null {
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value)) return null
+  const at = Date.parse(value)
+  return Number.isFinite(at) ? new Date(at).toISOString() : null
+}
+
+/* --------------------------------------------------------------------------------------------
+ * SPEC 026 §3.2 — a guide link outside the host allowlist is plain text, never a button.
+ * This mirrors `src/main/accounts/externalUrl.ts`; the bridge still decides what opens.
+ * ------------------------------------------------------------------------------------------ */
+
+const channelGuideHosts = new Set([
+  'accounts.google.com', 'antigravity.google', 'auth.openai.com', 'chatgpt.com', 'github.com',
+  'ram.console.aliyun.com'
+])
+
+export function channelGuideLinkOpenable(url: string): boolean {
+  try {
+    const parsed = new URL(url)
+    return parsed.protocol === 'https:' && !parsed.username && !parsed.password &&
+      channelGuideHosts.has(parsed.hostname)
+  } catch {
+    return false
+  }
 }

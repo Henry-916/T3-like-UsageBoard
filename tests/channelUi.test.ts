@@ -12,8 +12,8 @@ import { ChannelDetails, LimitsView } from '../src/renderer/components/LimitsVie
 import { TopBar } from '../src/renderer/components/TopBar'
 import { TrayPanel } from '../src/renderer/components/TrayPanel'
 import {
-  channelAccountName, channelIssueMessage, channelLocalDate, channelUpdatedText,
-  formatChannelMoney, trayChannelNameTooltip
+  channelAccountName, channelCheckText, channelIssueMessage, channelLocalDate, channelUpdatedText,
+  formatChannelMoney, ledgerBalanceCents, ledgerBalanceInput, ledgerStartedAtIso, trayChannelNameTooltip
 } from '../src/renderer/channelPresentation'
 
 /**
@@ -31,6 +31,8 @@ const hookState = vi.hoisted(() => ({
   channels: null as ChannelsReport | null,
   // Models the preload: `false` is a preload that exposes no channel API at all.
   channelsAvailable: true,
+  // SPEC 026 — the registry bridge; `null` models an older preload without it.
+  registry: null as any,
   channelRefresh: vi.fn(async () => {}),
   channelSaveHidden: vi.fn(async () => {}),
   limits: null as any,
@@ -70,8 +72,10 @@ vi.mock('../src/renderer/hooks/useChannelsData', () => ({
   useChannelsData: () => ({
     report: hookState.channels,
     available: hookState.channelsAvailable,
+    registry: hookState.registry,
     refresh: hookState.channelRefresh,
-    saveHidden: hookState.channelSaveHidden
+    saveHidden: hookState.channelSaveHidden,
+    reload: vi.fn(async () => hookState.channels)
   })
 }))
 
@@ -256,11 +260,135 @@ function report(overrides: Partial<ChannelsReport> = {}): ChannelsReport {
     hiddenChannels: [],
     checkedAt: '2026-12-14T04:00:00.000Z',
     refreshing: false,
+    catalog: [],
+    installed: [],
+    registry: {
+      lastCheckedAt: null, lastSuccessAt: null, status: 'idle',
+      updatedCount: 0, lastError: null, failureCount: 0
+    },
     ...overrides
   }
 }
 
 const emptyLimits: LimitsReport = { accounts: [], issues: [], checkedAt: null, refreshing: false }
+
+/* ------------------------------------------------------------------------------------------
+ * SPEC 026 §4 fixtures — a local estimate channel, a registry catalog and the bridge double.
+ * ---------------------------------------------------------------------------------------- */
+
+/** Runtime shape of `LocalUsageLedgerDefinition`; the fixture types it as the shared union. */
+const localChannel = {
+  schemaVersion: 1,
+  kind: 'local_usage_ledger',
+  id: 'local-opencsg',
+  version: '1.0.0',
+  name: 'OpenCSG 本地估算',
+  color: '#3ba55c',
+  iconKey: 'generic',
+  refreshIntervalSec: 300,
+  currency: 'CNY',
+  ledger: {
+    sourceProvider: 'opencode',
+    modelPrefix: 'opencsg/',
+    rates: { 'deepseek-v3': { inputPerMillion: '1.0000', outputPerMillion: '2.0000' } }
+  }
+} as unknown as ChannelDefinition
+
+const localInstance = 'ch-33333333-3333-4333-8333-333333333333'
+
+function localState(overrides: Partial<ChannelInstanceState> = {}): ChannelInstanceState {
+  return {
+    instanceId: localInstance,
+    channelId: 'local-opencsg',
+    displayName: '本地主账号',
+    enabled: true,
+    pinToTray: false,
+    metric: { kind: 'wallet_balance', balances: [{ currency: 'CNY', totalCents: '8766' }], estimated: true } as QuotaMetric,
+    lastSuccessAt: '2026-12-14T04:00:00.000Z',
+    lastAttemptAt: '2026-12-14T04:00:00.000Z',
+    stale: false,
+    refreshing: false,
+    issue: null,
+    ledgerConfig: { startedAt: '2026-12-01T02:00:00.000Z', initialBalanceCents: '10000' },
+    ...overrides
+  } as ChannelInstanceState
+}
+
+function localReport(overrides: Partial<ChannelsReport> = {}): ChannelsReport {
+  return report({
+    definitions: [localChannel],
+    installedChannelIds: ['local-opencsg'],
+    states: [],
+    ...overrides
+  })
+}
+
+const walletDemoGrant = {
+  channelId: 'wallet-demo',
+  url: 'https://wallet.example.com/balance',
+  method: 'GET' as const,
+  authType: 'bearer' as const,
+  credentialKey: 'apiKey',
+  mappingKind: 'wallet_balance' as const
+}
+
+function manageReport(overrides: Partial<ChannelsReport> = {}): ChannelsReport {
+  return report({
+    definitions: [deepseek, aliyun],
+    installedChannelIds: ['deepseek', 'aliyun-coupons'],
+    states: [walletState()],
+    catalog: [
+      {
+        id: 'deepseek', name: 'DeepSeek', version: '1.0.0', schemaVersion: 1, minAppVersion: '0.8.0',
+        size: 1024, source: 'bundled', status: 'available',
+        sha256: 'a'.repeat(64), grantFingerprint: null
+      },
+      {
+        id: 'aliyun-coupons', name: '阿里云代金券', version: '1.0.0', schemaVersion: 1, minAppVersion: '0.8.0',
+        size: 1024, source: 'bundled', status: 'available',
+        sha256: 'b'.repeat(64), grantFingerprint: null
+      },
+      {
+        id: 'wallet-demo', name: '示例钱包', version: '1.2.0', schemaVersion: 1, minAppVersion: '0.8.0',
+        size: 2048, source: 'registry', status: 'available',
+        sha256: 'c'.repeat(64), grantFingerprint: 'f'.repeat(64), grant: walletDemoGrant
+      },
+      {
+        id: 'broken-one', name: '不兼容渠道', version: '2.0.0', schemaVersion: 1, minAppVersion: '9.0.0',
+        size: 1024, source: 'registry', status: 'incompatible',
+        sha256: 'd'.repeat(64), grantFingerprint: null
+      }
+    ],
+    installed: [
+      {
+        id: 'deepseek', name: 'DeepSeek', version: '1.0.0', source: 'bundled',
+        sha256: 'a'.repeat(64), grantFingerprint: null, status: 'active'
+      },
+      {
+        id: 'aliyun-coupons', name: '阿里云代金券', version: '1.0.0', source: 'bundled',
+        sha256: 'b'.repeat(64), grantFingerprint: null, status: 'active'
+      }
+    ],
+    registry: {
+      lastCheckedAt: '2026-12-14T06:30:00.000Z', lastSuccessAt: null, status: 'idle',
+      updatedCount: 0, lastError: null, failureCount: 0
+    },
+    ...overrides
+  })
+}
+
+/** The one bridge double the panel sees when the preload carries the registry API. */
+function registryActions() {
+  const current = () => hookState.channels
+  return {
+    checkUpdates: vi.fn(async () => current()),
+    install: vi.fn(async () => current()),
+    uninstall: vi.fn(async () => current()),
+    previewImport: vi.fn(async () => null as unknown),
+    confirmImport: vi.fn(async () => current()),
+    reload: vi.fn(async () => current())
+  }
+}
 
 function renderLimits(channels: ChannelsReport | null, hiddenChannels: readonly string[] = []) {
   beginRender()
@@ -989,6 +1117,368 @@ describe('settings external channels page', () => {
   })
 })
 
+describe('local ledger and registry copy (SPEC 026)', () => {
+  it('parses and formats the local ledger balance without a float', () => {
+    expect(ledgerBalanceCents('100.00')).toBe('10000')
+    expect(ledgerBalanceCents('0.5')).toBe('50')
+    expect(ledgerBalanceCents('12.345')).toBeNull()
+    expect(ledgerBalanceCents('-1')).toBeNull()
+    expect(ledgerBalanceCents('abc')).toBeNull()
+    expect(ledgerBalanceInput('8766')).toBe('87.66')
+    expect(ledgerBalanceInput(null)).toBe('')
+    expect(ledgerStartedAtIso('')).toBeNull()
+    expect(ledgerStartedAtIso('2026-12-01T10:00')).toBe(new Date('2026-12-01T10:00').toISOString())
+  })
+
+  it('writes 尚未检查 or 上次检查 with the local clock and date', () => {
+    const at = '2026-12-14T06:30:00.000Z'
+    const date = new Date(at)
+    const clock = `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+    expect(channelCheckText(at, Date.parse(at))).toBe(`上次检查：今天 ${clock}`)
+    expect(channelCheckText(null)).toBe('尚未检查')
+    expect(channelCheckText('not-a-date')).toBe('尚未检查')
+  })
+})
+
+describe('rule-library management view (SPEC 026 §4)', () => {
+  beforeEach(() => {
+    hookState.channels = manageReport()
+  })
+
+  function openManage() {
+    const open = buttonByLabel(renderPanel(), '管理渠道')!
+    open.props.onClick()
+    return renderPanel()
+  }
+
+  it('lists installed rows first with source labels, reasons and the last check time', () => {
+    const nodes = openManage()
+    const rows = byClass(nodes, 'channel-catalog-row')
+    const names = rows.map((row) =>
+      textOf(byClass(elements(row.props.children), 'channel-catalog-name')[0].props.children))
+    expect(names).toEqual(['DeepSeek', '阿里云代金券', '示例钱包', '不兼容渠道'])
+    expect(rows.filter((row) => row.props['data-installed'] === 'true')).toHaveLength(2)
+    const sources = byClass(nodes, 'channel-catalog-source').map((node) => textOf(node.props.children))
+    expect(sources).toEqual(['随应用提供', '随应用提供', '规则库', '规则库'])
+    expect(textOf(byClass(nodes, 'channels-manage-status')[0].props.children)).toContain('上次检查')
+    expect(textOf(nodes)).toContain('当前版本不支持该渠道')
+    // Installed rows offer 卸载; only the available catalog entry offers 安装.
+    expect(nodes.filter((node) => node.type === 'button' && textOf(node.props.children).trim() === '卸载')).toHaveLength(2)
+    expect(nodes.filter((node) => node.type === 'button' && textOf(node.props.children).trim() === '安装')).toHaveLength(1)
+    // No unrelated explanatory labels are added to the catalog rows.
+    expect(textOf(nodes)).not.toContain('可用')
+  })
+
+  it('reports 尚未检查 before the first check and the result of a manual check', async () => {
+    hookState.channels = manageReport({
+      registry: {
+        lastCheckedAt: null, lastSuccessAt: null, status: 'idle',
+        updatedCount: 0, lastError: null, failureCount: 0
+      }
+    })
+    const nodes = openManage()
+    expect(textOf(byClass(nodes, 'channels-manage-status')[0].props.children)).toBe('尚未检查')
+
+    hookState.registry.checkUpdates.mockResolvedValueOnce(manageReport({
+      registry: {
+        lastCheckedAt: '2026-12-14T07:00:00.000Z', lastSuccessAt: '2026-12-14T07:00:00.000Z',
+        status: 'ok', updatedCount: 2, lastError: null, failureCount: 0
+      }
+    }))
+    buttonByLabel(renderPanel(), '检查更新')!.props.onClick()
+    await flush()
+    expect(hookState.registry.checkUpdates).toHaveBeenCalledTimes(1)
+    expect(textOf(renderPanel())).toContain('已更新 2 个渠道')
+
+    hookState.registry.checkUpdates.mockResolvedValueOnce(null)
+    buttonByLabel(renderPanel(), '检查更新')!.props.onClick()
+    await flush()
+    expect(textOf(renderPanel())).toContain('暂时无法检查更新，仍可使用已安装的渠道')
+  })
+
+  it('shows the exact request and credential in the install dialog and re-asks on registry_entry_changed', async () => {
+    buttonByLabel(renderPanel(), '管理渠道')!.props.onClick()
+    buttonByLabel(renderPanel(), '安装')!.props.onClick()
+    const dialog = renderPanel().find((node) => node.props?.role === 'dialog')!
+    const dialogText = textOf(dialog.props.children)
+    expect(dialogText).toContain('示例钱包')
+    expect(dialogText).toContain('v1.2.0')
+    expect(dialogText).toContain('https://wallet.example.com/balance')
+    expect(dialogText).toContain('apiKey')
+
+    hookState.registry.install.mockRejectedValueOnce(new Error('channels: registry_entry_changed'))
+    hookState.registry.reload.mockImplementationOnce(async () => {
+      const moved = manageReport({
+        catalog: manageReport().catalog.map((entry) => entry.id === 'wallet-demo'
+          ? { ...entry, version: '1.3.0', sha256: '9'.repeat(64) }
+          : entry)
+      })
+      hookState.channels = moved
+      return moved
+    })
+    buttonByLabel(renderPanel(), '确认安装')!.props.onClick()
+    await flush()
+    expect(hookState.registry.install).toHaveBeenCalledWith({
+      channelId: 'wallet-demo',
+      expectedSha256: 'c'.repeat(64),
+      expectedGrantFingerprint: 'f'.repeat(64)
+    })
+    expect(hookState.registry.reload).toHaveBeenCalledTimes(1)
+    const refreshed = renderPanel()
+    expect(textOf(refreshed)).toContain('渠道版本或权限已更新，请重新确认')
+    expect(textOf(refreshed.find((node) => node.props?.role === 'dialog')!.props.children)).toContain('v1.3.0')
+  })
+
+  function dialogOf(nodes: readonly ReactElement<any>[]) {
+    return nodes.find((node) => node.props?.role === 'dialog')!
+  }
+
+  it('submits the version and permission it showed even when the catalog updates behind the dialog', async () => {
+    buttonByLabel(renderPanel(), '管理渠道')!.props.onClick()
+    buttonByLabel(renderPanel(), '安装')!.props.onClick()
+    expect(textOf(dialogOf(renderPanel()).props.children)).toContain('v1.2.0')
+
+    // A background check accepts a newer directory while the dialog is open.
+    hookState.channels = manageReport({
+      catalog: manageReport().catalog.map((entry) => entry.id === 'wallet-demo'
+        ? {
+            ...entry,
+            version: '1.3.0',
+            sha256: '9'.repeat(64),
+            grantFingerprint: '8'.repeat(64),
+            grant: { ...walletDemoGrant, url: 'https://moved.example.com/balance' }
+          }
+        : entry)
+    })
+    const afterUpdate = renderPanel()
+    const dialogText = textOf(dialogOf(afterUpdate).props.children)
+    expect(dialogText).toContain('v1.2.0')
+    expect(dialogText).toContain('https://wallet.example.com/balance')
+    expect(dialogText).not.toContain('v1.3.0')
+    expect(dialogText).not.toContain('moved.example.com')
+
+    buttonByLabel(afterUpdate, '确认安装')!.props.onClick()
+    await flush()
+    expect(hookState.registry.install).toHaveBeenCalledExactlyOnceWith({
+      channelId: 'wallet-demo',
+      expectedSha256: 'c'.repeat(64),
+      expectedGrantFingerprint: 'f'.repeat(64)
+    })
+    expect(renderPanel().some((node) => node.props?.role === 'dialog')).toBe(false)
+  })
+
+  it('re-locks the refreshed row after registry_entry_changed and waits for a second click', async () => {
+    buttonByLabel(renderPanel(), '管理渠道')!.props.onClick()
+    buttonByLabel(renderPanel(), '安装')!.props.onClick()
+
+    const moved = manageReport({
+      catalog: manageReport().catalog.map((entry) => entry.id === 'wallet-demo'
+        ? { ...entry, version: '1.3.0', sha256: '9'.repeat(64), grantFingerprint: '8'.repeat(64) }
+        : entry)
+    })
+    hookState.registry.install.mockRejectedValueOnce(new Error('channels: registry_entry_changed'))
+    hookState.registry.reload.mockImplementationOnce(async () => {
+      hookState.channels = moved
+      return moved
+    })
+    buttonByLabel(renderPanel(), '确认安装')!.props.onClick()
+    await flush()
+    // The first click submitted only what it showed; nothing is installed silently.
+    expect(hookState.registry.install).toHaveBeenCalledTimes(1)
+    const refreshed = renderPanel()
+    expect(textOf(refreshed)).toContain('渠道版本或权限已更新，请重新确认')
+    expect(textOf(dialogOf(refreshed).props.children)).toContain('v1.3.0')
+
+    buttonByLabel(refreshed, '确认安装')!.props.onClick()
+    await flush()
+    expect(hookState.registry.install).toHaveBeenCalledTimes(2)
+    expect(hookState.registry.install).toHaveBeenLastCalledWith({
+      channelId: 'wallet-demo',
+      expectedSha256: '9'.repeat(64),
+      expectedGrantFingerprint: '8'.repeat(64)
+    })
+  })
+
+  it('never installs the old snapshot when the entry disappeared after registry_entry_changed', async () => {
+    buttonByLabel(renderPanel(), '管理渠道')!.props.onClick()
+    buttonByLabel(renderPanel(), '安装')!.props.onClick()
+
+    const withoutEntry = manageReport({
+      catalog: manageReport().catalog.filter((entry) => entry.id !== 'wallet-demo')
+    })
+    hookState.registry.install.mockRejectedValueOnce(new Error('channels: registry_entry_changed'))
+    hookState.registry.reload.mockImplementationOnce(async () => {
+      hookState.channels = withoutEntry
+      return withoutEntry
+    })
+    buttonByLabel(renderPanel(), '确认安装')!.props.onClick()
+    await flush()
+    expect(hookState.registry.install).toHaveBeenCalledTimes(1)
+    const nodes = renderPanel()
+    expect(nodes.some((node) => node.props?.role === 'dialog')).toBe(false)
+    expect(textOf(nodes)).toContain('该渠道已不在规则库中，无法安装。')
+    expect(buttonByLabel(nodes, '确认安装')).toBeUndefined()
+  })
+
+  it('keeps both uninstall guards actionable', async () => {
+    buttonByLabel(renderPanel(), '管理渠道')!.props.onClick()
+    hookState.registry.uninstall.mockRejectedValueOnce(new Error('channels: has_manual_instances'))
+    buttonByLabel(renderPanel(), '卸载')!.props.onClick()
+    await flush()
+    expect(hookState.registry.uninstall).toHaveBeenCalledWith({ channelId: 'deepseek' })
+    expect(textOf(renderPanel())).toContain('请先删除该渠道下的账号。')
+
+    hookState.registry.uninstall.mockRejectedValueOnce(new Error('channels: has_env_instance'))
+    buttonByLabel(renderPanel(), '卸载')!.props.onClick()
+    await flush()
+    expect(textOf(renderPanel())).toContain('检测到环境变量账号，请先移除对应环境变量并重启应用。')
+  })
+})
+
+describe('local rule import and estimate form (SPEC 026 §4)', () => {
+  const previewOf = (mode: string, version = '1.0.0', previousVersion?: string) => ({
+    token: `token-${mode}`,
+    sha256: 'e'.repeat(64),
+    definition: { ...localChannel, version },
+    mode,
+    ...(previousVersion ? { previousVersion } : {})
+  }) as any
+
+  function openManage() {
+    buttonByLabel(renderPanel(), '管理渠道')!.props.onClick()
+    return renderPanel()
+  }
+
+  function renderTrayPanel() {
+    beginRender()
+    return elements(TrayPanel())
+  }
+
+  it('walks the first install, the same-id upgrade and the already-installed notice', async () => {
+    hookState.channels = manageReport()
+    openManage()
+
+    hookState.registry.previewImport.mockResolvedValueOnce(previewOf('install'))
+    buttonByLabel(renderPanel(), '导入本地规则')!.props.onClick()
+    await flush()
+    const first = renderPanel().find((node) => node.props?.['aria-label'] === '本地规则导入')!
+    const firstText = textOf(first.props.children)
+    expect(firstText).toContain('OpenCSG 本地估算')
+    expect(firstText).toContain('版本 v1.0.0')
+    expect(firstText).toContain('仅读取本机 OpenCode 用量，不联网')
+    buttonByLabel(renderPanel(), '确认安装')!.props.onClick()
+    await flush()
+    expect(hookState.registry.confirmImport).toHaveBeenCalledWith({ token: 'token-install' })
+    expect(renderPanel().some((node) => node.props?.['aria-label'] === '本地规则导入')).toBe(false)
+
+    hookState.registry.previewImport.mockResolvedValueOnce(previewOf('upgrade', '1.1.0', '1.0.0'))
+    buttonByLabel(renderPanel(), '导入本地规则')!.props.onClick()
+    await flush()
+    const upgrade = renderPanel().find((node) => node.props?.['aria-label'] === '本地规则导入')!
+    const upgradeText = textOf(upgrade.props.children)
+    expect(upgradeText).toContain('1.0.0 → 1.1.0')
+    expect(upgradeText).toContain('将保留现有账号并按新价格表重新计算当前窗口余额')
+    expect(buttonByLabel(renderPanel(), '确认升级')).toBeTruthy()
+    buttonByLabel(renderPanel(), '取消')!.props.onClick()
+    expect(renderPanel().some((node) => node.props?.['aria-label'] === '本地规则导入')).toBe(false)
+
+    hookState.registry.previewImport.mockResolvedValueOnce(previewOf('already_installed', '1.0.0'))
+    buttonByLabel(renderPanel(), '导入本地规则')!.props.onClick()
+    await flush()
+    expect(textOf(renderPanel())).toContain('该版本已安装')
+    expect(buttonByLabel(renderPanel(), '关闭')).toBeTruthy()
+    expect(buttonByLabel(renderPanel(), '确认安装')).toBeUndefined()
+  })
+
+  it('saves a local estimate and disables the second account once one exists', async () => {
+    hookState.channels = localReport()
+    const saveChannelInstance = vi.fn(async () => {})
+    vi.stubGlobal('window', { usageApi: { saveChannelInstance } })
+
+    buttonByLabel(renderPanel(), '添加账号')!.props.onClick({ currentTarget: {} })
+    const form = renderPanel().find((node) => node.type === 'form')!
+    const formText = textOf(form.props.children)
+    expect(formText).toContain('起算时间')
+    expect(formText).toContain('起始余额（人民币）')
+    expect(formText).toContain('覆盖该模型前缀下的全部本机 OpenCode 用量')
+    expect(formText).not.toContain('保存并验证')
+
+    const input = (id: string) => renderPanel().find((node) =>
+      node.type === 'input' && String(node.props.id).endsWith(id))!
+    input('-display-name').props.onChange({ currentTarget: { value: '本地主账号' } })
+    input('-started-at').props.onChange({ currentTarget: { value: '2026-12-01T10:00' } })
+    input('-initial-balance').props.onChange({ currentTarget: { value: '100.00' } })
+    await renderPanel().find((node) => node.type === 'form')!.props.onSubmit({ preventDefault: () => {} })
+    await flush()
+    expect(saveChannelInstance).toHaveBeenCalledWith(expect.objectContaining({
+      channelId: 'local-opencsg',
+      displayName: '本地主账号',
+      credentials: {},
+      ledgerConfig: {
+        startedAt: new Date('2026-12-01T10:00').toISOString(),
+        initialBalanceCents: '10000'
+      }
+    }))
+
+    hookState.channels = localReport({ states: [localState()] })
+    const withAccount = renderPanel()
+    expect(byClass(withAccount, 'channels-add')[0].props.disabled).toBe(true)
+    expect(byClass(withAccount, 'channel-estimated').map((node) => textOf(node.props.children)))
+      .toEqual(['估算余额'])
+  })
+
+  it('marks the estimate and the insufficient local usage in the account view', () => {
+    const nodes = renderLimits(localReport({ states: [localState()] }))
+    const card = byClass(nodes, 'channel-wallet-card')[0]
+    expect(textOf(card.props.children)).toContain('估算余额')
+    expect(textOf(card.props.children)).toContain('¥87.66')
+    expect(card.props['data-estimated']).toBe('true')
+
+    const insufficient = renderLimits(localReport({
+      states: [localState({ metric: null, issue: { code: 'insufficient_usage' } as any })]
+    }))
+    expect(textOf(insufficient)).toContain('用量不足，暂时无法估算')
+    expect(textOf(insufficient)).not.toContain('暂无有效余额')
+  })
+
+  it('marks a pinned estimate in the tray without changing the row layout', () => {
+    hookState.limits = { report: emptyLimits, loading: false, refreshing: false, failed: false, refresh: vi.fn(async () => {}) }
+    hookState.channels = localReport({ states: [localState({ pinToTray: true })] })
+    const nodes = renderTrayPanel()
+    const row = byClass(nodes, 'tray-channel-row')[0]
+    expect(textOf(row.props.children)).toContain('¥87.66')
+    expect(row.props['aria-label']).toContain('估算余额')
+  })
+
+  it('renders a tutorial link outside the host allowlist as plain text and never opens it', () => {
+    const openExternalUrl = vi.fn(async () => {})
+    vi.stubGlobal('window', { usageApi: { openExternalUrl, copyText: vi.fn(async () => {}) }, setTimeout: () => 1, clearTimeout: () => {} })
+    const guided = {
+      ...deepseek,
+      setupGuide: {
+        title: '如何获取密钥？',
+        steps: ['第一步'],
+        links: [
+          { label: '外部教程', url: 'https://example.com/guide' },
+          { label: '允许的控制台', url: 'https://github.com/settings/tokens' }
+        ]
+      }
+    } as ChannelDefinition
+    hookState.channels = report({
+      definitions: [guided],
+      installedChannelIds: ['deepseek'],
+      states: [walletState()]
+    })
+    byClass(renderPanel(), 'channels-add')[0].props.onClick({ currentTarget: {} })
+    const adding = renderPanel()
+    expect(byClass(adding, 'channel-guide-link').map((node) => textOf(node.props.children).trim()))
+      .toEqual(['允许的控制台'])
+    expect(byClass(adding, 'channel-guide-url').map((node) => textOf(node.props.children)))
+      .toEqual(['https://example.com/guide'])
+    expect(openExternalUrl).not.toHaveBeenCalled()
+  })
+})
+
 describe('tray external channels', () => {
   beforeEach(() => {
     hookState.limits = { report: emptyLimits, loading: false, refreshing: false, failed: false, refresh: vi.fn(async () => {}) }
@@ -1078,6 +1568,7 @@ beforeEach(() => {
   hookState.cursor = 0
   hookState.channels = null
   hookState.channelsAvailable = true
+  hookState.registry = registryActions()
   hookState.limits = null
   hookState.channelRefresh.mockClear()
   hookState.channelSaveHidden.mockClear()
