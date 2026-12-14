@@ -8,6 +8,8 @@ import { pricingSettingsSchema, providerSchema, uiPreferencesSchema, usageRefres
 import type { AppPreferencesPatch, AppPreferencesSnapshot, PricePreset, UsageProviderKind, UsageSummary, UsageSummaryInput, UsageSummaryPanelOptions, UsageSummaryPanelResult } from '../shared/types'
 import { accountChangesSchema, addManualAccountSchema, startAccountLoginSchema } from '../shared/limitsTypes'
 import type { AccountsReport, ClaudeStatusLineStatus } from '../shared/limitsTypes'
+import { channelInstanceIdSchema, hiddenChannelsSchema, refreshChannelsInputSchema, saveChannelInputSchema, updateChannelInputSchema } from '../shared/channelTypes'
+import type { ChannelsReport, RefreshChannelsInput, SaveChannelInput, UpdateChannelInput } from '../shared/channelTypes'
 import { markWhatsNewSeen, readConfig, readWhatsNewStatus, updateConfig } from './configStore'
 import type { createAccountService } from './accounts/service'
 import type { createLimitsService } from './limits/service'
@@ -30,6 +32,19 @@ interface AppPreferencesIpc {
   getSnapshot(): Promise<AppPreferencesSnapshot>
   save(patch: AppPreferencesPatch): Promise<AppPreferencesSnapshot>
   refreshRate(): Promise<AppPreferencesSnapshot>
+}
+
+/**
+ * SPEC 025 §2.4 — the external channel service is injected structurally so the IPC layer never
+ * imports the engine, credentials store or host policy.
+ */
+export interface ChannelsIpc {
+  getReport(): ChannelsReport | Promise<ChannelsReport>
+  refresh(input?: RefreshChannelsInput): Promise<ChannelsReport>
+  saveInstance(input: SaveChannelInput): Promise<ChannelsReport>
+  updateInstance(input: UpdateChannelInput): Promise<ChannelsReport>
+  removeInstance(instanceId: string): Promise<ChannelsReport>
+  saveHidden(ids: string[]): Promise<ChannelsReport>
 }
 
 export interface ClaudeStatusLineIpc {
@@ -61,7 +76,8 @@ export function registerIpc(
   pickAccountDirectory?: () => Promise<string | null>,
   mainWindow?: MainWindowIpc,
   getSummaryPanel?: (input: UsageSummaryInput, options?: UsageSummaryPanelOptions) => Promise<UsageSummaryPanelResult>,
-  awaitUsageRefresh?: (refreshId: string) => Promise<void>
+  awaitUsageRefresh?: (refreshId: string) => Promise<void>,
+  channels?: ChannelsIpc
 ): void {
   function matches(event: IpcMainInvokeEvent, window: BrowserWindow | undefined): window is BrowserWindow {
     return !!window && !window.isDestroyed() && !window.webContents.isDestroyed() && event.sender === window.webContents
@@ -328,6 +344,46 @@ export function registerIpc(
   ipcMain.handle(usageChannels.refreshExchangeRate, async event => {
     ownWindow(event)
     return appPreferences.refreshRate()
+  })
+
+  function requireChannels(): ChannelsIpc {
+    if (!channels) throw new Error('外部渠道不可用。')
+    return channels
+  }
+  // Read/refresh may come from the tray; every write is main-window only (SPEC 025 §2.4).
+  ipcMain.handle(usageChannels.getChannelsReport, event => {
+    mainOrTray(event)
+    return requireChannels().getReport()
+  })
+  ipcMain.handle(usageChannels.refreshChannels, (event, input: unknown) => {
+    mainOrTray(event)
+    const parsed = refreshChannelsInputSchema.optional().safeParse(input)
+    if (!parsed.success) throw new Error('外部渠道刷新参数无效。')
+    return requireChannels().refresh(parsed.data)
+  })
+  ipcMain.handle(usageChannels.saveChannelInstance, (event, input: unknown) => {
+    ownWindow(event)
+    const parsed = saveChannelInputSchema.safeParse(input)
+    if (!parsed.success) throw new Error('外部渠道配置无效。')
+    return requireChannels().saveInstance(parsed.data)
+  })
+  ipcMain.handle(usageChannels.updateChannelInstance, (event, input: unknown) => {
+    ownWindow(event)
+    const parsed = updateChannelInputSchema.safeParse(input)
+    if (!parsed.success) throw new Error('外部渠道更新参数无效。')
+    return requireChannels().updateInstance(parsed.data)
+  })
+  ipcMain.handle(usageChannels.removeChannelInstance, (event, instanceId: unknown) => {
+    ownWindow(event)
+    const parsed = channelInstanceIdSchema.safeParse(instanceId)
+    if (!parsed.success) throw new Error('外部渠道实例无效。')
+    return requireChannels().removeInstance(parsed.data)
+  })
+  ipcMain.handle(usageChannels.saveHiddenChannels, (event, ids: unknown) => {
+    ownWindow(event)
+    const parsed = hiddenChannelsSchema.safeParse(ids)
+    if (!parsed.success) throw new Error('外部渠道筛选无效。')
+    return requireChannels().saveHidden(parsed.data)
   })
   ipcMain.handle(usageChannels.whatsNew, event => {
     ownWindow(event)

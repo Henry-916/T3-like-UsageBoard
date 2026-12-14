@@ -2,6 +2,7 @@ import type { AppPreferencesPatch, AppPreferencesSnapshot, PricePreset, PricingS
 import type { AccountChanges, AccountLoginState, AccountsReport, AddManualAccount, ClaudeStatusLineStatus, ConsumeResetCreditResult, LimitsRefreshOptions, LimitsReport, StartAccountLoginInput } from './limitsTypes'
 import type { UpdateState } from './updateTypes'
 import type { AutomationSettings, AutomationSnapshot } from './automationTypes'
+import type { ChannelsReport, RefreshChannelsInput, SaveChannelInput, UpdateChannelInput } from './channelTypes'
 
 export const usageChannels = {
   minimize: 'usage:window-minimize',
@@ -65,7 +66,15 @@ export const usageChannels = {
   clearAutomationHistory: 'automation:clearHistory',
   dismissCreditReminder: 'usage:dismiss-credit-reminder',
   reminderResize: 'usage:reminder-resize',
-  automationUpdated: 'usage:automation-updated'
+  automationUpdated: 'usage:automation-updated',
+  // SPEC 025 §2.4 — external channels (spec-literal names, beyond the legacy `usage:` prefix).
+  getChannelsReport: 'channels:get-report',
+  refreshChannels: 'channels:refresh',
+  saveChannelInstance: 'channels:save-instance',
+  updateChannelInstance: 'channels:update-instance',
+  removeChannelInstance: 'channels:remove-instance',
+  saveHiddenChannels: 'channels:save-hidden',
+  channelsUpdated: 'channels:updated'
 } as const
 
 export interface UsageApi {
@@ -132,4 +141,11 @@ export interface UsageApi {
   dismissCreditReminder(): Promise<void>
   reminderResize(height: number): Promise<void>
   onAutomationUpdated(listener: (snapshot: AutomationSnapshot) => void): () => void
+  getChannelsReport(): Promise<ChannelsReport>
+  refreshChannels(input?: RefreshChannelsInput): Promise<ChannelsReport>
+  saveChannelInstance(input: SaveChannelInput): Promise<ChannelsReport>
+  updateChannelInstance(input: UpdateChannelInput): Promise<ChannelsReport>
+  removeChannelInstance(instanceId: string): Promise<ChannelsReport>
+  saveHiddenChannels(ids: string[]): Promise<ChannelsReport>
+  onChannelsUpdated(listener: (report: ChannelsReport) => void): () => void
 }

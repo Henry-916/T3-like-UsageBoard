@@ -5,6 +5,7 @@ import type { AccountLoginState, AccountsReport, ClaudeStatusLineStatus, LimitsR
 import type { UpdateState } from '../shared/updateTypes'
 import type { UiPreferences, AppPreferencesPatch, AppPreferencesSnapshot } from '../shared/types'
 import type { AutomationSnapshot } from '../shared/automationTypes'
+import type { ChannelsReport, RefreshChannelsInput, SaveChannelInput, UpdateChannelInput } from '../shared/channelTypes'
 
 const usageApi: UsageApi = {
   minimize: () => ipcRenderer.invoke(usageChannels.minimize),
@@ -116,6 +117,17 @@ const usageApi: UsageApi = {
     const handler = () => listener()
     ipcRenderer.on(usageChannels.refreshRequested, handler)
     return () => ipcRenderer.removeListener(usageChannels.refreshRequested, handler)
+  },
+  getChannelsReport: () => ipcRenderer.invoke(usageChannels.getChannelsReport),
+  refreshChannels: (input?: RefreshChannelsInput) => ipcRenderer.invoke(usageChannels.refreshChannels, input),
+  saveChannelInstance: (input: SaveChannelInput) => ipcRenderer.invoke(usageChannels.saveChannelInstance, input),
+  updateChannelInstance: (input: UpdateChannelInput) => ipcRenderer.invoke(usageChannels.updateChannelInstance, input),
+  removeChannelInstance: (instanceId: string) => ipcRenderer.invoke(usageChannels.removeChannelInstance, instanceId),
+  saveHiddenChannels: (ids: string[]) => ipcRenderer.invoke(usageChannels.saveHiddenChannels, ids),
+  onChannelsUpdated(listener) {
+    const handler = (_event: unknown, report: ChannelsReport) => listener(report)
+    ipcRenderer.on(usageChannels.channelsUpdated, handler)
+    return () => ipcRenderer.removeListener(usageChannels.channelsUpdated, handler)
   }
 }
 

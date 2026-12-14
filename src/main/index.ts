@@ -1,7 +1,7 @@
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { mkdirSync } from 'node:fs'
-import { app, dialog, Notification, safeStorage, shell } from 'electron'
+import { app, dialog, net, Notification, safeStorage, shell } from 'electron'
 import type { Tray } from 'electron'
 import trayIconPath from '../../resources/tray-icon.ico?asset'
 import { usageChannels } from '../shared/ipc'
@@ -33,6 +33,9 @@ import { resolveStartToTray } from './startup'
 import { createAutomationService } from './automation/service'
 import { createWakeupExecutor } from './automation/wakeup'
 import { createCreditReminderWindow } from './creditReminderWindow'
+import { createChannelsService } from './channels/service'
+import type { ChannelsIpc } from './ipc'
+import type { ChannelsReport } from '../shared/channelTypes'
 import type { AutomationSettings, AutomationSnapshot } from '../shared/automationTypes'
 import type { AccountsReport } from '../shared/limitsTypes'
 
@@ -134,6 +137,37 @@ if (!app.requestSingleInstanceLock()) {
       return safeStorage.encryptStringAsync(text)
     }
     const decrypt = async (bytes: Buffer) => (await safeStorage.decryptStringAsync(bytes)).result
+    // SPEC 025 §2.4: external channel requests ride Chromium's network stack; only the sanitized
+    // report ever leaves the service, and it is broadcast to the main window and the tray.
+    const channelsFetch = (input: RequestInfo | URL, init?: RequestInit) =>
+      net.fetch(
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+        init
+      ) as unknown as Promise<Response>
+    const channels = createChannelsService({
+      userData,
+      fetch: channelsFetch,
+      encrypt,
+      decrypt,
+      onUpdated(report: ChannelsReport) {
+        if (quitting) return
+        sendToPanel(usageChannels.channelsUpdated, report)
+        trayPanel.send(usageChannels.channelsUpdated, report)
+      }
+    })
+    const channelsStarted = channels.start().catch(() => {
+      console.error('T3-like UsageBoard: failed to initialize external channels.')
+    })
+    // The first get-report waits for the on-disk config/cache load so a cold window never sees
+    // an empty report just because IPC won the race against start().
+    const channelsIpc: ChannelsIpc = {
+      getReport: async () => { await channelsStarted; return channels.getReport() },
+      refresh: input => channels.refresh(input),
+      saveInstance: input => channels.saveInstance(input),
+      updateInstance: input => channels.updateInstance(input),
+      removeInstance: id => channels.removeInstance(id),
+      saveHidden: ids => channels.saveHidden(ids)
+    }
     const tokenCache = createAntigravityTokenCache({ userData, encrypt, decrypt })
     const claudeStatusLine = createClaudeStatusLineService({ userData })
     void claudeStatusLine.ensureBridge().catch(() => undefined)
@@ -337,6 +371,7 @@ if (!app.requestSingleInstanceLock()) {
       usage.stop()
       clearInterval(exchangeRefreshTimer)
       limits.stop()
+      channels.stop()
       stopWakeups.abort()
       trayPanel.destroy()
       creditReminder.destroy()
@@ -405,7 +440,7 @@ if (!app.requestSingleInstanceLock()) {
           return status
         }
       }, async () => (await pickDirectory('选择 Claude Code 配置目录')) ?? null, mainPanel,
-      usage.getSummaryPanel, usage.awaitUsageRefresh)
+      usage.getSummaryPanel, usage.awaitUsageRefresh, channelsIpc)
     let unwatchSnapshots: (() => void) | undefined
     app.on('will-quit', () => unwatchSnapshots?.())
     tray = createTray(trayIconPath, {
