@@ -39,8 +39,19 @@ export type ChannelIssue = z.infer<typeof channelIssueSchema>
 export const channelIconKeySchema = z.enum(['deepseek', 'aliyun', 'generic'])
 export type ChannelIconKey = z.infer<typeof channelIconKeySchema>
 
-/** `^ch-[a-f0-9-]{36}$` — the instance directory name is derived from this id only. */
-export const channelInstanceIdSchema = z.string().regex(/^ch-[a-f0-9-]{36}$/)
+/** `^ch-[a-f0-9-]{36}$` — manual instance id; also the credential directory name. */
+export const manualChannelInstanceIdSchema = z.string().regex(/^ch-[a-f0-9-]{36}$/)
+
+/** `^env:[a-z0-9-]{1,64}$` — host-discovered environment variable instance id (never persisted to credentials). */
+export const envChannelInstanceIdSchema = z.string().regex(/^env:[a-z0-9-]{1,64}$/)
+
+export const channelInstanceIdSchema = z.union([
+  manualChannelInstanceIdSchema,
+  envChannelInstanceIdSchema
+])
+
+export const channelInstanceSourceSchema = z.enum(['manual', 'env'])
+export type ChannelInstanceSource = z.infer<typeof channelInstanceSourceSchema>
 
 export const channelDefinitionIdSchema = z.string().regex(/^[a-z0-9-]{1,64}$/)
 
@@ -289,6 +300,7 @@ export const channelInstanceStateSchema = z.strictObject({
   instanceId: channelInstanceIdSchema,
   channelId: channelDefinitionIdSchema,
   displayName: channelDisplayNameSchema,
+  source: channelInstanceSourceSchema.optional(),
   enabled: z.boolean(),
   pinToTray: z.boolean(),
   metric: quotaMetricSchema.nullable(),
@@ -305,13 +317,19 @@ export type ChannelInstanceState = z.infer<typeof channelInstanceStateSchema>
  * ------------------------------------------------------------------------------------------ */
 
 export const channelInstanceConfigSchema = z.strictObject({
-  id: channelInstanceIdSchema,
+  id: manualChannelInstanceIdSchema,
   channelId: channelDefinitionIdSchema,
   displayName: channelDisplayNameSchema,
   enabled: z.boolean(),
   pinToTray: z.boolean().default(false)
 })
 export type ChannelInstanceConfig = z.infer<typeof channelInstanceConfigSchema>
+
+export const channelEnvOverrideSchema = z.strictObject({
+  enabled: z.boolean(),
+  pinToTray: z.boolean().default(false)
+})
+export type ChannelEnvOverride = z.infer<typeof channelEnvOverrideSchema>
 
 export interface ChannelsReport {
   definitions: ChannelDefinition[]
@@ -350,7 +368,7 @@ const credentialMapSchema = z.unknown()
   .pipe(z.record(z.string(), z.string().max(8192)))
 
 export const saveChannelInputSchema = z.strictObject({
-  instanceId: channelInstanceIdSchema.optional(),
+  instanceId: manualChannelInstanceIdSchema.optional(),
   channelId: channelDefinitionIdSchema,
   displayName: channelDisplayNameSchema,
   /** Blank values keep the stored secret on edit; new instances require the definition's keys. */

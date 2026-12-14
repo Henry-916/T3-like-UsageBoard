@@ -531,6 +531,35 @@ describe('settings external channels page', () => {
     await flush()
     expect(onSectionChange).toHaveBeenCalledExactlyOnceWith('prices')
   })
+
+  it('hides edit and delete actions on host-discovered env instances while keeping switches', () => {
+    hookState.channels = report({
+      states: [
+        walletState({
+          instanceId: 'env:deepseek',
+          displayName: 'DEEPSEEK_API_KEY',
+          source: 'env'
+        }),
+        walletState({
+          instanceId: 'ch-11111111-1111-1111-1111-111111111111',
+          displayName: '手动主账号',
+          source: 'manual'
+        })
+      ]
+    })
+    beginRender()
+    const nodes = elements(ExternalChannelsPanel({}))
+    const rows = byClass(nodes, 'channel-row')
+    expect(rows).toHaveLength(2)
+    const envRow = elements(rows[0].props.children)
+    expect(textOf(envRow)).toContain('DEEPSEEK_API_KEY')
+    expect(byClass(envRow, 'channel-toggle')).toHaveLength(2)
+    expect(byClass(envRow, 'channel-edit')).toHaveLength(0)
+    expect(byClass(envRow, 'channel-remove')).toHaveLength(0)
+    const manualRow = elements(rows[1].props.children)
+    expect(byClass(manualRow, 'channel-edit')).toHaveLength(1)
+    expect(byClass(manualRow, 'channel-remove')).toHaveLength(1)
+  })
 })
 
 describe('tray external channels', () => {

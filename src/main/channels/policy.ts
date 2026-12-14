@@ -18,6 +18,17 @@ export function isReservedHeader(name: string): boolean {
 }
 
 /**
+ * 宿主白名单声明的可自动读取环境变量：绝不从渠道定义 JSON 读取，
+ * 避免远程规则指定任意系统变量名。
+ */
+export interface HostEnvCredentialPolicy {
+  /** 账号页与设置页直接显示的实例名称（与环境变量名一致）。 */
+  displayName: string
+  /** 渠道凭据字段键 -> 宿主允许读取的环境变量名。 */
+  fields: Record<string, string>
+}
+
+/**
  * 渠道定义里的请求只是一份数据。宿主只按下面这份白名单授权，
  * 未知渠道、越权端点/方法/操作/查询参数、覆盖保留头都判 `policy_denied`。
  */
@@ -32,6 +43,8 @@ export interface HostChannelPolicy {
   allowQuery?: boolean
   /** 声明查询参数的严格白名单：其余键或值一律越权。 */
   allowedQuery?: Record<string, readonly string[]>
+  /** 仅当宿主明确授权时，允许自动读取本机指定环境变量作为默认只读实例。 */
+  envCredentials?: HostEnvCredentialPolicy
 }
 
 export const hostChannelPolicies: Record<string, HostChannelPolicy> = {
@@ -39,7 +52,11 @@ export const hostChannelPolicies: Record<string, HostChannelPolicy> = {
     urls: ['https://api.deepseek.com/user/balance'],
     methods: ['GET'],
     authTypes: ['bearer'],
-    allowQuery: false
+    allowQuery: false,
+    envCredentials: {
+      displayName: 'DEEPSEEK_API_KEY',
+      fields: { apiKey: 'DEEPSEEK_API_KEY' }
+    }
   },
   'aliyun-coupons': {
     urls: ['https://business.aliyuncs.com/'],
@@ -50,6 +67,19 @@ export const hostChannelPolicies: Record<string, HostChannelPolicy> = {
     allowQuery: true,
     allowedQuery: { EffectiveOrNot: ['true'] }
   }
+}
+
+export function envInstanceIdFor(channelId: string): string {
+  return `env:${channelId}`
+}
+
+export function isEnvInstanceId(instanceId: string): boolean {
+  return instanceId.startsWith('env:')
+}
+
+export function getHostEnvCredentialPolicy(channelId: string): HostEnvCredentialPolicy | null {
+  if (!Object.prototype.hasOwnProperty.call(hostChannelPolicies, channelId)) return null
+  return hostChannelPolicies[channelId]?.envCredentials ?? null
 }
 
 function hasQuery(query: ChannelRequest['query']): boolean {

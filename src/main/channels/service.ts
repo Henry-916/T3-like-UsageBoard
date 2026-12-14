@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import type {
   ChannelDefinition,
+  ChannelEnvOverride,
   ChannelErrorCode,
   ChannelInstanceConfig,
+  ChannelInstanceSource,
   ChannelInstanceState,
   ChannelIssue,
   ChannelsReport,
@@ -19,6 +21,8 @@ import type { ChannelsConfigStore } from './configStore'
 import { ChannelCredentialError, createChannelCredentialsStore } from './credentials'
 import type { ChannelCredentialsStore } from './credentials'
 import { runChannelRequest } from './engine'
+import { readHostEnvVar } from './env'
+import { envInstanceIdFor, getHostEnvCredentialPolicy, isEnvInstanceId } from './policy'
 
 const GLOBAL_CONCURRENCY = 4
 const CHANNEL_CONCURRENCY = 2
@@ -64,6 +68,8 @@ export interface ChannelsServiceDeps {
   writeConfig?: (file: string, value: unknown) => Promise<void>
   /** Fault-injection seam for the channels-config read (I/O failure tests). */
   readConfig?: (file: string) => Promise<string>
+  /** Host-whitelisted environment variable reader; defaults to `readHostEnvVar`. */
+  readEnv?: (name: string) => string | undefined | Promise<string | undefined>
 }
 
 export interface ChannelsService {
@@ -79,6 +85,7 @@ export interface ChannelsService {
 
 interface InstanceRuntime {
   config: ChannelInstanceConfig
+  source: ChannelInstanceSource
   /** Monotonic per-instance fence: any bump makes older in-flight results stale. */
   revision: number
   metric: QuotaMetric | null
@@ -172,8 +179,10 @@ class ChannelsServiceImpl implements ChannelsService {
   readonly #deps: ChannelsServiceDeps
   readonly #now: () => number
   readonly #random: () => number
+  readonly #readEnv: (name: string) => string | undefined | Promise<string | undefined>
   readonly #validationControllers = new Set<AbortController>()
   #hiddenChannels: string[] = []
+  #envOverrides: Record<string, ChannelEnvOverride> = {}
   #checkedAt: string
   #started = false
   #stopped = false
@@ -190,6 +199,7 @@ class ChannelsServiceImpl implements ChannelsService {
     this.#byChannelId = new Map(this.#definitions.map((definition) => [definition.id, definition]))
     this.#now = deps.now ?? (() => Date.now())
     this.#random = deps.random ?? (() => Math.random())
+    this.#readEnv = deps.readEnv ?? readHostEnvVar
     this.#checkedAt = this.#isoNow()
     this.#configStore = createChannelsConfigStore({
       userData: deps.userData,
@@ -221,6 +231,7 @@ class ChannelsServiceImpl implements ChannelsService {
     const snapshot = await this.#configStore.load()
     if (this.#stopped) return
     this.#hiddenChannels = [...snapshot.hiddenChannels]
+    this.#envOverrides = { ...snapshot.envOverrides }
     await this.#cache.load()
     if (this.#stopped) return
     const cached = new Map(this.#cache.readings().map((reading) => [reading.instanceId, reading]))
@@ -231,10 +242,13 @@ class ChannelsServiceImpl implements ChannelsService {
         .cleanupOrphans([...snapshot.instances.map((item) => item.id), ...snapshot.preservedInstanceIds])
         .catch(() => [])
     }
+    await this.#syncEnvInstances(false)
+    if (this.#stopped) return
     for (const config of snapshot.instances) {
       const reading = cached.get(config.id)
       this.#states.set(config.id, {
         config,
+        source: 'manual',
         revision: 1,
         metric: reading?.metric ?? null,
         lastSuccessAt: reading?.lastSuccessAt ?? null,
@@ -276,10 +290,14 @@ class ChannelsServiceImpl implements ChannelsService {
     // Reports are read outside the publish path too (IPC, tests): prune here so
     // a coupon that expired since the last broadcast can never be shown as balance.
     this.#pruneVoucherMetrics()
-    const states: ChannelInstanceState[] = [...this.#states.values()].map((state) => ({
+    const ordered = [...this.#states.values()].sort((left, right) =>
+      left.source === right.source ? 0 : left.source === 'env' ? -1 : 1
+    )
+    const states: ChannelInstanceState[] = ordered.map((state) => ({
       instanceId: state.config.id,
       channelId: state.config.channelId,
       displayName: state.config.displayName,
+      source: state.source,
       enabled: state.config.enabled,
       pinToTray: state.config.pinToTray,
       metric: state.metric,
@@ -302,6 +320,7 @@ class ChannelsServiceImpl implements ChannelsService {
 
   async refresh(input?: RefreshChannelsInput): Promise<ChannelsReport> {
     await this.#ensureStarted()
+    if (!input?.instanceId) await this.#syncEnvInstances(false)
     const targets = this.#resolveTargets(input)
     for (const state of targets) {
       state.paused = false
@@ -326,6 +345,7 @@ class ChannelsServiceImpl implements ChannelsService {
     const instanceId = typeof input.instanceId === 'string' && input.instanceId.length > 0
       ? input.instanceId
       : null
+    if (instanceId !== null && isEnvInstanceId(instanceId)) throw new ChannelsServiceError('invalid_input')
     if (instanceId !== null) return await this.#editInstance(instanceId, definition, displayName, provided)
     return await this.#addInstance(definition, displayName, provided)
   }
@@ -340,6 +360,7 @@ class ChannelsServiceImpl implements ChannelsService {
       if (!state) throw new ChannelsServiceError('not_found')
       const next: ChannelInstanceConfig = { ...state.config }
       if (input.displayName !== undefined) {
+        if (state.source === 'env') throw new ChannelsServiceError('invalid_input')
         const displayName = typeof input.displayName === 'string' ? input.displayName.trim() : ''
         if (!displayName) throw new ChannelsServiceError('invalid_input')
         next.displayName = displayName
@@ -366,7 +387,14 @@ class ChannelsServiceImpl implements ChannelsService {
           this.#clearTimer(state)
         }
         try {
-          await this.#writeInstanceConfig(instanceId, next)
+          if (state.source === 'env') {
+            await this.#writeEnvOverride(state.config.channelId, {
+              enabled: next.enabled,
+              pinToTray: next.pinToTray
+            })
+          } else {
+            await this.#writeInstanceConfig(instanceId, next)
+          }
         } catch (error) {
           // The config on disk still describes the previous state: keep polling.
           if (state.config.enabled) {
@@ -389,7 +417,9 @@ class ChannelsServiceImpl implements ChannelsService {
 
   async removeInstance(instanceId: string): Promise<ChannelsReport> {
     await this.#ensureStarted()
-    if (typeof instanceId !== 'string' || !instanceId) throw new ChannelsServiceError('invalid_input')
+    if (typeof instanceId !== 'string' || !instanceId || isEnvInstanceId(instanceId)) {
+      throw new ChannelsServiceError('invalid_input')
+    }
     return await this.#withLock(instanceId, async () => {
       const state = this.#states.get(instanceId)
       if (!state) throw new ChannelsServiceError('not_found')
@@ -464,6 +494,7 @@ class ChannelsServiceImpl implements ChannelsService {
     }
     const state: InstanceRuntime = {
       config,
+      source: 'manual',
       revision: 1,
       metric: null,
       lastSuccessAt: null,
@@ -578,6 +609,89 @@ class ChannelsServiceImpl implements ChannelsService {
     }
   }
 
+  async #writeEnvOverride(channelId: string, next: ChannelEnvOverride): Promise<void> {
+    try {
+      await this.#configStore.mutate((draft) => {
+        draft.envOverrides[channelId] = next
+      })
+      this.#envOverrides[channelId] = next
+    } catch {
+      throw new ChannelsServiceError('config_write_failed')
+    }
+  }
+
+  async #resolveEnvCredentials(channelId: string): Promise<Record<string, string> | null> {
+    const policy = getHostEnvCredentialPolicy(channelId)
+    if (!policy) return null
+    const credentials: Record<string, string> = {}
+    for (const [fieldKey, envName] of Object.entries(policy.fields)) {
+      let raw: string | undefined
+      try {
+        raw = await this.#readEnv(envName)
+      } catch {
+        raw = undefined
+      }
+      const value = typeof raw === 'string' ? raw.trim() : ''
+      if (!value) return null
+      credentials[fieldKey] = value
+    }
+    return credentials
+  }
+
+  async #syncEnvInstances(scheduleNew: boolean): Promise<void> {
+    for (const definition of this.#definitions) {
+      const envPolicy = getHostEnvCredentialPolicy(definition.id)
+      if (!envPolicy) continue
+      const instanceId = envInstanceIdFor(definition.id)
+      const credentials = await this.#resolveEnvCredentials(definition.id)
+      if (this.#stopped) return
+      const existing = this.#states.get(instanceId)
+      if (credentials !== null) {
+        if (existing) continue
+        const override = this.#envOverrides[definition.id]
+        const reading = this.#cache.get(instanceId)
+        const state: InstanceRuntime = {
+          config: {
+            id: instanceId,
+            channelId: definition.id,
+            displayName: envPolicy.displayName,
+            enabled: override?.enabled ?? true,
+            pinToTray: override?.pinToTray ?? false
+          },
+          source: 'env',
+          revision: 1,
+          metric: reading?.metric ?? null,
+          lastSuccessAt: reading?.lastSuccessAt ?? null,
+          lastAttemptAt: null,
+          issue: null,
+          refreshing: false,
+          paused: false,
+          failures: 0,
+          timer: null,
+          abort: null,
+          inflight: null,
+          inflightRevision: null
+        }
+        this.#states.set(instanceId, state)
+        if (scheduleNew && state.config.enabled) this.#schedule(state, 0)
+      } else if (existing && existing.source === 'env') {
+        this.#removeEnvRuntime(instanceId)
+      }
+    }
+  }
+
+  #removeEnvRuntime(instanceId: string): void {
+    const state = this.#states.get(instanceId)
+    if (!state || state.source !== 'env') return
+    state.revision += 1
+    this.#abort(state)
+    this.#clearTimer(state)
+    this.#states.delete(instanceId)
+    this.#cache.delete(instanceId)
+    this.#scheduleVoucherTimer()
+    this.#queueCachePersist()
+  }
+
   async #validate(
     definition: ChannelDefinition,
     credentials: Record<string, string>
@@ -675,11 +789,21 @@ class ChannelsServiceImpl implements ChannelsService {
     try {
       // Read under the same per-instance lock that guards ciphertext writes, so
       // a refresh can never decrypt a half-written credential file.
-      const credentials = await this.#withLock(state.config.id, async () => {
-        if (this.#isStale(state, revision) || controller.signal.aborted) return null
-        return await this.#credentials.read(state.config.id)
-      })
-      if (credentials === null) return
+      let credentials: Record<string, string> | null
+      if (state.source === 'env') {
+        credentials = await this.#resolveEnvCredentials(state.config.channelId)
+        if (this.#isStale(state, revision) || controller.signal.aborted) return
+        if (credentials === null) {
+          this.#removeEnvRuntime(state.config.id)
+          return
+        }
+      } else {
+        credentials = await this.#withLock(state.config.id, async () => {
+          if (this.#isStale(state, revision) || controller.signal.aborted) return null
+          return await this.#credentials.read(state.config.id)
+        })
+        if (credentials === null) return
+      }
       release = await this.#acquireSlot(state.config.channelId, controller.signal)
       if (this.#isStale(state, revision) || controller.signal.aborted) return
       outcome = await runChannelRequest({

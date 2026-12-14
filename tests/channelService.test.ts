@@ -144,6 +144,7 @@ async function createHarness(overrides: Partial<ChannelsServiceDeps> = {}): Prom
     decrypt,
     onUpdated: (report) => { updates.push(report) },
     random: () => 0.5,
+    readEnv: () => undefined,
     writeConfig: async (file, value) => {
       if (control.failConfigWrites) throw new Error('EIO')
       await writeJsonAtomic(file, value)
@@ -996,4 +997,79 @@ test('a failed ciphertext backup leaves the existing credential file untouched',
 
   expect((await stat(credentialFile)).isDirectory()).toBe(true)
   expect((await readChannelsConfig(h.userData)).instances[0]?.displayName).toBe('主账号')
+})
+
+test('auto-discovers DEEPSEEK_API_KEY env instance first without writing credentials or scanning Aliyun env', async () => {
+  const env: Record<string, string | undefined> = {
+    DEEPSEEK_API_KEY: 'sk-env-live-1',
+    ALIBABA_CLOUD_ACCESS_KEY_ID: 'LTAI-should-not-scan',
+    ALIBABA_CLOUD_ACCESS_KEY_SECRET: 'secret-should-not-scan',
+    DASHSCOPE_API_KEY: 'sk-dashscope-should-not-scan'
+  }
+  const h = await createHarness({ readEnv: (name) => env[name] })
+  await seedInstance(h.userData, INSTANCE_A, 'deepseek', { apiKey: 'sk-manual-1' }, { enabled: true })
+
+  await h.start()
+  await flush()
+
+  const states = h.service.getReport().states
+  expect(states).toHaveLength(2)
+  expect(states[0]).toMatchObject({
+    instanceId: 'env:deepseek',
+    channelId: 'deepseek',
+    displayName: 'DEEPSEEK_API_KEY',
+    source: 'env',
+    enabled: true,
+    pinToTray: false,
+    metric: { kind: 'wallet_balance', balances: [{ currency: 'CNY', totalCents: '4820' }] }
+  })
+  expect(states[1]).toMatchObject({
+    instanceId: INSTANCE_A,
+    source: 'manual'
+  })
+  expect(h.fetch.calls.some((call) => call.authorization === 'Bearer sk-env-live-1')).toBe(true)
+  expect(h.fetch.calls.some((call) => call.url.includes('business.aliyuncs.com'))).toBe(false)
+  const credDirs = await readdir(join(h.userData, 'channels'))
+  expect(credDirs).toEqual([INSTANCE_A])
+})
+
+test('persists env instance toggles across restarts and drops vanished env vars on refresh', async () => {
+  const env: Record<string, string | undefined> = { DEEPSEEK_API_KEY: 'sk-env-live-2' }
+  const h1 = await createHarness({ readEnv: (name) => env[name] })
+  await h1.start()
+  await flush()
+
+  await h1.service.updateInstance({ instanceId: 'env:deepseek', enabled: false, pinToTray: true })
+  await expect(h1.service.updateInstance({ instanceId: 'env:deepseek', displayName: '改名' }))
+    .rejects.toMatchObject({ code: 'invalid_input' })
+  await expect(h1.service.removeInstance('env:deepseek'))
+    .rejects.toMatchObject({ code: 'invalid_input' })
+  h1.service.stop()
+
+  // Restart against the same userData: disabled and pinned preferences survive.
+  const fetch2 = createFetchHarness()
+  const service2 = createChannelsService({
+    userData: h1.userData,
+    fetch: fetch2.fetch,
+    encrypt,
+    decrypt,
+    onUpdated: () => {},
+    random: () => 0.5,
+    readEnv: (name) => env[name]
+  })
+  services.push(service2)
+  await service2.start()
+  await flush()
+  expect(fetch2.calls).toHaveLength(0)
+  expect(service2.getReport().states[0]).toMatchObject({
+    instanceId: 'env:deepseek',
+    source: 'env',
+    enabled: false,
+    pinToTray: true
+  })
+
+  // Unsetting the env var removes the auto-discovered instance cleanly on manual refresh.
+  delete env.DEEPSEEK_API_KEY
+  const afterDrop = await service2.refresh()
+  expect(afterDrop.states).toHaveLength(0)
 })

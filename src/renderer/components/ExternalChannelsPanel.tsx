@@ -45,7 +45,7 @@ const saveErrorLabels: Record<string, string> = {
   network_error: '网络连接失败，请检查网络后重试',
   decrypt_failed: '无法读取已保存的凭据，请重新填写',
   policy_denied: '请求未通过安全校验',
-  instance_not_found: '账号已不存在，请刷新后重试'
+  not_found: '账号已不存在，请刷新后重试'
 }
 
 function issueLabel(code: string): string {
@@ -102,6 +102,7 @@ function ChannelRow({ state, expanded, busy, onEdit, onToggle, onPin, onRemove, 
   const [confirming, setConfirming] = useState(false)
   const [removing, setRemoving] = useState(false)
   const disabled = busy || removing
+  const isEnv = state.source === 'env'
   const status = statusOf(state)
 
   function cancelRemove() {
@@ -140,16 +141,20 @@ function ChannelRow({ state, expanded, busy, onEdit, onToggle, onPin, onRemove, 
               aria-label={`固定 ${state.displayName} 到托盘`} onChange={(event) => onPin(event.currentTarget.checked)} />
             <span>托盘</span>
           </label>
-          <button type="button" className="action-button channel-edit" disabled={disabled}
-            aria-expanded={expanded} onClick={(event) => onEdit(event.currentTarget)}>编辑</button>
-          <button ref={removeTrigger} type="button" className="icon-button channel-remove" disabled={disabled}
-            aria-label={`删除 ${state.displayName}`} title="删除" aria-expanded={confirming}
-            onClick={() => setConfirming((open) => !open)}>
-            <Trash2 size={15} aria-hidden="true" />
-          </button>
+          {!isEnv && (
+            <>
+              <button type="button" className="action-button channel-edit" disabled={disabled}
+                aria-expanded={expanded} onClick={(event) => onEdit(event.currentTarget)}>编辑</button>
+              <button ref={removeTrigger} type="button" className="icon-button channel-remove" disabled={disabled}
+                aria-label={`删除 ${state.displayName}`} title="删除" aria-expanded={confirming}
+                onClick={() => setConfirming((open) => !open)}>
+                <Trash2 size={15} aria-hidden="true" />
+              </button>
+            </>
+          )}
         </div>
       </div>
-      {confirming && (
+      {!isEnv && confirming && (
         <div className="channel-confirm">
           <p>删除「<strong>{state.displayName}</strong>」并清除加密保存的凭据？</p>
           <div className="channel-confirm-actions">

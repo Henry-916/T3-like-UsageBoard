@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { channelInstanceConfigSchema } from '../../shared/channelTypes'
-import type { ChannelInstanceConfig } from '../../shared/channelTypes'
+import { channelEnvOverrideSchema, channelInstanceConfigSchema } from '../../shared/channelTypes'
+import type { ChannelEnvOverride, ChannelInstanceConfig } from '../../shared/channelTypes'
 import { writeJsonAtomic } from '../jsonFile'
 
 export const CHANNELS_CONFIG_VERSION = 1
@@ -12,6 +12,8 @@ export const CHANNEL_INSTANCE_ID_PATTERN = /^ch-[a-f0-9-]{36}$/
 export interface ChannelsConfigSnapshot {
   instances: ChannelInstanceConfig[]
   hiddenChannels: string[]
+  /** Per-channel toggle state for host-discovered env instances (never holds secrets). */
+  envOverrides: Record<string, ChannelEnvOverride>
   /**
    * Ids named by damaged entries. Their credential directories must survive the
    * startup orphan sweep even though the entries themselves did not load.
@@ -28,6 +30,7 @@ export interface ChannelsConfigSnapshot {
 export interface ChannelsConfigDraft {
   instances: ChannelInstanceConfig[]
   hiddenChannels: string[]
+  envOverrides: Record<string, ChannelEnvOverride>
 }
 
 export interface ChannelsConfigStore {
@@ -75,17 +78,26 @@ export function createChannelsConfigStore(options: ChannelsConfigStoreOptions): 
 
   let instances: ChannelInstanceConfig[] = []
   let hiddenChannels: string[] = []
+  let envOverrides: Record<string, ChannelEnvOverride> = {}
   /** Unparsable entries kept in their original JSON shape, written back untouched. */
   let preserved: unknown[] = []
+  let preservedEnvOverrides: Record<string, unknown> = {}
   let preservedInstanceIds: string[] = []
   let healthy = true
   let loading: Promise<ChannelsConfigSnapshot> | null = null
   let queue: Promise<unknown> = Promise.resolve()
 
+  function cloneEnvOverrides(source: Record<string, ChannelEnvOverride>): Record<string, ChannelEnvOverride> {
+    const copy: Record<string, ChannelEnvOverride> = {}
+    for (const [key, value] of Object.entries(source)) copy[key] = { ...value }
+    return copy
+  }
+
   function snapshot(): ChannelsConfigSnapshot {
     return {
       instances: instances.map((item) => ({ ...item })),
       hiddenChannels: [...hiddenChannels],
+      envOverrides: cloneEnvOverrides(envOverrides),
       preservedInstanceIds: [...preservedInstanceIds],
       healthy
     }
@@ -144,6 +156,16 @@ export function createChannelsConfigStore(options: ChannelsConfigStoreOptions): 
       collectPreservedId(entry)
     }
     hiddenChannels = normalizeHiddenChannels(source.hiddenChannels)
+    if (isRecord(source.envOverrides)) {
+      for (const [channelId, entry] of Object.entries(source.envOverrides)) {
+        const parsed = channelEnvOverrideSchema.safeParse(entry)
+        if (parsed.success && knownChannelIds.has(channelId)) {
+          envOverrides[channelId] = parsed.data
+        } else {
+          preservedEnvOverrides[channelId] = entry
+        }
+      }
+    }
     return snapshot()
   }
 
@@ -170,19 +192,31 @@ export function createChannelsConfigStore(options: ChannelsConfigStoreOptions): 
         }
         const draft: ChannelsConfigDraft = {
           instances: instances.map((item) => ({ ...item })),
-          hiddenChannels: [...hiddenChannels]
+          hiddenChannels: [...hiddenChannels],
+          envOverrides: cloneEnvOverrides(envOverrides)
         }
         await edit(draft)
         const nextInstances = draft.instances.map((item) => channelInstanceConfigSchema.parse(item))
         const nextHidden = normalizeHiddenChannels(draft.hiddenChannels)
-        await write(file, {
+        const nextEnvOverrides: Record<string, ChannelEnvOverride> = {}
+        for (const [channelId, entry] of Object.entries(draft.envOverrides)) {
+          if (!knownChannelIds.has(channelId)) continue
+          nextEnvOverrides[channelId] = channelEnvOverrideSchema.parse(entry)
+        }
+        const mergedEnvOverrides = { ...preservedEnvOverrides, ...nextEnvOverrides }
+        const payload: Record<string, unknown> = {
           version: CHANNELS_CONFIG_VERSION,
           instances: [...nextInstances, ...preserved],
           hiddenChannels: nextHidden
-        })
+        }
+        if (Object.keys(mergedEnvOverrides).length > 0) {
+          payload.envOverrides = mergedEnvOverrides
+        }
+        await write(file, payload)
         // Only a completed write may change what readers see.
         instances = nextInstances
         hiddenChannels = nextHidden
+        envOverrides = nextEnvOverrides
         return snapshot()
       })
     queue = task
