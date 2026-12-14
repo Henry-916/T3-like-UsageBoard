@@ -5,8 +5,8 @@ import pkg from '../package.json'
 import { latestReleaseNote, releaseNote, releaseNotes } from '../src/shared/releaseNotes'
 import { ReleaseNotesDialog } from '../src/renderer/components/ReleaseNotesDialog'
 
-const historyVersions = ['0.7.2', '0.7.1', '0.7.0', '0.6.1', '0.6.0', '0.5.4', '0.5.3', '0.5.2', '0.5.1', '0.5.0']
-const historyDates = ['2026-12-08', '2026-12-08', '2026-12-07', '2026-12-03', '2026-12-03', '2026-11-28', '2026-11-27', '2026-11-26', '2026-11-26', '2026-11-25']
+const historyVersions = ['0.7.3', '0.7.2', '0.7.1', '0.7.0', '0.6.1', '0.6.0', '0.5.4', '0.5.3', '0.5.2', '0.5.1', '0.5.0']
+const historyDates = ['2026-12-09', '2026-12-08', '2026-12-08', '2026-12-07', '2026-12-03', '2026-12-03', '2026-11-28', '2026-11-27', '2026-11-26', '2026-11-26', '2026-11-25']
 
 function render(stacked = false): string {
   return renderToStaticMarkup(createElement(ReleaseNotesDialog, { note: releaseNote, onClose: () => {}, stacked }))
@@ -18,35 +18,31 @@ function firstLine(markdown: string): string {
 
 describe('release notes', () => {
   it('keeps the packaged version and the single current note in sync', () => {
-    expect(pkg.version).toBe('0.7.3')
+    expect(pkg.version).toBe('0.7.4')
     expect(releaseNote.version).toBe(pkg.version)
     expect(latestReleaseNote(pkg.version)).toBe(releaseNote)
   })
 
-  it('announces the refresh speed, weekly wakeup, and execution history updates in both languages', () => {
+  it('announces the on-demand refresh, clock-hour 24h bins, and Antigravity anti-risk updates in both languages', () => {
     expect(releaseNote.markdown).toBe([
-      '### 刷新与流畅度',
-      '- 大幅加快「费用」「token」和「账号」页面的刷新速度，无新数据时几乎秒回，顶栏刷新仅更新当前所在页面。',
-      '- 优化冷启动、价格预设搜索与图表悬浮响应，后台静置时自动暂停无用计时。',
+      '### 用量刷新与响应',
+      '- 重新打开主面板时立即展示上次缓存的用量与视图状态，并在后台静默同步最新数据；从托盘或最小化恢复且距上次同步满 30 秒时自动刷新。',
+      '- 改为按需时间窗扫描并隔离 OpenCode 数据库读取，`24 小时`、`7 天`、`30 天` 及模型详情刷新大幅提速，仅切至更大范围时按需补扫。',
+      '- 过去 24 小时视图改为自然整点小时分桶，同一小时内刷新原地更新且时段标题稳定，跨整点自动滚动。',
       '',
-      '### 自动唤醒',
-      '- 自动唤醒改为仅在周额度重置后触发，避免每 5 小时重复触发唤醒循环。',
-      '',
-      '### 执行记录',
-      '- 全新改版执行记录：保留最近 100 条记录，按日期分组并支持单日收起/展开，点开单条记录即可查看模型、耗时与详细说明。',
-      '- 默认展示成功记录，支持按状态与带图标的动作类型筛选，以及原地二次确认一键清空。'
+      '### Antigravity 与自动唤醒',
+      '- 为降低风控风险，移除 Antigravity 自动唤醒（仅保留 Codex 周额度自动唤醒）；非活跃 Antigravity 账号探测改为串行错峰并加入 10 分钟冷却，切号后不再顺带探测其他非活跃账号。',
+      '- 修复 Codex 周额度提前重置时未能触发自动唤醒的问题。'
     ].join('\n'))
     expect(releaseNote.markdownEn).toBe([
-      '### Refresh & Performance',
-      '- Significantly faster refreshes on Cost, Token, and Account pages with near-instant no-change updates; toolbar refresh now targets only the active view.',
-      '- Smoother cold startup, price preset search, and chart hover responsiveness, with background timers paused when hidden.',
+      '### Usage Refresh & Startup',
+      '- Reopening the main window now displays cached usage summaries and view preferences immediately while syncing fresh data in the background; restoring from tray or minimized state automatically refreshes when over 30 seconds have elapsed.',
+      '- Switched to on-demand window scanning with isolated OpenCode database reads, accelerating 24-hour, 7-day, 30-day, and model detail refreshes while only scanning wider ranges when requested.',
+      '- Aligned the 24-hour view to natural clock-hour bins so refreshes within the same hour update in place with stable labels and roll forward cleanly on the hour.',
       '',
-      '### Auto Wakeup',
-      '- Auto wakeup now triggers only when weekly quotas reset, eliminating the 5-hour repeated wakeup loop.',
-      '',
-      '### Execution History',
-      '- Redesigned execution history retaining up to 100 runs, grouped by date with collapsible sections and single-row expandable details (model, duration, and notes).',
-      '- Defaults to successful runs, with status and icon-labeled action filters plus inline two-step clearing.'
+      '### Antigravity & Auto Wakeup',
+      '- Removed Antigravity auto-wakeup for account safety (retaining Codex weekly auto-wakeup only), throttled inactive Antigravity probes to staggered serial runs with a 10-minute cooldown, and stopped probing inactive accounts after switching.',
+      '- Fixed Codex auto-wakeup missing weekly quota resets that happen earlier than previously scheduled.'
     ].join('\n'))
   })
 
@@ -63,6 +59,7 @@ describe('release notes', () => {
 
   it('never falls back to an older bundled history', () => {
     expect(latestReleaseNote('99.9.9')).toBeUndefined()
+    expect(latestReleaseNote('0.7.3')).toBeUndefined()
     expect(latestReleaseNote('0.7.2')).toBeUndefined()
     expect(latestReleaseNote('0.7.1')).toBeUndefined()
     expect(latestReleaseNote('0.7.0')).toBeUndefined()
@@ -83,7 +80,7 @@ describe('release notes', () => {
 
   it('renders the current note first with a current tag and every historical note below it', () => {
     const html = render()
-    expect(html).toContain('<h3 class="release-notes-version">v0.7.3</h3>')
+    expect(html).toContain('<h3 class="release-notes-version">v0.7.4</h3>')
     expect(html).toContain('<span class="release-notes-current">当前</span>')
     expect(html).toContain('<h4>Antigravity</h4>')
     expect(html).toContain('<h4>Codex</h4>')
