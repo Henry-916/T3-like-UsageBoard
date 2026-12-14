@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type {
   ChannelDefinition,
   ChannelEnvOverride,
@@ -86,6 +86,8 @@ export interface ChannelsService {
 interface InstanceRuntime {
   config: ChannelInstanceConfig
   source: ChannelInstanceSource
+  /** SHA-256 fingerprint of host env credentials; null for manual instances. */
+  credentialFingerprint: string | null
   /** Monotonic per-instance fence: any bump makes older in-flight results stale. */
   revision: number
   metric: QuotaMetric | null
@@ -164,6 +166,13 @@ function sameCredentials(
   right: Record<string, string>
 ): boolean {
   return definition.credentials.every((field) => (left[field.key] ?? '') === (right[field.key] ?? ''))
+}
+
+function fingerprintCredentials(channelId: string, credentials: Record<string, string>): string {
+  const ordered = Object.keys(credentials)
+    .sort()
+    .map((key) => [key, credentials[key] ?? ''])
+  return createHash('sha256').update(JSON.stringify([channelId, ordered])).digest('hex')
 }
 
 class ChannelsServiceImpl implements ChannelsService {
@@ -249,6 +258,7 @@ class ChannelsServiceImpl implements ChannelsService {
       this.#states.set(config.id, {
         config,
         source: 'manual',
+        credentialFingerprint: null,
         revision: 1,
         metric: reading?.metric ?? null,
         lastSuccessAt: reading?.lastSuccessAt ?? null,
@@ -320,7 +330,16 @@ class ChannelsServiceImpl implements ChannelsService {
 
   async refresh(input?: RefreshChannelsInput): Promise<ChannelsReport> {
     await this.#ensureStarted()
-    if (!input?.instanceId) await this.#syncEnvInstances(false)
+    if (!input?.instanceId) {
+      await this.#syncEnvInstances(true)
+    } else if (isEnvInstanceId(input.instanceId)) {
+      const removed = await this.#syncSingleEnvInstance(input.instanceId)
+      if (removed) {
+        await this.#flushCache()
+        this.#publish()
+        return this.getReport()
+      }
+    }
     const targets = this.#resolveTargets(input)
     for (const state of targets) {
       state.paused = false
@@ -495,6 +514,7 @@ class ChannelsServiceImpl implements ChannelsService {
     const state: InstanceRuntime = {
       config,
       source: 'manual',
+      credentialFingerprint: null,
       revision: 1,
       metric: null,
       lastSuccessAt: null,
@@ -643,41 +663,97 @@ class ChannelsServiceImpl implements ChannelsService {
       const envPolicy = getHostEnvCredentialPolicy(definition.id)
       if (!envPolicy) continue
       const instanceId = envInstanceIdFor(definition.id)
-      const credentials = await this.#resolveEnvCredentials(definition.id)
-      if (this.#stopped) return
-      const existing = this.#states.get(instanceId)
-      if (credentials !== null) {
-        if (existing) continue
-        const override = this.#envOverrides[definition.id]
-        const reading = this.#cache.get(instanceId)
-        const state: InstanceRuntime = {
-          config: {
-            id: instanceId,
-            channelId: definition.id,
-            displayName: envPolicy.displayName,
-            enabled: override?.enabled ?? true,
-            pinToTray: override?.pinToTray ?? false
-          },
-          source: 'env',
-          revision: 1,
-          metric: reading?.metric ?? null,
-          lastSuccessAt: reading?.lastSuccessAt ?? null,
-          lastAttemptAt: null,
-          issue: null,
-          refreshing: false,
-          paused: false,
-          failures: 0,
-          timer: null,
-          abort: null,
-          inflight: null,
-          inflightRevision: null
+      await this.#withLock(instanceId, async () => {
+        const credentials = await this.#resolveEnvCredentials(definition.id)
+        if (this.#stopped) return
+        const existing = this.#states.get(instanceId)
+        if (credentials !== null) {
+          const fingerprint = fingerprintCredentials(definition.id, credentials)
+          if (existing) {
+            if (existing.source !== 'env' || existing.credentialFingerprint === fingerprint) return
+            this.#resetEnvCredentials(existing, fingerprint)
+            if (scheduleNew && existing.config.enabled) this.#schedule(existing, 0)
+            return
+          }
+          const override = this.#envOverrides[definition.id]
+          const cachedReading = this.#cache.get(instanceId)
+          const reading = cachedReading?.credentialFingerprint === fingerprint ? cachedReading : undefined
+          if (cachedReading && !reading) {
+            this.#cache.delete(instanceId)
+            this.#queueCachePersist()
+          }
+          const state: InstanceRuntime = {
+            config: {
+              id: instanceId,
+              channelId: definition.id,
+              displayName: envPolicy.displayName,
+              enabled: override?.enabled ?? true,
+              pinToTray: override?.pinToTray ?? false
+            },
+            source: 'env',
+            credentialFingerprint: fingerprint,
+            revision: 1,
+            metric: reading?.metric ?? null,
+            lastSuccessAt: reading?.lastSuccessAt ?? null,
+            lastAttemptAt: null,
+            issue: null,
+            refreshing: false,
+            paused: false,
+            failures: 0,
+            timer: null,
+            abort: null,
+            inflight: null,
+            inflightRevision: null
+          }
+          this.#states.set(instanceId, state)
+          if (scheduleNew && state.config.enabled) this.#schedule(state, 0)
+        } else if (existing && existing.source === 'env') {
+          this.#removeEnvRuntime(instanceId)
+        } else if (this.#cache.get(instanceId)) {
+          this.#cache.delete(instanceId)
+          this.#queueCachePersist()
         }
-        this.#states.set(instanceId, state)
-        if (scheduleNew && state.config.enabled) this.#schedule(state, 0)
-      } else if (existing && existing.source === 'env') {
-        this.#removeEnvRuntime(instanceId)
-      }
+      })
     }
+  }
+
+  async #syncSingleEnvInstance(instanceId: string): Promise<boolean> {
+    if (!this.#states.has(instanceId)) return false
+    return await this.#withLock(instanceId, async () => {
+      const state = this.#states.get(instanceId)
+      if (!state || state.source !== 'env') return false
+      const credentials = await this.#resolveEnvCredentials(state.config.channelId)
+      if (this.#stopped || this.#states.get(instanceId) !== state) return false
+      if (credentials === null) {
+        this.#removeEnvRuntime(instanceId)
+        return true
+      }
+      const fingerprint = fingerprintCredentials(state.config.channelId, credentials)
+      if (state.credentialFingerprint !== fingerprint) {
+        this.#resetEnvCredentials(state, fingerprint)
+      }
+      return false
+    })
+  }
+
+  #clearEnvReading(state: InstanceRuntime, fingerprint: string): void {
+    state.credentialFingerprint = fingerprint
+    state.metric = null
+    state.lastSuccessAt = null
+    state.issue = null
+    state.paused = false
+    state.failures = 0
+    this.#cache.delete(state.config.id)
+    this.#scheduleVoucherTimer()
+    this.#queueCachePersist()
+  }
+
+  #resetEnvCredentials(state: InstanceRuntime, fingerprint: string): void {
+    state.revision += 1
+    this.#abort(state)
+    this.#clearTimer(state)
+    state.lastAttemptAt = null
+    this.#clearEnvReading(state, fingerprint)
   }
 
   #removeEnvRuntime(instanceId: string): void {
@@ -786,6 +862,7 @@ class ChannelsServiceImpl implements ChannelsService {
   ): Promise<void> {
     let outcome: ChannelOutcome | null = null
     let release: (() => void) | null = null
+    let envFingerprint: string | undefined
     try {
       // Read under the same per-instance lock that guards ciphertext writes, so
       // a refresh can never decrypt a half-written credential file.
@@ -796,6 +873,11 @@ class ChannelsServiceImpl implements ChannelsService {
         if (credentials === null) {
           this.#removeEnvRuntime(state.config.id)
           return
+        }
+        envFingerprint = fingerprintCredentials(state.config.channelId, credentials)
+        if (state.credentialFingerprint !== envFingerprint) {
+          this.#clearEnvReading(state, envFingerprint)
+          this.#publish()
         }
       } else {
         credentials = await this.#withLock(state.config.id, async () => {
@@ -819,7 +901,7 @@ class ChannelsServiceImpl implements ChannelsService {
     } finally {
       release?.()
     }
-    if (outcome) this.#applyOutcome(state, revision, outcome)
+    if (outcome) this.#applyOutcome(state, revision, outcome, envFingerprint)
   }
 
   /* -------------------------------------- rate limiting ------------------------------------ */
@@ -900,8 +982,16 @@ class ChannelsServiceImpl implements ChannelsService {
     return new Error('aborted')
   }
 
-  #applyOutcome(state: InstanceRuntime, revision: number, outcome: ChannelOutcome): void {
+  #applyOutcome(
+    state: InstanceRuntime,
+    revision: number,
+    outcome: ChannelOutcome,
+    envFingerprint?: string
+  ): void {
     if (this.#isStale(state, revision)) return
+    if (state.source === 'env' && envFingerprint !== undefined && state.credentialFingerprint !== envFingerprint) {
+      return
+    }
     if (outcome.ok) {
       state.metric = outcome.metric
       state.lastSuccessAt = this.#isoNow()
@@ -912,7 +1002,10 @@ class ChannelsServiceImpl implements ChannelsService {
         instanceId: state.config.id,
         channelId: state.config.channelId,
         metric: outcome.metric,
-        lastSuccessAt: state.lastSuccessAt
+        lastSuccessAt: state.lastSuccessAt,
+        ...(state.source === 'env' && state.credentialFingerprint
+          ? { credentialFingerprint: state.credentialFingerprint }
+          : {})
       })
       this.#queueCachePersist()
       this.#schedule(state, this.#intervalDelay(state))
@@ -1039,7 +1132,10 @@ class ChannelsServiceImpl implements ChannelsService {
           instanceId: state.config.id,
           channelId: state.config.channelId,
           metric: state.metric,
-          lastSuccessAt: state.lastSuccessAt
+          lastSuccessAt: state.lastSuccessAt,
+          ...(state.source === 'env' && state.credentialFingerprint
+            ? { credentialFingerprint: state.credentialFingerprint }
+            : {})
         })
       }
     }

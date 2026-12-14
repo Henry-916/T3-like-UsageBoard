@@ -1073,3 +1073,153 @@ test('persists env instance toggles across restarts and drops vanished env vars 
   const afterDrop = await service2.refresh()
   expect(afterDrop.states).toHaveLength(0)
 })
+
+test('switching DEEPSEEK_API_KEY clears old balance reading and cache across runtime and restarts', async () => {
+  const env: Record<string, string | undefined> = { DEEPSEEK_API_KEY: 'sk-env-account-a' }
+  const h1 = await createHarness({ readEnv: (name) => env[name] })
+  await h1.start()
+  await flush()
+
+  expect(h1.service.getReport().states[0]).toMatchObject({
+    instanceId: 'env:deepseek',
+    metric: { kind: 'wallet_balance', balances: [{ currency: 'CNY', totalCents: '4820' }] },
+    issue: null,
+    stale: false
+  })
+  expect((await readCache(h1.userData)).entries['env:deepseek']?.metric).toMatchObject({ kind: 'wallet_balance' })
+
+  // Switch to Key B which fails with 401: Key A's ¥48.20 must never remain visible or cached.
+  env.DEEPSEEK_API_KEY = 'sk-env-account-b'
+  h1.fetch.queue.push(async () => new Response('{}', { status: 401 }))
+  const afterSwitch = await h1.service.refresh()
+  expect(afterSwitch.states[0]).toMatchObject({
+    instanceId: 'env:deepseek',
+    metric: null,
+    lastSuccessAt: null,
+    stale: false,
+    issue: { code: 'auth_failed' }
+  })
+  expect(h1.fetch.calls.at(-1)?.authorization).toBe('Bearer sk-env-account-b')
+  expect((await readCache(h1.userData)).entries['env:deepseek']).toBeUndefined()
+
+  // Recover with Key A so cache holds Key A's fingerprinted balance, then restart.
+  env.DEEPSEEK_API_KEY = 'sk-env-account-a'
+  await h1.service.refresh()
+  expect((await readCache(h1.userData)).entries['env:deepseek']?.metric).toMatchObject({ kind: 'wallet_balance' })
+  h1.service.stop()
+
+  // Restarting with the SAME Key A reuses the cached balance before the first fetch resolves.
+  const sameKeyFetch = createSignalFetchHarness()
+  const serviceSameKey = createChannelsService({
+    userData: h1.userData,
+    fetch: sameKeyFetch.fetch,
+    encrypt,
+    decrypt,
+    onUpdated: () => {},
+    random: () => 0.5,
+    readEnv: (name) => env[name]
+  })
+  services.push(serviceSameKey)
+  await serviceSameKey.start()
+  expect(serviceSameKey.getReport().states[0]?.metric).toMatchObject({
+    kind: 'wallet_balance',
+    balances: [{ currency: 'CNY', totalCents: '4820' }]
+  })
+  serviceSameKey.stop()
+
+  // Restarting with Key B discards Key A's cached balance even if Key B fails with 401.
+  env.DEEPSEEK_API_KEY = 'sk-env-account-b'
+  const changedKeyFetch = createFetchHarness()
+  changedKeyFetch.queue.push(async () => new Response('{}', { status: 401 }))
+  const serviceChangedKey = createChannelsService({
+    userData: h1.userData,
+    fetch: changedKeyFetch.fetch,
+    encrypt,
+    decrypt,
+    onUpdated: () => {},
+    random: () => 0.5,
+    readEnv: (name) => env[name]
+  })
+  services.push(serviceChangedKey)
+  await serviceChangedKey.start()
+  expect(serviceChangedKey.getReport().states[0]?.metric).toBeNull()
+  await flush()
+  expect(serviceChangedKey.getReport().states[0]).toMatchObject({
+    metric: null,
+    lastSuccessAt: null,
+    stale: false,
+    issue: { code: 'auth_failed' }
+  })
+})
+
+test('a late in-flight response for the previous env key cannot poison the new env key state', async () => {
+  const env: Record<string, string | undefined> = { DEEPSEEK_API_KEY: 'sk-env-old' }
+  const h = await createHarness({ readEnv: (name) => env[name] })
+  await h.start()
+  await flush()
+
+  const oldRequest = deferred<Response>()
+  h.fetch.queue.push(async () => await oldRequest.promise)
+  const oldRefresh = h.service.refresh({ instanceId: 'env:deepseek' })
+  await flush()
+  expect(h.fetch.calls.at(-1)?.authorization).toBe('Bearer sk-env-old')
+
+  // Switch env key while the old request is still in-flight, and refresh the env instance.
+  env.DEEPSEEK_API_KEY = 'sk-env-new'
+  h.fetch.queue.push(async () => new Response('{}', { status: 401 }))
+  const newReport = await h.service.refresh({ instanceId: 'env:deepseek' })
+  expect(newReport.states[0]).toMatchObject({
+    instanceId: 'env:deepseek',
+    metric: null,
+    lastSuccessAt: null,
+    stale: false,
+    issue: { code: 'auth_failed' }
+  })
+  expect(h.fetch.calls.at(-1)?.authorization).toBe('Bearer sk-env-new')
+
+  // Key A's stale response arrives late: it must be dropped completely.
+  oldRequest.resolve(deepseekBalance('99.99'))
+  await oldRefresh
+  await flush()
+
+  expect(h.service.getReport().states[0]).toMatchObject({
+    instanceId: 'env:deepseek',
+    metric: null,
+    lastSuccessAt: null,
+    stale: false,
+    issue: { code: 'auth_failed' }
+  })
+  expect((await readCache(h.userData)).entries['env:deepseek']).toBeUndefined()
+})
+
+test('tray pinnedOnly refresh starts automatic polling for newly discovered unpinned env accounts', async () => {
+  const env: Record<string, string | undefined> = {}
+  const h = await createHarness({ readEnv: (name) => env[name] })
+  await h.start()
+  await flush()
+  expect(h.service.getReport().states).toEqual([])
+  expect(h.fetch.calls).toHaveLength(0)
+
+  // Add DEEPSEEK_API_KEY after startup and trigger tray refresh (pinnedOnly: true).
+  env.DEEPSEEK_API_KEY = 'sk-env-late-discovered'
+  const discovered = await h.service.refresh({ pinnedOnly: true })
+  expect(discovered.states).toHaveLength(1)
+  expect(discovered.states[0]).toMatchObject({
+    instanceId: 'env:deepseek',
+    source: 'env',
+    enabled: true,
+    pinToTray: false
+  })
+
+  // The newly discovered env account runs its own scheduled initial poll and keeps polling.
+  await flush()
+  expect(h.fetch.calls).toHaveLength(1)
+  expect(h.fetch.calls[0]?.authorization).toBe('Bearer sk-env-late-discovered')
+  expect(h.service.getReport().states[0]?.metric).toMatchObject({
+    kind: 'wallet_balance',
+    balances: [{ currency: 'CNY', totalCents: '4820' }]
+  })
+
+  await advance(15 * 60_000)
+  expect(h.fetch.calls).toHaveLength(2)
+})

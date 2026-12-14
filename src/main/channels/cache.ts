@@ -15,6 +15,7 @@ export interface CachedChannelReading {
   channelId: string
   metric: QuotaMetric
   lastSuccessAt: string
+  credentialFingerprint?: string
 }
 
 export interface ChannelsCacheStore {
@@ -105,11 +106,16 @@ export function createChannelsCacheStore(options: ChannelsCacheStoreOptions): Ch
       // edited on disk can never smuggle an out-of-range reading into the UI.
       const metric = quotaMetricSchema.safeParse(row.metric)
       if (!metric.success) continue
+      const credentialFingerprint =
+        typeof row.credentialFingerprint === 'string' && row.credentialFingerprint.length > 0
+          ? row.credentialFingerprint
+          : undefined
       entries.set(instance.data, {
         instanceId: instance.data,
         channelId: channel.data,
         metric: metric.data,
-        lastSuccessAt: row.lastSuccessAt
+        lastSuccessAt: row.lastSuccessAt,
+        ...(credentialFingerprint ? { credentialFingerprint } : {})
       })
     }
     if (pruneExpiredVouchers(now())) await persist().catch(() => undefined)
