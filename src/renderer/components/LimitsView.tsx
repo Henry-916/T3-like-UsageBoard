@@ -6,10 +6,11 @@ import { accountProviderOrder, type AccountView, type ConsumeResetCreditOutcome,
 import type { UsageProviderKind } from '../../shared/types'
 import { poolUsageLimits, type PooledLimitAccount, type PooledLimitWindow } from '../../shared/usageLimits'
 import {
-  channelAccountRow, channelAggregate, channelAggregateScopeHint, channelAggregateStatusLabels,
-  channelDateTime, channelIssueMessage, channelLocalDate, channelRowCaption,
-  channelVoucherDetails, channelWalletAvailable, channelWalletDetails, formatChannelMoney,
-  visibleChannelGroups, type ChannelAccountRow, type ChannelGroup
+  channelAccountName, channelAccountRow, channelAggregate, channelAggregateScopeHint,
+  channelAggregateStatusLabels, channelIssueMessage, channelLocalDate, channelRowCaption,
+  channelUpdatedText, channelVoucherDetails, channelWalletAvailable, channelWalletDetails,
+  formatChannelMoney, isSingleWalletGroup, visibleChannelGroups,
+  type ChannelAccountRow, type ChannelGroup
 } from '../channelPresentation'
 import {
   formatLimitPercent, limitDateTime, limitIssueGuidance, limitTimeLeft,
@@ -503,54 +504,146 @@ function ChannelSection({ group, interaction }: {
 }) {
   const titleId = useId()
   const { definition, states } = group
-  const aggregate = channelAggregate(group)
-  const status = aggregate.status === 'complete' ? null : channelAggregateStatusLabels[aggregate.status]
+  // SPEC 027 §1.1 — the focused balance layout is chosen by channel kind and the
+  // number of enabled accounts on the panel, never by the brand.
+  const single = isSingleWalletGroup(group)
+  const singleState = single ? states[0] : undefined
+  const accountName = singleState ? channelAccountName(singleState) : null
+  const aggregate = single ? null : channelAggregate(group)
+  const status = aggregate && aggregate.status !== 'complete' ? channelAggregateStatusLabels[aggregate.status] : null
   return (
-    <section aria-labelledby={titleId} className="limits-provider channel-provider">
+    <section aria-labelledby={titleId} className="limits-provider channel-provider"
+      data-layout={single ? 'wallet-single' : undefined}>
       <div className="limits-provider-header">
         <h2 id={titleId} className="limits-provider-heading">
           <ChannelMark definition={definition} size={16} />
           {definition.name}
         </h2>
-        <div className="limit-account-pills" role="group" aria-label="账号"
-          style={{ gridTemplateColumns: `repeat(${states.length}, minmax(0, 1fr))` }}>
-          {states.map((state) => (
-            <ChannelAccountPill key={state.instanceId} state={state} definition={definition} interaction={interaction} />
-          ))}
-        </div>
-      </div>
-      <article className="limit-window channel-card" aria-label={`${definition.name}合计`}
-        style={{ '--limit-color': definition.color } as CSSProperties}>
-        <div className="limit-summary channel-summary">
-          <h3 className="limit-window-label">合计</h3>
-          <div className="channel-total" title={channelAggregateScopeHint}>
-            {aggregate.kind === 'wallet' ? (aggregate.walletTotals.length > 0
-              ? aggregate.walletTotals.map((total) => (
-                <span key={total.currency} className="channel-total-amount">
-                  {formatChannelMoney(total.totalCents, total.currency)}
-                </span>
-              ))
-              : <span className="channel-empty-value">—</span>)
-              : aggregate.voucherTotalCents !== null
-                ? <span className="channel-total-amount">{formatChannelMoney(aggregate.voucherTotalCents, 'CNY')}</span>
-                : <span className="channel-empty-value">—</span>}
-            {status && <span className="channel-status" title={channelAggregateScopeHint}>{status}</span>}
+        {singleState && accountName ? (
+          <div className="channel-single-meta">
+            <span className="channel-single-name" title={accountName.full}>
+              {accountName.text}
+              {accountName.env && <span className="sr-only">：{accountName.full}</span>}
+            </span>
+            {singleState.stale && (
+              <span className="channel-single-mark" title="缓存数据，可能已过期">
+                <Clock3 size={11} aria-hidden="true" />
+              </span>
+            )}
+            {singleState.issue && <ChannelIssueMarker state={singleState} interaction={interaction} />}
           </div>
-        </div>
-        <div className="channel-accounts" style={{ gridTemplateColumns: `repeat(${states.length}, minmax(0, 1fr))` }}>
-          {states.map((state) => (
-            <ChannelAccountCell key={state.instanceId} row={channelAccountRow(state, definition)}
-              definition={definition} interaction={interaction} />
-          ))}
-        </div>
-      </article>
-      {states.some((state) => state.issue) && (
-        <span className="sr-only" role="status">
-          {states.filter((state) => state.issue).map((state) => `${state.displayName}读取异常，`).join('')}
-          可在账号胶囊上查看原因并重试
-        </span>
+        ) : (
+          <div className="limit-account-pills" role="group" aria-label="账号"
+            style={{ gridTemplateColumns: `repeat(${states.length}, minmax(0, 1fr))` }}>
+            {states.map((state) => (
+              <ChannelAccountPill key={state.instanceId} state={state} definition={definition} interaction={interaction} />
+            ))}
+          </div>
+        )}
+      </div>
+      {singleState ? (
+        <ChannelWalletCard row={channelAccountRow(singleState, definition)} definition={definition}
+          interaction={interaction} />
+      ) : aggregate && (
+        <>
+          <article className="limit-window channel-card" aria-label={`${definition.name}合计`}
+            style={{ '--limit-color': definition.color } as CSSProperties}>
+            <div className="limit-summary channel-summary">
+              <h3 className="limit-window-label">合计</h3>
+              <div className="channel-total" title={channelAggregateScopeHint}>
+                {aggregate.kind === 'wallet' ? (aggregate.walletTotals.length > 0
+                  ? aggregate.walletTotals.map((total) => (
+                    <span key={total.currency} className="channel-total-amount">
+                      {formatChannelMoney(total.totalCents, total.currency)}
+                    </span>
+                  ))
+                  : <span className="channel-empty-value">—</span>)
+                  : aggregate.voucherTotalCents !== null
+                    ? <span className="channel-total-amount">{formatChannelMoney(aggregate.voucherTotalCents, 'CNY')}</span>
+                    : <span className="channel-empty-value">—</span>}
+                {status && <span className="channel-status" title={channelAggregateScopeHint}>{status}</span>}
+              </div>
+            </div>
+            <div className="channel-accounts" style={{ gridTemplateColumns: `repeat(${states.length}, minmax(0, 1fr))` }}>
+              {states.map((state) => (
+                <ChannelAccountCell key={state.instanceId} row={channelAccountRow(state, definition)}
+                  definition={definition} interaction={interaction} />
+              ))}
+            </div>
+          </article>
+          {states.some((state) => state.issue) && (
+            <span className="sr-only" role="status">
+              {states.filter((state) => state.issue).map((state) => `${state.displayName}读取异常，`).join('')}
+              可在账号胶囊上查看原因并重试
+            </span>
+          )}
+        </>
       )}
     </section>
+  )
+}
+
+/** The only issue entry of the single-account layout: it stays in the title row. */
+function ChannelIssueMarker({ state, interaction }: {
+  state: ChannelInstanceState
+  interaction: SegmentInteraction
+}) {
+  const key = channelIssueKey(state.instanceId)
+  const anchor = (button: HTMLButtonElement): Anchor => ({ key, button })
+  return (
+    <button type="button" className="channel-single-alert" data-issue="true"
+      aria-controls={interaction.id} aria-expanded={interaction.openKey === key}
+      aria-label={`查看 ${state.displayName} 的读取异常`} title="查看读取异常"
+      onPointerEnter={(event) => { if (event.pointerType !== 'touch') interaction.enter(anchor(event.currentTarget)) }}
+      onPointerLeave={(event) => { if (event.pointerType !== 'touch') interaction.leave(anchor(event.currentTarget)) }}
+      onFocus={(event) => interaction.focus(anchor(event.currentTarget))}
+      onBlur={(event) => interaction.blur(anchor(event.currentTarget), event.relatedTarget)}
+      onClick={(event) => interaction.click(anchor(event.currentTarget), event.detail === 0)}
+      onKeyDown={(event) => interaction.keyDown(event, key)}>
+      {state.refreshing
+        ? <LoaderCircle size={12} className="limit-pill-warning motion-safe:animate-spin" aria-hidden="true" />
+        : <TriangleAlert size={12} className="limit-pill-warning" aria-hidden="true" />}
+    </button>
+  )
+}
+
+/**
+ * SPEC 027 §1.1 — one enabled wallet account: no 合计, no repeated amount and no
+ * decorative bar. The whole card is one focusable trigger and keeps the existing
+ * hover/focus/click/close behaviour.
+ */
+function ChannelWalletCard({ row, definition, interaction }: {
+  row: ChannelAccountRow
+  definition: ChannelDefinition
+  interaction: SegmentInteraction
+}) {
+  const key = channelAccountKey(row.state.instanceId)
+  const anchor = (button: HTMLButtonElement): Anchor => ({ key, button })
+  const open = interaction.openKey === key
+  const hasAmounts = row.hasReading && row.walletLines.length > 0
+  return (
+    <button type="button" className="channel-wallet-card"
+      data-issue={row.state.issue ? 'true' : undefined} data-empty={hasAmounts ? undefined : 'true'}
+      style={{ '--limit-color': definition.color } as CSSProperties}
+      aria-label={channelRowCaption(row, definition)} aria-controls={interaction.id} aria-expanded={open}
+      onPointerEnter={(event) => { if (event.pointerType !== 'touch') interaction.enter(anchor(event.currentTarget)) }}
+      onPointerLeave={(event) => { if (event.pointerType !== 'touch') interaction.leave(anchor(event.currentTarget)) }}
+      onFocus={(event) => interaction.focus(anchor(event.currentTarget))}
+      onBlur={(event) => interaction.blur(anchor(event.currentTarget), event.relatedTarget)}
+      onClick={(event) => interaction.click(anchor(event.currentTarget), event.detail === 0)}
+      onKeyDown={(event) => interaction.keyDown(event, key)}>
+      <span className="channel-wallet-label">余额</span>
+      {hasAmounts
+        ? <span className="channel-wallet-amounts">
+          {row.walletLines.map((line) => (
+            <span key={line.currency} className="channel-wallet-amount">
+              {formatChannelMoney(line.totalCents, line.currency)}
+            </span>
+          ))}
+        </span>
+        : <span className="channel-wallet-empty">暂无有效余额</span>}
+      {row.state.stale && <span className="channel-wallet-note">缓存数据，可能已过期</span>}
+    </button>
   )
 }
 
@@ -559,10 +652,14 @@ function ChannelAccountPill({ state, definition, interaction }: {
   definition: ChannelDefinition
   interaction: SegmentInteraction
 }) {
-  const name = <span className="limit-pill-name">{state.displayName}</span>
+  const accountName = channelAccountName(state)
+  const name = <>
+    <span className="limit-pill-name">{accountName.text}</span>
+    {accountName.env && <span className="sr-only">：{accountName.full}</span>}
+  </>
   if (!state.issue) {
     return (
-      <span className="limit-account-pill" title={`${definition.name} · ${state.displayName}`}>
+      <span className="limit-account-pill" title={`${definition.name} · ${accountName.full}`}>
         {name}
         {state.stale && <Clock3 size={11} className="limit-badge-muted" aria-hidden="true" />}
       </span>
@@ -645,7 +742,8 @@ export function ChannelDetails({ id, definition, state }: {
   const multiCurrency = wallet.length > 1
   const available = channelWalletAvailable(metric)
   const vouchers = channelVoucherDetails(metric)
-  const updated = channelDateTime(state.lastSuccessAt)
+  const updated = channelUpdatedText(state.lastSuccessAt)
+  const currencySuffix = (currency: string) => multiCurrency ? `（${currency}）` : ''
   return (
     <>
       <h4 id={id}>
@@ -653,41 +751,42 @@ export function ChannelDetails({ id, definition, state }: {
         <span className="limit-account-name" title={state.displayName}>{state.displayName}</span>
       </h4>
       {metric?.kind === 'wallet_balance' && (
-        <dl className="limit-metrics">
+        <dl className="limit-metrics channel-detail-metrics">
           {wallet.map((balance) => (
-            <Detail key={`${balance.currency}-total`} label={multiCurrency ? `${balance.currency} 总余额` : '总余额'}>
+            <Detail key={`${balance.currency}-total`} label={`余额${currencySuffix(balance.currency)}`}>
               {formatChannelMoney(balance.totalCents, balance.currency)}
             </Detail>
           ))}
           {wallet.filter((balance) => balance.cashCents !== undefined).map((balance) => (
-            <Detail key={`${balance.currency}-cash`} label={multiCurrency ? `${balance.currency} 充值余额` : '充值余额'}>
+            <Detail key={`${balance.currency}-cash`} label={`充值${currencySuffix(balance.currency)}`}>
               {formatChannelMoney(balance.cashCents, balance.currency)}
             </Detail>
           ))}
           {wallet.filter((balance) => balance.grantCents !== undefined).map((balance) => (
-            <Detail key={`${balance.currency}-grant`} label={multiCurrency ? `${balance.currency} 赠金余额` : '赠金余额'}>
+            <Detail key={`${balance.currency}-grant`} label={`赠金${currencySuffix(balance.currency)}`}>
               {formatChannelMoney(balance.grantCents, balance.currency)}
             </Detail>
           ))}
-          {available !== undefined && (
-            <Detail label="可用状态">{available ? '可用' : '当前不可用于 API 调用'}</Detail>
+          {available === false && (
+            <Detail label="可用状态">当前不可用于 API 调用</Detail>
           )}
         </dl>
       )}
       {metric?.kind === 'expiring_vouchers' && (
         vouchers.length > 0 ? (
-          <ul className="channel-voucher-list" aria-label="有效代金券">
+          <ul className="channel-voucher-list" data-count={vouchers.length} aria-label="有效代金券">
             {vouchers.map((voucher, index) => (
               <li key={`${voucher.expiresAt}-${index}`} className="channel-voucher">
-                <div className="channel-voucher-main">
-                  <strong>{formatChannelMoney(voucher.balanceCents, 'CNY')}</strong>
-                  <span>面额 {formatChannelMoney(voucher.nominalCents, 'CNY')}</span>
-                </div>
-                <p className="channel-voucher-meta">到期 {voucher.expiresOn ?? '—'}</p>
+                <p className="channel-voucher-title">{voucher.description ?? '代金券'}</p>
+                <p className="channel-voucher-amounts">
+                  <span>{formatChannelMoney(voucher.balanceCents, 'CNY')}</span>
+                  <span aria-hidden="true">/</span>
+                  <span>{formatChannelMoney(voucher.nominalCents, 'CNY')}</span>
+                </p>
+                <p className="channel-voucher-meta">{voucher.expiresOn ?? '—'} 到期</p>
                 {voucher.applicableProducts && (
-                  <p className="channel-voucher-meta">适用范围 {voucher.applicableProducts}</p>
+                  <p className="channel-voucher-meta">{voucher.applicableProducts}</p>
                 )}
-                {voucher.description && <p className="channel-voucher-meta">说明 {voucher.description}</p>}
               </li>
             ))}
           </ul>
@@ -695,10 +794,10 @@ export function ChannelDetails({ id, definition, state }: {
       )}
       {!metric && <p className="limit-issue-guidance">暂无有效余额</p>}
       {(updated || state.stale) && (
-        <dl className="limit-metrics channel-updated">
-          {updated && <Detail label="最近更新时间"><time dateTime={state.lastSuccessAt!}>{updated}</time></Detail>}
-          {state.stale && <Detail label="状态">缓存数据，等待下次刷新</Detail>}
-        </dl>
+        <p className="channel-updated">
+          {updated && <time dateTime={state.lastSuccessAt!}>{updated}</time>}
+          {state.stale && <span>缓存数据，可能已过期</span>}
+        </p>
       )}
     </>
   )

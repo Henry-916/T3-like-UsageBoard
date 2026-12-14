@@ -279,26 +279,26 @@ function localParts(value: string | null | undefined): Date | null {
 
 const pad = (value: number) => String(value).padStart(2, '0')
 
-/** Local time zone `YYYY-MM-DD` (the main panel's expiry format). */
+/** Local time zone `YYYY-MM-DD`; the one expiry format shared by panel, details and tray. */
 export function channelLocalDate(value: string | null | undefined): string | null {
   const date = localParts(value)
   return date ? `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}` : null
 }
 
-/** Local time zone `YYYY/MM/DD` (the tray's compact expiry format). */
-export function channelTrayDate(value: string | null | undefined): string | null {
+/**
+ * SPEC 027 §4 — `更新于 17:43` for today, `更新于 12-13 17:43` in the same year and
+ * `更新于 2025-12-13 17:43` across years. Nothing is invented when no read succeeded.
+ */
+export function channelUpdatedText(value: string | null | undefined, now = Date.now()): string | null {
   const date = localParts(value)
-  return date ? `${date.getFullYear()}/${pad(date.getMonth() + 1)}/${pad(date.getDate())}` : null
-}
-
-const dateTimeFormat = new Intl.DateTimeFormat('zh-CN', {
-  year: 'numeric', month: '2-digit', day: '2-digit',
-  hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
-})
-
-export function channelDateTime(value: string | null | undefined): string | null {
-  const at = value ? Date.parse(value) : NaN
-  return Number.isFinite(at) ? dateTimeFormat.format(at) : null
+  if (!date) return null
+  const current = new Date(now)
+  const time = `${pad(date.getHours())}:${pad(date.getMinutes())}`
+  const sameDay = date.getFullYear() === current.getFullYear() &&
+    date.getMonth() === current.getMonth() && date.getDate() === current.getDate()
+  if (sameDay) return `更新于 ${time}`
+  const day = `${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+  return `更新于 ${date.getFullYear() === current.getFullYear() ? day : `${date.getFullYear()}-${day}`} ${time}`
 }
 
 const issueMessages: Record<ChannelErrorCode, string> = {
@@ -398,7 +398,45 @@ export function trayChannelAmountText(row: ChannelAccountRow): string {
 
 export function trayChannelDateText(row: ChannelAccountRow): string {
   if (row.kind !== 'vouchers' || !row.hasReading) return '—'
-  return channelTrayDate(row.voucherEarliestExpiry) ?? '—'
+  return channelLocalDate(row.voucherEarliestExpiry) ?? '—'
+}
+
+/**
+ * SPEC 027 §2 — a host-discovered env account shows 「环境变量」 everywhere while the
+ * variable name stays reachable as the tooltip and the accessible description.
+ * Manual accounts are never rewritten, even when they share the same name.
+ */
+export interface ChannelAccountName {
+  text: string
+  full: string
+  env: boolean
+}
+
+export function channelAccountName(state: ChannelInstanceState): ChannelAccountName {
+  const env = state.source === 'env'
+  return { text: env ? '环境变量' : state.displayName, full: state.displayName, env }
+}
+
+/** SPEC 027 §1.1 — one enabled wallet account uses the focused balance layout. */
+export function isSingleWalletGroup(group: ChannelGroup): boolean {
+  return group.definition.mapping.kind === 'wallet_balance' && group.states.length === 1
+}
+
+/**
+ * SPEC 027 §2 — the tray must show the full variable name on hover even when
+ * 「环境变量」 is short enough not to be truncated.
+ */
+export interface ChannelNameTooltip {
+  text: string
+  onlyIfTruncated: boolean
+}
+
+export function trayChannelNameTooltip(state: ChannelInstanceState, issue = ''): ChannelNameTooltip {
+  const accountName = channelAccountName(state)
+  return {
+    text: issue ? `${accountName.full} · ${issue}` : accountName.full,
+    onlyIfTruncated: !issue && !accountName.env
+  }
 }
 
 export function channelAccountLabel(state: ChannelInstanceState, definition: ChannelDefinition): string {
@@ -406,7 +444,7 @@ export function channelAccountLabel(state: ChannelInstanceState, definition: Cha
 }
 
 export function channelRowCaption(row: ChannelAccountRow, definition: ChannelDefinition): string {
-  const parts = [row.state.displayName]
+  const parts = [row.state.source === 'env' ? `环境变量 ${row.state.displayName}` : row.state.displayName]
   if (row.kind === 'wallet') {
     parts.push(row.hasReading
       ? `${row.walletLines.map(line => formatChannelMoney(line.totalCents, line.currency)).join('，')}`

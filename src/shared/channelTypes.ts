@@ -109,6 +109,8 @@ export type ChannelCredentialField = z.infer<typeof channelCredentialFieldSchema
 
 export const channelSetupGuideSchema = z.strictObject({
   title: z.string().trim().min(1).max(200),
+  /** SPEC 027 §3.2 — optional lead line shown before the numbered steps. */
+  note: z.string().trim().min(1).max(2000).optional(),
   steps: z.array(z.string().trim().min(1).max(2000)).min(1).max(20),
   copyableLabel: z.string().trim().min(1).max(120).optional(),
   copyableText: z.string().max(8000).optional()

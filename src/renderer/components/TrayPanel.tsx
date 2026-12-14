@@ -4,8 +4,8 @@ import type { ChannelDefinition, ChannelInstanceState } from '../../shared/chann
 import type { UsageProviderKind } from '../../shared/types'
 import { accountSwitchErrorMessage } from '../accountSwitchErrors'
 import {
-  channelAccountRow, channelIssueMessage, channelRowCaption, pinnedChannelGroups,
-  trayChannelAmountText, trayChannelDateText, type ChannelGroup
+  channelAccountName, channelAccountRow, channelIssueMessage, channelRowCaption, pinnedChannelGroups,
+  trayChannelAmountText, trayChannelDateText, trayChannelNameTooltip, type ChannelGroup
 } from '../channelPresentation'
 import { useChannelsData } from '../hooks/useChannelsData'
 import { useVisibleNow } from '../hooks/useVisibleNow'
@@ -366,7 +366,9 @@ function TrayChannelRow({ state, definition, showTooltip, hideTooltip }: {
   hideTooltip: (key: string) => void
 }) {
   const row = channelAccountRow(state, definition)
+  const accountName = channelAccountName(state)
   const issue = state.issue ? channelIssueMessage(state.issue) : ''
+  const nameTooltip = trayChannelNameTooltip(state, issue)
   const amount = trayChannelAmountText(row)
   const date = trayChannelDateText(row)
   const ratio = row.kind === 'vouchers' && row.hasReading ? row.voucherRatioPercent : null
@@ -380,10 +382,14 @@ function TrayChannelRow({ state, definition, showTooltip, hideTooltip }: {
       data-channel-kind={row.kind} data-issue={state.issue ? 'true' : undefined}
       data-empty={!row.hasReading ? 'true' : undefined}>
       <span className="tray-ellipsis tray-channel-name"
-        onPointerEnter={(event) => showTooltip(nameKey, issue ? `${state.displayName} · ${issue}` : state.displayName, event, !issue)}
+        onPointerEnter={(event) => showTooltip(nameKey, nameTooltip.text,
+          event, nameTooltip.onlyIfTruncated)}
         onPointerLeave={() => hideTooltip(nameKey)}>
         {state.issue && <TriangleAlert size={11} className="tray-channel-warning" aria-hidden="true" />}
-        <span className="tray-ellipsis">{state.displayName}</span>
+        <span className="tray-ellipsis">
+          {accountName.text}
+          {accountName.env && <span className="sr-only">：{accountName.full}</span>}
+        </span>
       </span>
       <span className="tray-channel-aux">
         {ratio !== null && (

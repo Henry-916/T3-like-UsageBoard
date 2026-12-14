@@ -69,13 +69,14 @@ export const builtinDefinitions: ChannelDefinition[] = [
       }
     ],
     setupGuide: {
-      title: '使用 RAM 只读账号查询代金券',
+      title: '如何获取 AccessKey？',
+      note: '仅支持阿里云中国站人民币账号。',
       steps: [
-        '仅支持人民币结算的中国站账号，金额按 CNY 展示。',
-        '在阿里云 RAM 控制台创建一个只读子账号，并只授予 bss:DescribeCoupons 权限。',
-        '为该子账号创建 AccessKey，填入下方表单；AccessKey Secret 仅保存在本机加密凭证中。'
+        '在阿里云 RAM 控制台创建子用户。',
+        '仅授予查询代金券的权限（bss:DescribeCoupons）。',
+        '为该子用户创建 AccessKey，将 ID 和 Secret 填入上方表单。'
       ],
-      copyableLabel: '复制最小权限策略',
+      copyableLabel: '复制权限策略',
       copyableText:
         '{"Version":"1","Statement":[{"Effect":"Allow","Action":["bss:DescribeCoupons"],"Resource":["*"]}]}'
     },

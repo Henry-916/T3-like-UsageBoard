@@ -4,6 +4,7 @@ import {
   type FormEvent, type Ref
 } from 'react'
 import type { ChannelDefinition, ChannelsReport } from '../../shared/channelTypes'
+import { channelAccountName, channelUpdatedText } from '../channelPresentation'
 import { useChannelsData } from '../hooks/useChannelsData'
 import { ChannelMark } from './ChannelMark'
 
@@ -15,10 +16,6 @@ type Tone = 'quiet' | 'warning'
 
 type Editing = { channelId: string; instanceId?: string; initialName: string }
 type Draft = { displayName: string; credentials: Record<string, string> }
-
-const momentFormat = new Intl.DateTimeFormat('zh-CN', {
-  month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false
-})
 
 /**
  * Every message shown here is local copy. Upstream text never reaches the
@@ -52,16 +49,10 @@ function issueLabel(code: string): string {
   return issueLabels[code] ?? issueLabels.unknown
 }
 
-function formatMoment(value: string | null): string {
-  if (!value) return ''
-  const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? '' : momentFormat.format(date)
-}
-
 function refreshLabel(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds <= 0) return '定期自动更新'
+  if (!Number.isFinite(seconds) || seconds <= 0) return '定期自动刷新'
   const minutes = Math.max(1, Math.round(seconds / 60))
-  return minutes >= 60 && minutes % 60 === 0 ? `每 ${minutes / 60} 小时自动更新` : `每 ${minutes} 分钟自动更新`
+  return minutes >= 60 && minutes % 60 === 0 ? `每 ${minutes / 60} 小时刷新` : `每 ${minutes} 分钟刷新`
 }
 
 function isDirty(editing: Editing | null, draft: Draft): boolean {
@@ -79,13 +70,13 @@ function saveErrorText(error: unknown): string {
 }
 
 function statusOf(state: ChannelState): { tone: Tone; text: string } {
-  if (state.refreshing) return { tone: 'quiet', text: '正在更新读数…' }
-  if (!state.enabled) return { tone: 'quiet', text: '已停用，不再自动更新' }
+  if (state.refreshing) return { tone: 'quiet', text: '正在刷新余额…' }
+  if (!state.enabled) return { tone: 'quiet', text: '已停用，不再自动刷新' }
   const issue = state.issue
   if (issue) return { tone: 'warning', text: issueLabel(issue.code) }
-  if (state.stale) return { tone: 'warning', text: '读数可能已过期' }
-  const at = formatMoment(state.lastSuccessAt)
-  return at ? { tone: 'quiet', text: `最近更新 ${at}` } : { tone: 'quiet', text: '等待首次更新' }
+  const at = channelUpdatedText(state.lastSuccessAt)
+  if (state.stale) return { tone: 'warning', text: at ? `余额可能已过期 · ${at}` : '余额可能已过期' }
+  return at ? { tone: 'quiet', text: at } : { tone: 'quiet', text: '等待首次刷新' }
 }
 
 function ChannelRow({ state, expanded, busy, onEdit, onToggle, onPin, onRemove, onRemoved }: {
@@ -103,6 +94,7 @@ function ChannelRow({ state, expanded, busy, onEdit, onToggle, onPin, onRemove, 
   const [removing, setRemoving] = useState(false)
   const disabled = busy || removing
   const isEnv = state.source === 'env'
+  const accountName = channelAccountName(state)
   const status = statusOf(state)
 
   function cancelRemove() {
@@ -124,7 +116,10 @@ function ChannelRow({ state, expanded, busy, onEdit, onToggle, onPin, onRemove, 
     <li className="channel-row" data-enabled={state.enabled}>
       <div className="channel-line">
         <div className="channel-ident">
-          <span className="channel-name" title={state.displayName}>{state.displayName}</span>
+          <span className="channel-name" title={accountName.full}>
+            {accountName.text}
+            {accountName.env && <span className="sr-only">：{accountName.full}</span>}
+          </span>
           <span className="channel-status" data-tone={status.tone}>
             {state.refreshing && <LoaderCircle size={11} className="motion-safe:animate-spin" aria-hidden="true" />}
             {status.text}
@@ -181,6 +176,7 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
   const [actionError, setActionError] = useState('')
   const [leaveNotice, setLeaveNotice] = useState(false)
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle')
+  const [guideOpen, setGuideOpen] = useState(false)
   const [pendingIds, setPendingIds] = useState<ReadonlySet<string>>(() => new Set())
   const [removingId, setRemovingId] = useState<string | null>(null)
   const formId = useId()
@@ -255,6 +251,9 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
     setActionError('')
     setRevealed({})
     setCopyState('idle')
+    // SPEC 027 §3.2 — the guide opens for a new form and folds for an existing one;
+    // nothing below re-initialises it while this form stays open.
+    setGuideOpen(!next.instanceId)
     setEditing(next)
     setDraft({ displayName: next.initialName, credentials: {} })
   }
@@ -268,6 +267,7 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
     setFormError('')
     setLeaveNotice(false)
     setCopyState('idle')
+    setGuideOpen(false)
     if (restoreFocus) trigger?.focus()
   }
 
@@ -289,7 +289,7 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
     if (!definition) return
     const displayName = draft.displayName.trim()
     if (!displayName) {
-      setFormError('请填写备注名。')
+      setFormError('请填写账号名称。')
       nameField.current?.focus()
       return
     }
@@ -375,19 +375,14 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
 
     return (
       <form className="channel-form" onSubmit={(event) => void submitForm(event)} noValidate
-        aria-label={adding ? `添加${definition.name}账号` : `编辑${current.initialName}`}>
-        <div className="channel-form-head">
-          <ChannelMark definition={definition} size={22} />
-          <div className="channel-form-title">
-            <strong>{adding ? `添加${definition.name}账号` : `编辑「${current.initialName}」`}</strong>
-            <span>{refreshLabel(definition.refreshIntervalSec)}</span>
-          </div>
-        </div>
+        aria-label={`${adding ? '添加' : '编辑'}${definition.name}账号`}>
+        <strong className="channel-form-heading">{adding ? '添加账号' : '编辑账号'}</strong>
         <div className="channel-form-fields">
           <div className="channel-field channel-field-name">
-            <label htmlFor={fieldId('display-name')}>备注名</label>
+            <label htmlFor={fieldId('display-name')}>账号名称</label>
             <input ref={nameField} id={fieldId('display-name')} type="text" value={draft.displayName}
               maxLength={32} autoComplete="off" spellCheck={false} placeholder="例如：主账号"
+              required aria-required="true"
               onChange={(event) => {
                 const value = event.currentTarget.value
                 setDraft((state) => ({ ...state, displayName: value }))
@@ -406,7 +401,7 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
                   else credentialFields.current.delete(field.key)
                 }} id={fieldId(field.key)} type={field.secret && !revealed[field.key] ? 'password' : 'text'}
                   value={draft.credentials[field.key] ?? ''} autoComplete="off" spellCheck={false}
-                  placeholder={!adding && field.secret ? '留空则沿用已保存的凭据' : field.placeholder ?? ''}
+                  placeholder={field.placeholder ?? ''}
                   onChange={(event) => {
                     const value = event.currentTarget.value
                     setDraft((state) => ({ ...state, credentials: { ...state.credentials, [field.key]: value } }))
@@ -425,22 +420,25 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
             </div>
           ))}
         </div>
-        {!adding && <p className="channel-form-note">凭据留空则沿用已保存的密文，填写后会覆盖旧值。</p>}
+        {!adding && <p className="channel-form-note">留空的凭据字段将保留原值。</p>}
         {guide && (
-          <div className="channel-guide">
-            <span className="channel-guide-title">{guide.title}</span>
-            {guide.steps.length > 0 && <ol>{guide.steps.map((step) => <li key={step}>{step}</li>)}</ol>}
-            {guide.copyableText && (
-              <div className="channel-guide-copy">
-                <code>{guide.copyableText}</code>
-                <button type="button" className="action-button channel-guide-button"
-                  onClick={() => void copyPolicy(guide.copyableText ?? '')}>
-                  {copyState === 'copied' ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
-                  {copyLabel}
-                </button>
-              </div>
-            )}
-          </div>
+          <details className="channel-guide" open={guideOpen}
+            onToggle={(event) => setGuideOpen(event.currentTarget.open)}>
+            <summary className="channel-guide-summary">{guide.title}</summary>
+            <div className="channel-guide-body">
+              {guide.note && <p className="channel-guide-note">{guide.note}</p>}
+              {guide.steps.length > 0 && <ol>{guide.steps.map((step) => <li key={step}>{step}</li>)}</ol>}
+              {guide.copyableText && (
+                <div className="channel-guide-copy">
+                  <button type="button" className="action-button channel-guide-button"
+                    onClick={() => void copyPolicy(guide.copyableText ?? '')}>
+                    {copyState === 'copied' ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+                    {copyLabel}
+                  </button>
+                </div>
+              )}
+            </div>
+          </details>
         )}
         {formError && <p className="channel-form-error" role="alert">{formError}</p>}
         {leaveNotice && (
@@ -465,9 +463,6 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
 
   return (
     <div className="channels-page" aria-busy={saving}>
-      <p className="channels-intro">
-        为支持的渠道添加多个账号。凭据经系统加密后只保存在本机，不会上传，也不影响本机原有的账号配置。
-      </p>
       {actionError && <p className="channels-alert" role="alert">{actionError}</p>}
       {groups.map((definition: ChannelDefinition) => {
         const instances = states.filter((state: ChannelState) => state.channelId === definition.id)
@@ -491,6 +486,7 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
                 添加账号
               </button>
             </header>
+            {adding && renderForm(definition)}
             {instances.length === 0 && !adding &&
               <p className="channel-empty">尚未添加账号。添加后可在「账号」页查看余额。</p>}
             {instances.length > 0 && (
@@ -511,7 +507,6 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
                 ))}
               </ul>
             )}
-            {adding && renderForm(definition)}
           </section>
         )
       })}

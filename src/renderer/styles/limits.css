@@ -460,6 +460,108 @@
   line-height: 1.5;
   white-space: nowrap;
 }
+
+/* SPEC 027 §1.1 — one enabled wallet account: the amount sits in a single
+   focusable card, so no 合计, repeated amount or decorative bar is drawn. */
+.limits-view .channel-single-meta {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+  color: var(--color-subtle);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.limits-view .channel-single-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.limits-view .channel-single-mark {
+  display: inline-flex;
+  flex: none;
+  color: var(--color-subtle);
+}
+.limits-view .channel-single-alert {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 1px solid rgb(254 154 0 / 0.32);
+  border-radius: 999px;
+  background: transparent;
+  box-shadow: none;
+}
+.limits-view .channel-single-alert:is(:hover, :focus-visible) {
+  border-color: rgb(254 154 0 / 0.55);
+  background: var(--control);
+  outline: none;
+}
+.limits-view .channel-single-alert:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.limits-view .channel-wallet-card {
+  display: grid;
+  justify-items: start;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid color-mix(in srgb, var(--limit-color, #fff) 26%,
+    var(--color-card-border, rgb(255 255 255 / 0.08)));
+  border-radius: 8px;
+  background: linear-gradient(90deg,
+    color-mix(in srgb, var(--limit-color, #fff) 7%, transparent),
+    transparent 48%);
+  color: var(--color-ink);
+  text-align: start;
+  box-shadow: none;
+}
+.limits-view .channel-wallet-card:is([aria-expanded="true"], :hover) {
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.14);
+}
+.limits-view .channel-wallet-card:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+  z-index: 1;
+}
+.limits-view .channel-wallet-card[data-issue="true"] {
+  box-shadow: inset 0 0 0 1px rgb(254 154 0 / 0.22);
+}
+.limits-view .channel-wallet-card[data-issue="true"]:is([aria-expanded="true"], :hover) {
+  box-shadow: inset 0 0 0 1px rgb(254 154 0 / 0.42);
+}
+.limits-view .channel-wallet-label {
+  color: var(--color-subtle);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.limits-view .channel-wallet-amounts { display: grid; gap: 1px; min-width: 0; }
+.limits-view .channel-wallet-amount {
+  color: var(--color-ink);
+  font-size: 1.875rem;
+  font-weight: 600;
+  line-height: 2.25rem;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.limits-view .channel-wallet-empty {
+  color: var(--color-subtle);
+  font-size: 1.875rem;
+  font-weight: 500;
+  line-height: 2.25rem;
+}
+.limits-view .channel-wallet-note {
+  margin-top: 2px;
+  color: var(--color-subtle);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
 .limits-view .channel-accounts { display: grid; min-width: 0; gap: 4px; }
 .limits-view .channel-cell {
   position: relative;
@@ -550,36 +652,56 @@
   min-width: 18rem;
   max-width: min(28rem, calc(100vw - 24px));
 }
+.limits-view .channel-detail-metrics dd { text-align: end; }
 .limits-view .channel-voucher-list {
   display: grid;
-  gap: 8px;
   margin: 8px 0 0;
   padding: 0;
   list-style: none;
 }
-.limits-view .channel-voucher {
-  padding: 8px;
-  border: 1px solid #1f1f1f;
-  border-radius: 6px;
-  background: #141414;
+.limits-view .channel-voucher { display: grid; gap: 2px; min-width: 0; }
+.limits-view .channel-voucher + .channel-voucher {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid #232323;
 }
-.limits-view .channel-voucher-main {
+.limits-view .channel-voucher-title {
+  color: var(--color-ink);
+  font-weight: 500;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.limits-view .channel-voucher-amounts {
   display: flex;
   align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
 }
-.limits-view .channel-voucher-main strong { font-size: 13px; font-variant-numeric: tabular-nums; }
-.limits-view .channel-voucher-main span { color: var(--color-subtle); font-size: 11px; }
+.limits-view .channel-voucher-amounts span:first-child { font-size: 13px; font-weight: 600; }
+.limits-view .channel-voucher-amounts span:nth-child(2) { color: var(--color-subtle); }
 .limits-view .channel-voucher-meta { color: var(--color-subtle); line-height: 1.45; overflow-wrap: anywhere; }
 .limits-view .channel-voucher-empty { margin-top: 8px; color: var(--color-subtle); }
 .limits-view .channel-updated {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
   margin-top: 8px;
   padding-top: 8px;
   border-top: 1px solid #1f1f1f;
+  color: var(--color-subtle);
+  font-size: 11.5px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
 }
 
 @media (width < 700px) {
   .limits-view .limit-window { grid-template-columns: minmax(0, 1fr); }
   .limits-view .limits-provider-header { grid-template-columns: minmax(0, 1fr); gap: 6px; padding-inline: 0; }
+  .limits-view .channel-single-meta { justify-content: flex-start; }
+}
+
+/* SPEC 027 §1.2 — keep the amount and the ratio when a voucher cell gets narrow;
+   the expiry still reads in the popover. */
+@media (width < 520px) {
+  .limits-view .channel-cell-date { display: none; }
 }

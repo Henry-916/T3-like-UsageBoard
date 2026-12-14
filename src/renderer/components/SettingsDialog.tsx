@@ -251,7 +251,7 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
               {activeSection === 'automation-wakeup' &&
                 <p className="settings-subtitle">周额度重置后自动发一条短消息，开启新一轮倒计时</p>}
               {activeSection === 'channels' &&
-                <p className="settings-subtitle">为支持的渠道管理多个账号，凭据加密保存在本机</p>}
+                <p className="settings-subtitle">手动添加的账号凭据仅在本机加密保存。</p>}
             </div>
             <button type="button" className="icon-button dialog-close" aria-label="关闭弹窗" title="关闭 (Esc)"
               disabled={locked} onClick={() => void requestLeave(null)}><X size={16} aria-hidden="true" /></button>

@@ -410,20 +410,13 @@
   padding-bottom: 6px;
 }
 
-/* External channels page (SPEC 025). One group per installed channel, a quiet
-   row per account, and the add/edit form nested in place instead of a dialog. */
+/* External channels page (SPEC 025, refined by SPEC 027). One group per installed
+   channel, a quiet row per account, and the add/edit form nested in place. */
 .channels-page {
   display: grid;
   gap: 22px;
   min-width: 0;
   padding-top: 2px;
-}
-
-.channels-intro {
-  max-width: 52ch;
-  color: var(--color-subtle);
-  font-size: 12px;
-  line-height: 1.55;
 }
 
 .channels-loading {
@@ -652,32 +645,10 @@
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.03);
 }
 
-.channel-form-head {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-width: 0;
-}
-
-.channel-form-title {
-  display: grid;
-  gap: 1px;
-  min-width: 0;
-}
-
-.channel-form-title strong {
+.channel-form-heading {
   color: var(--color-ink);
   font-size: 13px;
   font-weight: 600;
-  line-height: 1.4;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.channel-form-title span {
-  color: var(--color-subtle);
-  font-size: 11.5px;
   line-height: 1.4;
 }
 
@@ -707,7 +678,7 @@
 }
 
 .channel-field-required {
-  color: #6b6b73;
+  color: var(--color-subtle);
   font-size: 10.5px;
 }
 
@@ -724,7 +695,7 @@
 }
 
 .channel-field input::placeholder {
-  color: #6b6b73;
+  color: var(--color-subtle);
 }
 
 .channel-field input:hover:not(:disabled, :focus-visible) {
@@ -780,20 +751,66 @@
 }
 
 .channel-guide {
-  display: grid;
-  gap: 7px;
-  padding: 10px 11px 11px;
+  padding: 0;
   border: 1px solid var(--color-divider);
   border-radius: 7px;
   background: #0a0a0a;
 }
 
-.channel-guide-title {
-  color: #787881;
-  font-size: 11px;
-  letter-spacing: 0.04em;
+.channel-guide-summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 11px;
+  color: var(--color-subtle);
+  font-size: 11.5px;
   line-height: 1.4;
+  list-style: none;
+  cursor: pointer;
   user-select: none;
+}
+
+.channel-guide-summary::-webkit-details-marker {
+  display: none;
+}
+
+.channel-guide-summary::before {
+  content: "";
+  flex: none;
+  inline-size: 0;
+  block-size: 0;
+  border-block: 4px solid transparent;
+  border-inline-start: 5px solid currentColor;
+}
+
+.channel-guide-summary:is(:hover, :focus-visible) {
+  color: var(--color-ink);
+}
+
+.channel-guide-summary:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+  border-radius: 6px;
+}
+
+.channel-guide[open] .channel-guide-summary {
+  color: var(--color-ink);
+}
+
+.channel-guide[open] .channel-guide-summary::before {
+  transform: rotate(90deg);
+}
+
+.channel-guide-body {
+  display: grid;
+  gap: 7px;
+  padding: 0 11px 11px;
+}
+
+.channel-guide-note {
+  color: var(--color-subtle);
+  font-size: 11.5px;
+  line-height: 1.55;
 }
 
 .channel-guide ol {
@@ -808,30 +825,14 @@
 }
 
 .channel-guide li::marker {
-  color: #5a5a62;
+  color: var(--color-subtle);
 }
 
 .channel-guide-copy {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-start;
+  align-items: center;
   gap: 8px;
-}
-
-.channel-guide-copy code {
-  flex: 1 1 14rem;
-  min-width: 0;
-  max-height: 88px;
-  padding: 7px 9px;
-  border-radius: 6px;
-  overflow: auto;
-  background: #151515;
-  color: #c7c7ce;
-  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-  font-size: 10.5px;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-  user-select: text;
 }
 
 .channel-guide-button {
@@ -876,6 +877,9 @@
   }
   .channels-add, .channel-edit, .channel-remove, .channel-reveal, .channels-page .channel-toggle {
     transition: color .14s ease-out, background-color .14s ease-out, border-color .14s ease-out;
+  }
+  .channel-guide-summary::before {
+    transition: transform .14s ease-out;
   }
   .channel-form {
     animation: channel-form-in .16s ease-out;

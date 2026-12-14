@@ -1,15 +1,18 @@
 import { isValidElement, type ReactElement, type ReactNode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ChannelDefinition, ChannelInstanceState, ChannelsReport, QuotaMetric } from '../src/shared/channelTypes'
+import { channelSetupGuideSchema } from '../src/shared/channelTypes'
+import { builtinDefinitions } from '../src/main/channels/builtinDefinitions'
 import type { LimitsReport } from '../src/shared/limitsTypes'
 import type { UsageProviderKind } from '../src/shared/types'
 import { SettingsDialog } from '../src/renderer/components/SettingsDialog'
 import { ExternalChannelsPanel } from '../src/renderer/components/ExternalChannelsPanel'
-import { LimitsView } from '../src/renderer/components/LimitsView'
+import { ChannelDetails, LimitsView } from '../src/renderer/components/LimitsView'
 import { TopBar } from '../src/renderer/components/TopBar'
 import { TrayPanel } from '../src/renderer/components/TrayPanel'
 import {
-  channelIssueMessage, channelLocalDate, channelTrayDate, formatChannelMoney
+  channelAccountName, channelIssueMessage, channelLocalDate, channelUpdatedText,
+  formatChannelMoney, trayChannelNameTooltip
 } from '../src/renderer/channelPresentation'
 
 /**
@@ -111,6 +114,12 @@ function textOf(node: ReactNode): string {
   return textOf((node as ReactElement<any>).props?.children)
 }
 
+/** The element's own children in order, without descending into them. */
+function directChildren(node: ReactNode): ReactElement<any>[] {
+  const list = Array.isArray(node) ? node : [node]
+  return list.filter(isValidElement) as ReactElement<any>[]
+}
+
 function hasClass(element: ReactElement<any>, name: string) {
   const className = element.props?.className
   return typeof className === 'string' && className.split(/\s+/).includes(name)
@@ -155,9 +164,13 @@ const aliyun: ChannelDefinition = {
     { key: 'accessKeySecret', label: 'AccessKey Secret', secret: true, required: true }
   ],
   setupGuide: {
-    title: '最小权限 RAM 策略',
-    steps: ['仅支持人民币结算的中国站账号。'],
-    copyableLabel: '复制策略',
+    title: '如何获取 AccessKey？',
+    note: '仅支持阿里云中国站人民币账号。',
+    steps: [
+      '在阿里云 RAM 控制台创建子用户。',
+      '仅授予查询代金券的权限（bss:DescribeCoupons）。'
+    ],
+    copyableLabel: '复制权限策略',
     copyableText: '{"Version":"1"}'
   },
   auth: { type: 'aliyun-acs3', accessKeyIdKey: 'accessKeyId', accessKeySecretKey: 'accessKeySecret' },
@@ -259,6 +272,12 @@ function renderLimits(channels: ChannelsReport | null, hiddenChannels: readonly 
   }))
 }
 
+/** Render the settings page itself; calling it again re-renders with the kept hook state. */
+function renderPanel() {
+  beginRender()
+  return elements(ExternalChannelsPanel({}))
+}
+
 function limitProps(view: 'cost' | 'limits', overrides: Partial<Parameters<typeof TopBar>[0]> = {}): Parameters<typeof TopBar>[0] {
   return {
     hiddenProviders: [] as UsageProviderKind[],
@@ -317,7 +336,7 @@ async function flush() {
   for (let index = 0; index < 4; index++) await Promise.resolve()
 }
 
-describe('channel money and expiry formatting', () => {
+describe('channel money, expiry and update formatting', () => {
   it('formats integer cent strings without float rounding', () => {
     expect(formatChannelMoney('4820', 'CNY')).toBe('¥48.20')
     expect(formatChannelMoney('123456789', 'USD')).toBe('$1,234,567.89')
@@ -325,16 +344,72 @@ describe('channel money and expiry formatting', () => {
     expect(formatChannelMoney(null, 'CNY')).toBe('—')
   })
 
-  it('renders local-time expiry dates for the main panel and the tray', () => {
+  it('renders one local YYYY-MM-DD expiry date for the panel, details and tray', () => {
     const at = '2099-05-28T04:00:00.000Z'
+    const local = new Date(at)
+    const expected = `${local.getFullYear()}-${String(local.getMonth() + 1).padStart(2, '0')}-` +
+      `${String(local.getDate()).padStart(2, '0')}`
+    expect(channelLocalDate(at)).toBe(expected)
     expect(channelLocalDate(at)).toMatch(/^\d{4}-\d{2}-\d{2}$/)
-    expect(channelTrayDate(at)).toMatch(/^\d{4}\/\d{2}\/\d{2}$/)
     expect(channelLocalDate('not-a-date')).toBeNull()
+  })
+
+  it('writes 更新于 with a clock, a short date or a full date depending on the day', () => {
+    const clock = (value: string) => {
+      const date = new Date(value)
+      return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+    }
+    const today = '2026-12-14T04:00:00.000Z'
+    expect(channelUpdatedText(today, Date.parse(today))).toBe(`更新于 ${clock(today)}`)
+    const now = new Date(2026, 5, 1, 12, 0).getTime()
+    const earlier = '2026-01-05T04:00:00.000Z'
+    expect(channelUpdatedText(earlier, now)).toBe(`更新于 01-05 ${clock(earlier)}`)
+    const lastYear = '2025-01-05T04:00:00.000Z'
+    expect(channelUpdatedText(lastYear, now)).toBe(`更新于 2025-01-05 ${clock(lastYear)}`)
+    expect(channelUpdatedText(null, now)).toBeNull()
   })
 
   it('keeps diagnostics local and reads Retry-After', () => {
     expect(channelIssueMessage({ code: 'rate_limited', retryAfterSec: 30 })).toContain('30 秒')
     expect(channelIssueMessage({ code: 'auth_failed' })).toBe('凭据验证失败，请检查或重新填写密钥。')
+  })
+})
+
+describe('built-in Aliyun setup guide', () => {
+  it('ships the SPEC 027 copy with the policy text verbatim and accepts an optional note', () => {
+    const guide = builtinDefinitions.find((definition) => definition.id === 'aliyun-coupons')!.setupGuide!
+    expect(guide.title).toBe('如何获取 AccessKey？')
+    expect(guide.note).toBe('仅支持阿里云中国站人民币账号。')
+    expect(guide.steps).toEqual([
+      '在阿里云 RAM 控制台创建子用户。',
+      '仅授予查询代金券的权限（bss:DescribeCoupons）。',
+      '为该子用户创建 AccessKey，将 ID 和 Secret 填入上方表单。'
+    ])
+    expect(guide.copyableLabel).toBe('复制权限策略')
+    expect(guide.copyableText)
+      .toBe('{"Version":"1","Statement":[{"Effect":"Allow","Action":["bss:DescribeCoupons"],"Resource":["*"]}]}')
+    // Older guides without a note keep validating (backward-compatible optional field).
+    expect(channelSetupGuideSchema.safeParse({ title: '如何获取密钥？', steps: ['第一步'] }).success).toBe(true)
+    expect(channelSetupGuideSchema.safeParse({ title: '如何获取密钥？', note: '仅支持中国站。', steps: ['第一步'] }).success)
+      .toBe(true)
+  })
+})
+
+describe('environment variable account names', () => {
+  const envState = walletState({ instanceId: 'env:deepseek', displayName: 'DEEPSEEK_API_KEY', source: 'env' })
+
+  it('shows 环境变量 for source env and never rewrites a manual account', () => {
+    expect(channelAccountName(envState)).toEqual({ text: '环境变量', full: 'DEEPSEEK_API_KEY', env: true })
+    expect(channelAccountName(walletState({ displayName: 'DEEPSEEK_API_KEY' })))
+      .toEqual({ text: 'DEEPSEEK_API_KEY', full: 'DEEPSEEK_API_KEY', env: false })
+  })
+
+  it('always offers the full variable name as the tray tooltip, truncated or not', () => {
+    expect(trayChannelNameTooltip(envState)).toEqual({ text: 'DEEPSEEK_API_KEY', onlyIfTruncated: false })
+    expect(trayChannelNameTooltip(walletState({ displayName: '主账号' })))
+      .toEqual({ text: '主账号', onlyIfTruncated: true })
+    expect(trayChannelNameTooltip(envState, '凭据验证失败'))
+      .toEqual({ text: 'DEEPSEEK_API_KEY · 凭据验证失败', onlyIfTruncated: false })
   })
 })
 
@@ -391,15 +466,98 @@ describe('provider filter and external channels', () => {
 })
 
 describe('account view external channel rows', () => {
-  it('renders DeepSeek as plain numeric cells without a progress track', () => {
+  it('renders a single wallet account as one focused balance card', () => {
     const nodes = renderLimits(report({ states: [walletState()] }))
-    const cells = byClass(nodes, 'channel-cell')
-    expect(cells).toHaveLength(1)
-    expect(cells[0].props['data-channel-kind']).toBe('wallet')
-    expect(textOf(cells[0].props.children)).toBe('¥48.20')
-    expect(byClass(elements(cells[0].props.children), 'channel-ratio')).toHaveLength(0)
+    const cards = byClass(nodes, 'channel-wallet-card')
+    expect(cards).toHaveLength(1)
+    expect(textOf(cards[0].props.children)).toContain('¥48.20')
+    // The amount is shown exactly once: no 合计, no repeat on the right and no bar.
+    expect(byClass(nodes, 'channel-wallet-amount')).toHaveLength(1)
+    expect(textOf(nodes)).not.toContain('合计')
+    expect(byClass(nodes, 'channel-cell')).toHaveLength(0)
+    expect(byClass(nodes, 'channel-total')).toHaveLength(0)
+    expect(byClass(nodes, 'channel-ratio')).toHaveLength(0)
     expect(byClass(nodes, 'limit-segment-track')).toHaveLength(0)
-    expect(textOf(byClass(nodes, 'channel-total')[0].props.children)).toBe('¥48.20')
+    expect(cards[0].props['aria-expanded']).toBe(false)
+    expect(cards[0].props['aria-controls']).toBeTruthy()
+    // The account name and its issue/stale markers stay in the title row.
+    expect(textOf(byClass(nodes, 'channel-single-meta')[0].props.children)).toContain('主账号')
+  })
+
+  it('keeps ¥0.00 for a real zero balance and 暂无有效余额 only without a reading', () => {
+    const zero = renderLimits(report({ states: [walletState({ metric: walletMetric('0') })] }))
+    expect(textOf(byClass(zero, 'channel-wallet-card')[0].props.children)).toContain('¥0.00')
+
+    const failed = renderLimits(report({
+      states: [walletState({ metric: null, issue: { code: 'auth_failed' } })]
+    }))
+    const card = byClass(failed, 'channel-wallet-card')[0]
+    expect(card.props['data-empty']).toBe('true')
+    expect(textOf(card.props.children)).toContain('暂无有效余额')
+    // The issue entry is a sibling button in the title row, never nested in the card.
+    const alert = byClass(failed, 'channel-single-alert')
+    expect(alert).toHaveLength(1)
+    expect(alert[0].props['aria-label']).toContain('主账号')
+    expect(byClass(elements(card.props.children), 'channel-single-alert')).toHaveLength(0)
+  })
+
+  it('keeps the cached amount and an expiry hint without 部分过期', () => {
+    const nodes = renderLimits(report({ states: [walletState({ stale: true })] }))
+    expect(textOf(byClass(nodes, 'channel-wallet-card')[0].props.children)).toContain('¥48.20')
+    expect(textOf(nodes)).toContain('缓存数据')
+    expect(textOf(nodes)).not.toContain('部分过期')
+    expect(textOf(nodes)).not.toContain('部分异常')
+    expect(byClass(nodes, 'channel-status')).toHaveLength(0)
+  })
+
+  it('lists each currency on its own line without converting between them', () => {
+    const metric: QuotaMetric = {
+      kind: 'wallet_balance',
+      balances: [{ currency: 'CNY', totalCents: '1504' }, { currency: 'USD', totalCents: '4820' }],
+      available: true
+    }
+    const nodes = renderLimits(report({ states: [walletState({ metric })] }))
+    const amounts = byClass(nodes, 'channel-wallet-amount')
+    expect(amounts.map((node) => textOf(node.props.children))).toEqual(['¥15.04', '$48.20'])
+  })
+
+  it('returns to the multi-account layout once a second wallet account exists', () => {
+    const nodes = renderLimits(report({
+      states: [
+        walletState(),
+        walletState({ instanceId: deepseekSecond, displayName: '备用账号', metric: null, issue: { code: 'network_error' } })
+      ]
+    }))
+    expect(byClass(nodes, 'channel-wallet-card')).toHaveLength(0)
+    expect(byClass(nodes, 'channel-cell')).toHaveLength(2)
+    const total = textOf(byClass(nodes, 'channel-total')[0].props.children)
+    expect(total).toContain('¥48.20')
+    expect(total).not.toContain('¥0.00')
+    expect(textOf(byClass(nodes, 'channel-status')[0].props.children)).toBe('部分异常')
+    expect(byClass(nodes, 'channel-status')[0].props.title).toBe('已配置实例合计')
+  })
+
+  it('still marks a multi-account cached total as 部分过期', () => {
+    const nodes = renderLimits(report({
+      states: [walletState({ stale: true }), walletState({ instanceId: deepseekSecond, displayName: '备用账号' })]
+    }))
+    expect(textOf(byClass(nodes, 'channel-status')[0].props.children)).toBe('部分过期')
+  })
+
+  it('shows 环境变量 for a host env account and keeps the variable name for the keyboard', () => {
+    const nodes = renderLimits(report({
+      states: [walletState({ instanceId: 'env:deepseek', displayName: 'DEEPSEEK_API_KEY', source: 'env' })]
+    }))
+    const meta = byClass(nodes, 'channel-single-meta')[0]
+    expect(textOf(meta.props.children)).toContain('环境变量')
+    expect(textOf(byClass(nodes, 'channel-single-name')[0].props.children)).toContain('DEEPSEEK_API_KEY')
+    expect(byClass(nodes, 'channel-single-name')[0].props.title).toBe('DEEPSEEK_API_KEY')
+    expect(byClass(nodes, 'channel-wallet-card')[0].props['aria-label']).toContain('DEEPSEEK_API_KEY')
+  })
+
+  it('keeps the real name of a manual account that looks like the env label', () => {
+    const nodes = renderLimits(report({ states: [walletState({ displayName: 'DEEPSEEK_API_KEY' })] }))
+    expect(textOf(byClass(nodes, 'channel-single-name')[0].props.children)).toBe('DEEPSEEK_API_KEY')
   })
 
   it('renders Aliyun amounts, the 32px ratio and the local expiry without warning tone', () => {
@@ -426,34 +584,16 @@ describe('account view external channel rows', () => {
     expect(byClass(nodes, 'channel-ratio')).toHaveLength(0)
   })
 
-  it('shows 暂无有效余额 for a first failure with no cache', () => {
-    const nodes = renderLimits(report({
-      states: [walletState({ metric: null, issue: { code: 'auth_failed' } })]
-    }))
-    const cell = byClass(nodes, 'channel-cell')[0]
-    expect(cell.props['data-empty']).toBe('true')
-    expect(textOf(cell.props.children)).toBe('暂无有效余额')
-    expect(textOf(byClass(nodes, 'channel-total')[0].props.children)).toContain('—')
-    expect(byClass(nodes, 'limit-account-pill')[0].props['data-issue']).toBe('true')
-  })
-
-  it('marks a partial multi-account aggregate as 部分异常 and never as ¥0.00', () => {
+  it('keeps the multi-account aggregate when only one account failed', () => {
     const nodes = renderLimits(report({
       states: [
-        walletState(),
-        walletState({ instanceId: deepseekSecond, displayName: '备用账号', metric: null, issue: { code: 'network_error' } })
+        voucherState(),
+        voucherState({ instanceId: aliyunSecond, displayName: '备用账号', metric: null, issue: { code: 'network_error' } })
       ]
     }))
-    const total = textOf(byClass(nodes, 'channel-total')[0].props.children)
-    expect(total).toContain('¥48.20')
-    expect(total).not.toContain('¥0.00')
+    expect(textOf(byClass(nodes, 'channel-total')[0].props.children)).toContain('¥88.00')
+    expect(byClass(nodes, 'channel-cell')).toHaveLength(2)
     expect(textOf(byClass(nodes, 'channel-status')[0].props.children)).toBe('部分异常')
-    expect(byClass(nodes, 'channel-status')[0].props.title).toBe('已配置实例合计')
-  })
-
-  it('labels cached totals as 部分过期', () => {
-    const nodes = renderLimits(report({ states: [walletState({ stale: true })] }))
-    expect(textOf(byClass(nodes, 'channel-status')[0].props.children)).toBe('部分过期')
   })
 
   it('only shows the empty state when no local account and no visible channel remain', () => {
@@ -479,6 +619,80 @@ describe('account view external channel rows', () => {
   })
 })
 
+describe('channel balance details', () => {
+  function renderDetails(state: ChannelInstanceState, definition: ChannelDefinition = deepseek) {
+    beginRender()
+    return elements(ChannelDetails({ id: 'channel-detail', definition, state }))
+  }
+
+  const labelsOf = (nodes: ReactElement<any>[]) =>
+    nodes.filter((node) => node.type === 'dt').map((node) => textOf(node.props.children))
+  const valuesOf = (nodes: ReactElement<any>[]) =>
+    nodes.filter((node) => node.type === 'dd').map((node) => textOf(node.props.children))
+
+  it('orders 余额, 充值, 赠金 and omits the normal availability row', () => {
+    const nodes = renderDetails(walletState())
+    expect(labelsOf(nodes)).toEqual(['余额', '充值', '赠金'])
+    expect(valuesOf(nodes)).toEqual(['¥48.20', '¥48.20', '¥0.00'])
+    expect(textOf(nodes)).not.toContain('可用状态')
+  })
+
+  it('keeps real zero values and only warns when the wallet is explicitly unavailable', () => {
+    const metric: QuotaMetric = {
+      kind: 'wallet_balance',
+      balances: [{ currency: 'CNY', totalCents: '0', cashCents: '0', grantCents: '0' }],
+      available: false
+    }
+    const nodes = renderDetails(walletState({ metric }))
+    expect(valuesOf(nodes)).toEqual(['¥0.00', '¥0.00', '¥0.00', '当前不可用于 API 调用'])
+  })
+
+  it('marks the currency on each value when a wallet holds more than one', () => {
+    const metric: QuotaMetric = {
+      kind: 'wallet_balance',
+      balances: [{ currency: 'CNY', totalCents: '1504' }, { currency: 'USD', totalCents: '4820' }]
+    }
+    expect(labelsOf(renderDetails(walletState({ metric })))).toEqual(['余额（CNY）', '余额（USD）'])
+  })
+
+  it('leads a voucher with its description and drops the field prefixes', () => {
+    const nodes = renderDetails(voucherState(), aliyun)
+    const expires = channelLocalDate('2099-05-28T04:00:00.000Z')
+    expect(textOf(nodes)).toContain('新用户礼包')
+    expect(textOf(nodes)).toContain('¥88.00/¥100.00')
+    expect(textOf(nodes)).toContain(`${expires} 到期`)
+    expect(textOf(nodes)).toContain('云服务器 ECS')
+    expect(textOf(nodes)).not.toContain('说明')
+    expect(textOf(nodes)).not.toContain('适用范围')
+    expect(textOf(nodes)).not.toContain('面额')
+  })
+
+  it('falls back to 代金券 and separates multiple vouchers with dividers', () => {
+    const state = voucherState({
+      metric: {
+        kind: 'expiring_vouchers', currency: 'CNY',
+        totalBalanceCents: '8800', totalNominalCents: '20000',
+        items: [
+          {
+            balanceCents: '8800', nominalCents: '10000',
+            effectiveAt: '2026-01-01T00:00:00.000Z', expiresAt: '2099-05-28T04:00:00.000Z'
+          },
+          {
+            balanceCents: '0', nominalCents: '10000',
+            effectiveAt: '2026-01-01T00:00:00.000Z', expiresAt: '2099-06-01T04:00:00.000Z'
+          }
+        ]
+      }
+    })
+    const nodes = renderDetails(state, aliyun)
+    expect(nodes.filter((node) => hasClass(node, 'channel-voucher'))).toHaveLength(2)
+    expect(nodes.filter((node) => hasClass(node, 'channel-voucher-main'))).toHaveLength(0)
+    expect(textOf(nodes)).toContain('代金券')
+    expect(textOf(nodes)).toContain('更新于')
+    expect(textOf(nodes)).not.toContain('最近更新时间')
+  })
+})
+
 describe('settings external channels page', () => {
   beforeEach(() => {
     hookState.channels = report()
@@ -496,7 +710,7 @@ describe('settings external channels page', () => {
     expect(buttonByLabel(nodes, '外部渠道')!.props['aria-current']).toBe('page')
     expect(nodes.some((node) => node.type === ExternalChannelsPanel)).toBe(true)
     expect(byClass(nodes, 'settings-subtitle').map((node) => textOf(node.props.children)).join(''))
-      .toContain('凭据加密保存在本机')
+      .toBe('手动添加的账号凭据仅在本机加密保存。')
   })
 
   it('leaves out the page and falls back to 账号 when the preload has no channel API', () => {
@@ -532,6 +746,90 @@ describe('settings external channels page', () => {
     expect(onSectionChange).toHaveBeenCalledExactlyOnceWith('prices')
   })
 
+  it('writes the channel subtitle from the real account count and refresh interval', () => {
+    hookState.channels = report({ states: [walletState()] })
+    beginRender()
+    const nodes = elements(ExternalChannelsPanel({}))
+    expect(byClass(nodes, 'channels-group-ident').map((node) => textOf(directChildren(node.props.children)[1].props.children)))
+      .toEqual(['1 个账号 · 每 15 分钟刷新', '每 30 分钟刷新'])
+  })
+
+  it('opens the add form below the channel heading with the Aliyun guide expanded', () => {
+    hookState.channels = report({ states: [walletState(), voucherState()] })
+    const nodes = renderPanel()
+    // Groups render in installed order: DeepSeek first, then 阿里云代金券.
+    byClass(nodes, 'channels-add')[1].props.onClick({ currentTarget: {} })
+    const adding = renderPanel()
+    const form = adding.find((node) => node.type === 'form')!
+    const formText = textOf(form.props.children)
+    expect(formText).toContain('添加账号')
+    expect(formText).toContain('账号名称')
+    expect(formText).not.toContain('留空的凭据字段将保留原值。')
+    expect(formText).not.toContain('阿里云代金券')
+    expect(formText).not.toContain('每 30 分钟')
+
+    const direct = directChildren(form.props.children)
+    const fieldsIndex = direct.findIndex((node) => hasClass(node, 'channel-form-fields'))
+    const guideIndex = direct.findIndex((node) => node.type === 'details')
+    const actionsIndex = direct.findIndex((node) => hasClass(node, 'channel-form-actions'))
+    expect(fieldsIndex).toBeGreaterThanOrEqual(0)
+    expect(guideIndex).toBeGreaterThan(fieldsIndex)
+    expect(actionsIndex).toBeGreaterThan(guideIndex)
+
+    const details = adding.find((node) => node.type === 'details')!
+    expect(details.props.open).toBe(true)
+    expect(textOf(adding.find((node) => node.type === 'summary')!.props.children))
+      .toBe('如何获取 AccessKey？')
+    expect(textOf(details.props.children)).toContain('仅支持阿里云中国站人民币账号。')
+    // The add form sits directly after the group header, before the account list.
+    const groupChildren = directChildren(byClass(adding, 'channels-group')[1].props.children)
+    const headerIndex = groupChildren.findIndex((node) => hasClass(node, 'channels-group-head'))
+    const formIndex = groupChildren.findIndex((node) => node.type === 'form')
+    const listIndex = groupChildren.findIndex((node) => hasClass(node, 'channel-list'))
+    expect(headerIndex).toBeGreaterThanOrEqual(0)
+    expect(formIndex).toBeGreaterThan(headerIndex)
+    expect(formIndex).toBeLessThan(listIndex)
+  })
+
+  it('opens the edit form under its own row with the guide folded, and typing keeps it folded', () => {
+    hookState.channels = report({ states: [voucherState({ displayName: 'A账号' })] })
+    const nodes = renderPanel()
+    byClass(nodes, 'channel-edit')[0].props.onClick({ currentTarget: {} })
+    const editing = renderPanel()
+    const formSlot = byClass(editing, 'channel-form-slot')
+    expect(formSlot).toHaveLength(1)
+    const form = editing.find((node) => node.type === 'form')!
+    expect(textOf(form.props.children)).toContain('编辑账号')
+    expect(textOf(form.props.children)).toContain('留空的凭据字段将保留原值。')
+    const secret = editing.find((node) => node.type === 'input' &&
+      String(node.props.id).endsWith('-accessKeySecret'))!
+    expect(secret.props.placeholder).toBe('')
+
+    const details = editing.find((node) => node.type === 'details')!
+    expect(details.props.open).toBe(false)
+    details.props.onToggle({ currentTarget: { open: true } })
+    const opened = renderPanel()
+    expect(opened.find((node) => node.type === 'details')!.props.open).toBe(true)
+    const name = opened.find((node) => node.type === 'input' &&
+      String(node.props.id).endsWith('-display-name'))!
+    name.props.onChange({ currentTarget: { value: 'B账号' } })
+    const typed = renderPanel()
+    expect(typed.find((node) => node.type === 'details')!.props.open).toBe(true)
+  })
+
+  it('re-initialises the guide when the edit target changes', () => {
+    hookState.channels = report({
+      states: [voucherState({ displayName: 'A账号' }), voucherState({ instanceId: aliyunSecond, displayName: 'B账号' })]
+    })
+    const nodes = renderPanel()
+    byClass(nodes, 'channel-edit')[0].props.onClick({ currentTarget: {} })
+    const first = renderPanel()
+    first.find((node) => node.type === 'details')!.props.onToggle({ currentTarget: { open: true } })
+    expect(renderPanel().find((node) => node.type === 'details')!.props.open).toBe(true)
+    byClass(renderPanel(), 'channel-edit')[1].props.onClick({ currentTarget: {} })
+    expect(renderPanel().find((node) => node.type === 'details')!.props.open).toBe(false)
+  })
+
   it('hides edit and delete actions on host-discovered env instances while keeping switches', () => {
     hookState.channels = report({
       states: [
@@ -552,11 +850,15 @@ describe('settings external channels page', () => {
     const rows = byClass(nodes, 'channel-row')
     expect(rows).toHaveLength(2)
     const envRow = elements(rows[0].props.children)
-    expect(textOf(envRow)).toContain('DEEPSEEK_API_KEY')
+    const envName = byClass(envRow, 'channel-name')[0]
+    expect(textOf(envName.props.children)).toContain('环境变量')
+    expect(textOf(envName.props.children)).toContain('DEEPSEEK_API_KEY')
+    expect(envName.props.title).toBe('DEEPSEEK_API_KEY')
     expect(byClass(envRow, 'channel-toggle')).toHaveLength(2)
     expect(byClass(envRow, 'channel-edit')).toHaveLength(0)
     expect(byClass(envRow, 'channel-remove')).toHaveLength(0)
     const manualRow = elements(rows[1].props.children)
+    expect(textOf(byClass(manualRow, 'channel-name')[0].props.children)).toBe('手动主账号')
     expect(byClass(manualRow, 'channel-edit')).toHaveLength(1)
     expect(byClass(manualRow, 'channel-remove')).toHaveLength(1)
   })
@@ -591,14 +893,32 @@ describe('tray external channels', () => {
     expect(textOf(nodes)).not.toContain('暂无可用额度')
   })
 
-  it('renders the Aliyun auxiliary ratio and slash-separated expiry', () => {
+  it('renders the Aliyun auxiliary ratio and YYYY-MM-DD expiry', () => {
     hookState.channels = report({ states: [voucherState({ pinToTray: true })] })
     const nodes = renderTray()
     const row = byClass(nodes, 'tray-channel-row')[0]
     expect(textOf(row.props.children)).toContain('¥88.00')
     expect(byClass(elements(row.props.children), 'tray-channel-ratio-fill')[0].props.style).toEqual({ width: '88%' })
-    const date = channelTrayDate('2099-05-28T04:00:00.000Z')!
+    const date = channelLocalDate('2099-05-28T04:00:00.000Z')!
+    expect(date).toMatch(/^\d{4}-\d{2}-\d{2}$/)
     expect(textOf(row.props.children)).toContain(date)
+    expect(textOf(row.props.children)).not.toContain(date.replaceAll('-', '/'))
+  })
+
+  it('shows 环境变量 for a pinned env account while its row keeps the variable name', () => {
+    hookState.channels = report({
+      states: [walletState({
+        instanceId: 'env:deepseek', displayName: 'DEEPSEEK_API_KEY', source: 'env', pinToTray: true
+      })]
+    })
+    const nodes = renderTray()
+    const row = byClass(nodes, 'tray-channel-row')[0]
+    const name = byClass(elements(row.props.children), 'tray-channel-name')[0]
+    expect(textOf(name.props.children)).toContain('环境变量')
+    expect(textOf(name.props.children)).toContain('DEEPSEEK_API_KEY')
+    expect(row.props['aria-label']).toContain('DEEPSEEK_API_KEY')
+    // The hover entry is always wired for env names, even when nothing is truncated.
+    expect(typeof name.props.onPointerEnter).toBe('function')
   })
 
   it('shows — and a local diagnostic when the first pinned read failed', () => {
