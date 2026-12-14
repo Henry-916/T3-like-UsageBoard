@@ -34,6 +34,7 @@ import { createAutomationService } from './automation/service'
 import { createWakeupExecutor } from './automation/wakeup'
 import { createCreditReminderWindow } from './creditReminderWindow'
 import { createChannelsService } from './channels/service'
+import { createLocalUsageSummaryReader } from './channels/localLedger'
 import type { ChannelsIpc } from './ipc'
 import type { ChannelsReport } from '../shared/channelTypes'
 import type { AutomationSettings, AutomationSnapshot } from '../shared/automationTypes'
@@ -66,6 +67,29 @@ async function pickDirectory(title: string): Promise<string | undefined> {
   try {
     const result = await dialog.showOpenDialog(panel, { title, properties: ['openDirectory'] })
     return result.canceled ? undefined : result.filePaths[0]
+  } finally {
+    nativeDialogs--
+    mainPanel.guardsChanged()
+  }
+}
+
+/**
+ * SPEC 026 §3.3.4 — the renderer never sees a path: it asks for a preview and
+ * the main process owns the single-file picker. Strict size/schema validation
+ * happens when the chosen file is read.
+ */
+async function selectLocalChannelFile(): Promise<string | null> {
+  const panel = mainPanel.getWindow()
+  if (!panel || panel.isDestroyed() || quitting) return null
+  nativeDialogs++
+  mainPanel.guardsChanged()
+  try {
+    const result = await dialog.showOpenDialog(panel, {
+      title: '选择本地规则文件',
+      properties: ['openFile'],
+      filters: [{ name: 'JSON', extensions: ['json'] }]
+    })
+    return result.canceled ? null : result.filePaths[0] ?? null
   } finally {
     nativeDialogs--
     mainPanel.guardsChanged()
@@ -144,11 +168,22 @@ if (!app.requestSingleInstanceLock()) {
         typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
         init
       ) as unknown as Promise<Response>
+    // SPEC 026 §3.3.3 — one shared OpenCode rescan for overlapping local ledger
+    // refreshes; a scan failure rejects every caller instead of reviving a
+    // stale snapshot. The renderer never selects a file path itself.
+    const readLocalUsageSummary = createLocalUsageSummaryReader({
+      getSummary: usage.getSummary
+    })
     const channels = createChannelsService({
       userData,
       fetch: channelsFetch,
       encrypt,
       decrypt,
+      appVersion: app.getVersion?.(),
+      // Only an unpackaged dev/test build may accept a loopback registry URL.
+      allowDevRegistry: !app.isPackaged,
+      readLocalUsageSummary,
+      selectLocalChannelFile,
       onUpdated(report: ChannelsReport) {
         if (quitting) return
         sendToPanel(usageChannels.channelsUpdated, report)
@@ -166,7 +201,13 @@ if (!app.requestSingleInstanceLock()) {
       saveInstance: input => channels.saveInstance(input),
       updateInstance: input => channels.updateInstance(input),
       removeInstance: id => channels.removeInstance(id),
-      saveHidden: ids => channels.saveHidden(ids)
+      saveHidden: ids => channels.saveHidden(ids),
+      // SPEC 026 §3.5 — registry and local-import IPC (same names in service and IPC).
+      checkChannelRegistryUpdates: () => channels.checkChannelRegistryUpdates(),
+      installChannel: input => channels.installChannel(input),
+      uninstallChannel: input => channels.uninstallChannel(input),
+      previewLocalChannelImport: () => channels.previewLocalChannelImport(),
+      confirmLocalChannelImport: input => channels.confirmLocalChannelImport(input)
     }
     const tokenCache = createAntigravityTokenCache({ userData, encrypt, decrypt })
     const claudeStatusLine = createClaudeStatusLineService({ userData })

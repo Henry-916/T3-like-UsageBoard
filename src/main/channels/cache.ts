@@ -36,8 +36,6 @@ export interface ChannelsCacheStoreOptions {
   writeCache?: (file: string, value: unknown) => Promise<void>
   /** Read/expiry clock; the service injects its own testable clock. */
   now?: () => number
-  /** When provided, rows naming an uninstalled channel are ignored. */
-  knownChannelIds?: readonly string[]
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -77,7 +75,6 @@ export function createChannelsCacheStore(options: ChannelsCacheStoreOptions): Ch
   const file = join(options.userData, 'channels-cache.json')
   const write = options.writeCache ?? writeJsonAtomic
   const now = options.now ?? (() => Date.now())
-  const knownChannelIds = options.knownChannelIds ? new Set(options.knownChannelIds) : null
   const entries = new Map<string, CachedChannelReading>()
   let loading: Promise<void> | null = null
   let queue: Promise<unknown> = Promise.resolve()
@@ -91,6 +88,9 @@ export function createChannelsCacheStore(options: ChannelsCacheStoreOptions): Ch
     }
     // A cache from an unknown schema is never projected; it is rebuilt on the
     // next successful request instead of guessing at old field meanings.
+    // SPEC 026 §3.4.3 — a row for a channel that is currently unknown, revoked
+    // or uninstalled is kept as it is: the instance config it belongs to is kept
+    // too, so dropping the reading would lose data the user never asked to lose.
     const source = isRecord(raw) && raw.version === CACHE_VERSION ? raw : {}
     const rows = isRecord(source.entries) ? Object.entries(source.entries) : []
     for (const [key, row] of rows) {
@@ -100,7 +100,6 @@ export function createChannelsCacheStore(options: ChannelsCacheStoreOptions): Ch
       if (!instance.success || !channel.success) continue
       // The map key is the identity used by the service; a mismatch is damage.
       if (key !== instance.data) continue
-      if (knownChannelIds && !knownChannelIds.has(channel.data)) continue
       if (!isIsoish(row.lastSuccessAt)) continue
       // The metric goes through the same schema the engine emits, so a cache
       // edited on disk can never smuggle an out-of-range reading into the UI.

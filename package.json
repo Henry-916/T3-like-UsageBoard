@@ -13,11 +13,13 @@
   "scripts": {
     "postinstall": "install-electron",
     "dev": "electron-vite dev",
-    "build": "electron-vite build",
+    "build": "pnpm channels:verify-snapshot && electron-vite build",
     "package:win": "pnpm build && electron-builder --win --x64 --publish never",
     "preview": "electron-vite preview",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
+    "channels:sync-snapshot": "node scripts/sync-channels-snapshot.mjs",
+    "channels:verify-snapshot": "node scripts/sync-channels-snapshot.mjs --verify-only",
     "update:models": "node scripts/update-models-dev.mjs"
   },
   "dependencies": {

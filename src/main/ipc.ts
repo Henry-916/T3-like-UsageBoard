@@ -8,8 +8,8 @@ import { pricingSettingsSchema, providerSchema, uiPreferencesSchema, usageRefres
 import type { AppPreferencesPatch, AppPreferencesSnapshot, PricePreset, UsageProviderKind, UsageSummary, UsageSummaryInput, UsageSummaryPanelOptions, UsageSummaryPanelResult } from '../shared/types'
 import { accountChangesSchema, addManualAccountSchema, startAccountLoginSchema } from '../shared/limitsTypes'
 import type { AccountsReport, ClaudeStatusLineStatus } from '../shared/limitsTypes'
-import { channelInstanceIdSchema, hiddenChannelsSchema, refreshChannelsInputSchema, saveChannelInputSchema, updateChannelInputSchema } from '../shared/channelTypes'
-import type { ChannelsReport, RefreshChannelsInput, SaveChannelInput, UpdateChannelInput } from '../shared/channelTypes'
+import { channelInstanceIdSchema, confirmLocalChannelImportInputSchema, hiddenChannelsSchema, installChannelInputSchema, refreshChannelsInputSchema, saveChannelInputSchema, uninstallChannelInputSchema, updateChannelInputSchema } from '../shared/channelTypes'
+import type { ChannelsReport, ConfirmLocalChannelImportInput, InstallChannelInput, LocalChannelImportPreview, RefreshChannelsInput, SaveChannelInput, UninstallChannelInput, UpdateChannelInput } from '../shared/channelTypes'
 import { markWhatsNewSeen, readConfig, readWhatsNewStatus, updateConfig } from './configStore'
 import type { createAccountService } from './accounts/service'
 import type { createLimitsService } from './limits/service'
@@ -45,6 +45,12 @@ export interface ChannelsIpc {
   updateInstance(input: UpdateChannelInput): Promise<ChannelsReport>
   removeInstance(instanceId: string): Promise<ChannelsReport>
   saveHidden(ids: string[]): Promise<ChannelsReport>
+  /** SPEC 026 §3.5 — registry sync; the service and this seam share these names. */
+  checkChannelRegistryUpdates(): Promise<ChannelsReport>
+  installChannel(input: InstallChannelInput): Promise<ChannelsReport>
+  uninstallChannel(input: UninstallChannelInput): Promise<ChannelsReport>
+  previewLocalChannelImport(): Promise<LocalChannelImportPreview | null>
+  confirmLocalChannelImport(input: ConfirmLocalChannelImportInput): Promise<ChannelsReport>
 }
 
 export interface ClaudeStatusLineIpc {
@@ -384,6 +390,34 @@ export function registerIpc(
     const parsed = hiddenChannelsSchema.safeParse(ids)
     if (!parsed.success) throw new Error('外部渠道筛选无效。')
     return requireChannels().saveHidden(parsed.data)
+  })
+  // SPEC 026 §3.5 — registry sync, install/uninstall and the two-step local import. Every one of
+  // them is a main-window action; the local preview opens the host's file picker.
+  ipcMain.handle(usageChannels.checkChannelRegistryUpdates, event => {
+    ownWindow(event)
+    return requireChannels().checkChannelRegistryUpdates()
+  })
+  ipcMain.handle(usageChannels.installChannel, (event, input: unknown) => {
+    ownWindow(event)
+    const parsed = installChannelInputSchema.safeParse(input)
+    if (!parsed.success) throw new Error('渠道安装参数无效。')
+    return requireChannels().installChannel(parsed.data)
+  })
+  ipcMain.handle(usageChannels.uninstallChannel, (event, input: unknown) => {
+    ownWindow(event)
+    const parsed = uninstallChannelInputSchema.safeParse(input)
+    if (!parsed.success) throw new Error('渠道卸载参数无效。')
+    return requireChannels().uninstallChannel(parsed.data)
+  })
+  ipcMain.handle(usageChannels.previewLocalChannelImport, event => {
+    ownWindow(event)
+    return requireChannels().previewLocalChannelImport()
+  })
+  ipcMain.handle(usageChannels.confirmLocalChannelImport, (event, input: unknown) => {
+    ownWindow(event)
+    const parsed = confirmLocalChannelImportInputSchema.safeParse(input)
+    if (!parsed.success) throw new Error('本地渠道导入参数无效。')
+    return requireChannels().confirmLocalChannelImport(parsed.data)
   })
   ipcMain.handle(usageChannels.whatsNew, event => {
     ownWindow(event)

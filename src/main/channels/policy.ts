@@ -1,6 +1,8 @@
+import { normalizeGrantUrl } from '../../shared/channelTypes'
 import type {
   ChannelDefinition,
   ChannelErrorCode,
+  ChannelRegistryGrant,
   ChannelRequest
 } from '../../shared/channelTypes'
 
@@ -82,6 +84,89 @@ export function getHostEnvCredentialPolicy(channelId: string): HostEnvCredential
   return hostChannelPolicies[channelId]?.envCredentials ?? null
 }
 
+/* --------------------------------------------------------------------------------------------
+ * SPEC 026 §3.2 — signed registry grants
+ *
+ * A signed directory may ask for exactly one extra permission: a single `GET` + bearer wallet
+ * endpoint for a channel that is not built in. Built-in ids always keep their hard-coded policy,
+ * so a grant can never widen `deepseek` / `aliyun-coupons`; and a remote rule can never read the
+ * host environment, because `envCredentials` only exists in `hostChannelPolicies`.
+ * ------------------------------------------------------------------------------------------ */
+
+const GRANT_CHANNEL_ID = /^(?!local-)[a-z0-9-]{1,64}$/
+const CREDENTIAL_KEY = /^[A-Za-z][A-Za-z0-9_]{0,63}$/
+
+/** Built-in ids are decided by the host, never by the registry. */
+export function isBuiltinChannelId(channelId: string): boolean {
+  return Object.prototype.hasOwnProperty.call(hostChannelPolicies, channelId)
+}
+
+/**
+ * `https://<host><path>` exactly: no userinfo, default-only port, no query/fragment (not even a
+ * bare `?`/`#`), no whitespace and no loopback/private-suffix/IP-literal/rooted host. The single
+ * implementation lives in the shared schema so the catalog, the install path and this host policy
+ * cannot disagree; re-exported here because the host-side guards import it from this module.
+ */
+export { normalizeGrantUrl }
+
+/**
+ * The credential surface a grant commits to: its single required secret key. Shields and
+ * fingerprints pin only these names, never a credential value.
+ */
+export function grantCredentialFields(
+  grant: ChannelRegistryGrant
+): Array<{ key: string; secret: boolean }> {
+  return [{ key: grant.credentialKey, secret: true }]
+}
+
+/**
+ * Static grant shape plus the host-only rules the shared schema cannot know (a grant may never
+ * take over a built-in channel id).
+ */
+export function isRegistryGrantAllowed(grant: ChannelRegistryGrant): boolean {
+  if (typeof grant !== 'object' || grant === null) return false
+  if (typeof grant.url !== 'string') return false
+  if (!GRANT_CHANNEL_ID.test(grant.channelId)) return false
+  if (isBuiltinChannelId(grant.channelId)) return false
+  if (!CREDENTIAL_KEY.test(grant.credentialKey)) return false
+  if (grant.method !== 'GET' || grant.authType !== 'bearer') return false
+  if (grant.mappingKind !== 'wallet_balance') return false
+  return normalizeGrantUrl(grant.url) !== null
+}
+
+/**
+ * Install-time consistency: the rule body must ask for exactly the endpoint, method and
+ * credential the reviewed grant declared. No custom header/prefix, no second secret, no
+ * query/ACS surface — otherwise a hot-swapped rule could widen its own permission.
+ */
+export function grantMatchesDefinition(
+  definition: ChannelDefinition,
+  grant: ChannelRegistryGrant
+): boolean {
+  if (!isRegistryGrantAllowed(grant)) return false
+  if (definition.id !== grant.channelId) return false
+  if (definition.auth.type !== 'bearer') return false
+  if (definition.auth.credentialKey !== grant.credentialKey) return false
+  if ((definition.auth.header ?? 'authorization').toLowerCase() !== 'authorization') return false
+  if ((definition.auth.prefix ?? 'Bearer ') !== 'Bearer ') return false
+  if (definition.mapping.kind !== 'wallet_balance') return false
+
+  const secrets = definition.credentials.filter((field) => field.secret)
+  if (secrets.length !== 1) return false
+  if (secrets[0]?.key !== grant.credentialKey) return false
+  if (secrets[0]?.required !== true) return false
+  // A reviewed permission is exactly one secret credential; a rule body may not widen the set the
+  // user confirmed in the install dialog (e.g. by adding another collected account field).
+  if (definition.credentials.length !== 1) return false
+
+  const request = definition.requests[0]
+  if (!request || request.method !== 'GET') return false
+  if (hasQuery(request.query)) return false
+  if (request.headers && Object.keys(request.headers).length > 0) return false
+  if (request.acsAction !== undefined || request.acsVersion !== undefined) return false
+  return normalizeGrantUrl(request.url) === normalizeGrantUrl(grant.url)
+}
+
 function hasQuery(query: ChannelRequest['query']): boolean {
   return !!query && Object.keys(query).length > 0
 }
@@ -104,11 +189,26 @@ function queryIsAllowed(
 /**
  * 发送请求前对照宿主策略校验。返回 null 表示放行，否则返回脱敏错误码。
  * 未知渠道（包括 `constructor` / `__proto__` 这类原型键）必须安全拒绝，不得抛错。
+ *
+ * 传入 `grant` 时走签名目录授权分支（SPEC 026 §3.2）：只有与授权完全一致的端点、方法与
+ * 认证方式才放行；内置渠道永不接受 grant，未携带 grant 的 registry 渠道也不会因目录声明
+ * 而获得任何额外权限。
  */
 export function validateChannelRequest(
   definition: ChannelDefinition,
-  request: ChannelRequest
+  request: ChannelRequest,
+  grant?: ChannelRegistryGrant
 ): ChannelErrorCode | null {
+  if (grant !== undefined) {
+    if (!grantMatchesDefinition(definition, grant)) return 'policy_denied'
+    if (request.method !== 'GET') return 'policy_denied'
+    if (hasQuery(request.query)) return 'policy_denied'
+    if (request.headers && Object.keys(request.headers).length > 0) return 'policy_denied'
+    if (request.acsAction !== undefined || request.acsVersion !== undefined) return 'policy_denied'
+    if (normalizeGrantUrl(request.url) !== normalizeGrantUrl(grant.url)) return 'policy_denied'
+    return null
+  }
+
   if (!Object.prototype.hasOwnProperty.call(hostChannelPolicies, definition.id)) {
     return 'policy_denied'
   }

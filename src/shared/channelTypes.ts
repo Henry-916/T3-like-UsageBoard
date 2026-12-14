@@ -1,8 +1,14 @@
 import { z } from 'zod'
+import { normalizeModelId } from './modelNormalize'
 
 /**
  * SPEC 025 §2.1 — external channel types, the host-supported primitives of the L1+ protocol,
  * the three-dimension reading state model and the IPC input schemas.
+ *
+ * SPEC 026 §3.1–3.5 adds a second, network-free definition branch (`local_usage_ledger`), the
+ * signed registry catalog types and the v0.8.1 report sections. `ChannelDefinition` stays the
+ * remote (v1) shape; `AnyChannelDefinition` is the union consumers should narrow with
+ * `isLocalUsageLedgerDefinition`.
  *
  * A channel definition is data only: the host policy (`src/main/channels/policy.ts`) is the
  * permission boundary. Amounts always travel as decimal integer cent strings so no renderer,
@@ -21,10 +27,19 @@ export const channelErrorCodeSchema = z.enum([
   'permission_denied',
   'rate_limited',
   'service_unavailable',
+  /** SPEC 026 §3.4.3 — the installed rule is missing or corrupt; accounts and cache are kept. */
+  'channel_unavailable',
+  /**
+   * SPEC 026 §3.4.4 — the signed index revoked this channel: scheduling stops, in-flight
+   * requests are voided and no reading may be revived from cache or the bundled snapshot.
+   */
+  'channel_revoked',
   'invalid_data',
   'network_error',
   'decrypt_failed',
   'policy_denied',
+  /** SPEC 026 §3.3.3 — a local ledger with no provable estimate is never shown as a balance. */
+  'insufficient_usage',
   'unknown'
 ])
 export type ChannelErrorCode = z.infer<typeof channelErrorCodeSchema>
@@ -69,6 +84,9 @@ const nonNegativeCentsSchema = z.string().regex(/^\d{1,40}$/)
 const isoDateTimeSchema = z.string().refine(value => Number.isFinite(Date.parse(value)), {
   message: '时间必须是 ISO 8601 字符串'
 })
+
+/** 64 lowercase hex chars: rule bodies, catalog digests and grant fingerprints. */
+const sha256HexSchema = z.string().regex(/^[a-f0-9]{64}$/)
 
 const FORBIDDEN_PATH_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype'])
 
@@ -261,6 +279,322 @@ export const channelDefinitionSchema = z.strictObject({
 export type ChannelDefinition = z.infer<typeof channelDefinitionSchema>
 
 /* --------------------------------------------------------------------------------------------
+ * SPEC 026 §3.3 — local, network-free usage-ledger definitions (`local_usage_ledger`)
+ *
+ * A local definition never declares requests, auth or credentials: it prices OpenCode usage that
+ * the main process already scans, so the host needs no upstream call at all. The `local-` prefix
+ * is a hard namespace: registry entries may not use it and local definitions must.
+ * ------------------------------------------------------------------------------------------ */
+
+/** `^local-[a-z0-9][a-z0-9-]*$` — enforced on both the definition and the import path. */
+export const localChannelDefinitionIdSchema = z.string().max(64).regex(/^local-[a-z0-9][a-z0-9-]*$/)
+
+/** `opencsg/` — the aggregation prefix this ledger covers, matched case-insensitively. */
+const ledgerModelPrefixSchema = z.string().trim().min(2).max(64)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._-]*\/$/, { message: '模型前缀必须以 / 结尾，例如 opencsg/' })
+
+/** Decimal major-currency string per million tokens, at most 4 decimals, no sign/exponent. */
+const ledgerRateStringSchema = z.string().trim().regex(/^\d{1,10}(?:\.\d{1,4})?$/)
+/**
+ * A `rates` map key is matched verbatim and is never transformed: a `trim()` in a Zod v4 record
+ * key schema rewrites the parsed key, so `{"model":1," model ":2}` would collapse into one entry
+ * and `superRefine` could no longer see the duplicate. Leading/trailing whitespace is rejected on
+ * the raw key instead, and duplicates are found after `normalizeLedgerRateKey`.
+ */
+const ledgerRateKeySchema = z.string().min(1).max(200)
+  .regex(/^\S(?:[\s\S]*\S)?$/, { message: '模型名不能包含首尾空白' })
+
+export const localLedgerRateSchema = z.strictObject({
+  inputPerMillion: ledgerRateStringSchema,
+  outputPerMillion: ledgerRateStringSchema,
+  /** Omitted falls back to `inputPerMillion` (SPEC 026 §3.3.1). */
+  cacheReadPerMillion: ledgerRateStringSchema.optional(),
+  cacheWritePerMillion: ledgerRateStringSchema.optional()
+})
+export type LocalLedgerRate = z.infer<typeof localLedgerRateSchema>
+
+export const localUsageLedgerRulesSchema = z.strictObject({
+  /** v0.8.1 only opens the verified `providerID`-prefixed OpenCode source. */
+  sourceProvider: z.literal('opencode'),
+  modelPrefix: ledgerModelPrefixSchema,
+  /** Keyed by the aggregated, normalized model id with the prefix already stripped. */
+  rates: z.record(ledgerRateKeySchema, localLedgerRateSchema)
+})
+export type LocalUsageLedgerRules = z.infer<typeof localUsageLedgerRulesSchema>
+
+/**
+ * Applies the same normalization the aggregation layer uses (`modelNormalize.normalizeModelId`
+ * with the `opencode` provider plus lower-casing) to a `ledger.rates` key, whether or not the
+ * author left the `modelPrefix` on it. Import validation and the ledger calculator share this so
+ * a price can never be looked up under a key the schema rejected as a duplicate.
+ */
+export function normalizeLedgerRateKey(modelPrefix: string, rawKey: string): string {
+  const trimmed = rawKey.trim()
+  const prefix = modelPrefix.trim().toLowerCase()
+  const bare = prefix.length > 0 && trimmed.toLowerCase().startsWith(prefix)
+    ? trimmed.slice(prefix.length)
+    : trimmed
+  return normalizeModelId('opencode', bare).toLowerCase()
+}
+
+export const localUsageLedgerDefinitionSchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  kind: z.literal('local_usage_ledger'),
+  id: localChannelDefinitionIdSchema,
+  version: semverSchema,
+  name: channelDisplayNameSchema,
+  color: colorSchema,
+  iconKey: channelIconKeySchema,
+  refreshIntervalSec: z.number().int().min(60).max(86_400),
+  currency: channelCurrencySchema,
+  setupGuide: channelSetupGuideSchema.optional(),
+  ledger: localUsageLedgerRulesSchema
+}).superRefine((definition, ctx) => {
+  const keys = Object.keys(definition.ledger.rates)
+  if (keys.length === 0) {
+    ctx.addIssue({ code: 'custom', path: ['ledger', 'rates'], message: '至少需要一个模型价格' })
+    return
+  }
+  if (keys.length > 200) {
+    ctx.addIssue({ code: 'custom', path: ['ledger', 'rates'], message: '模型价格条目过多' })
+  }
+  const seen = new Map<string, string>()
+  for (const key of keys) {
+    const normalized = normalizeLedgerRateKey(definition.ledger.modelPrefix, key)
+    if (normalized.length === 0) {
+      ctx.addIssue({ code: 'custom', path: ['ledger', 'rates', key], message: '模型名归一化后为空' })
+      continue
+    }
+    const earlier = seen.get(normalized)
+    if (earlier !== undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['ledger', 'rates', key],
+        message: `模型名归一化后与 ${earlier} 重复`
+      })
+      continue
+    }
+    seen.set(normalized, key)
+  }
+})
+export type LocalUsageLedgerDefinition = z.infer<typeof localUsageLedgerDefinitionSchema>
+
+/** SPEC 026 §3.3.2 — calibration of the single local ledger instance (never a secret). */
+export const localLedgerInstanceConfigSchema = z.strictObject({
+  startedAt: isoDateTimeSchema,
+  initialBalanceCents: nonNegativeCentsSchema
+})
+export type LocalLedgerInstanceConfig = z.infer<typeof localLedgerInstanceConfigSchema>
+
+/** The two mutually exclusive definition branches of v0.8.1. */
+export const anyChannelDefinitionSchema = z.union([
+  channelDefinitionSchema,
+  localUsageLedgerDefinitionSchema
+])
+export type AnyChannelDefinition = z.infer<typeof anyChannelDefinitionSchema>
+
+export function isLocalUsageLedgerDefinition(
+  definition: AnyChannelDefinition
+): definition is LocalUsageLedgerDefinition {
+  return 'kind' in definition && definition.kind === 'local_usage_ledger'
+}
+
+/* --------------------------------------------------------------------------------------------
+ * SPEC 026 §3.1–3.2 — signed registry catalog, dynamic grant and installed records
+ * ------------------------------------------------------------------------------------------ */
+
+const LOCAL_HOST_SUFFIXES = ['.local', '.internal', '.localhost'] as const
+
+function isIpLiteralHost(host: string): boolean {
+  // `new URL()` keeps IPv6 literals bracketed; any IPv4 literal is dotted quad.
+  return host.startsWith('[') || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)
+}
+
+/**
+ * SPEC 026 §3.2 static grant rules: exact `https://<host><path>`, no userinfo, default-only port,
+ * no query/fragment (not even an empty `?`/`#` marker), no whitespace and no loopback,
+ * private-suffix, IP literal or absolute DNS name (`host.`) — each of those is a different host
+ * than the one the signature review saw.
+ *
+ * Returns the `new URL()` normalized `https://<host><path>` (what `grantFingerprint` hashes), or
+ * null when the value is not a valid static grant target. Exported so the host policy and the
+ * install path share one implementation instead of two.
+ */
+export function normalizeGrantUrl(value: string): string | null {
+  if (value.length === 0 || value.length > 2048 || /\s/.test(value)) return null
+  // A URL never needs a query or fragment here, and a bare `?`/`#` leaves `search`/`hash` empty.
+  if (value.includes('?') || value.includes('#')) return null
+  let url: URL
+  try {
+    url = new URL(value)
+  } catch {
+    return null
+  }
+  if (url.protocol !== 'https:') return null
+  if (url.username !== '' || url.password !== '') return null
+  if (url.port !== '') return null
+  if (url.search !== '' || url.hash !== '') return null
+  const host = url.hostname.toLowerCase()
+  if (host.length === 0 || host.length > 253 || host.endsWith('.')) return null
+  if (host === 'localhost') return null
+  if (LOCAL_HOST_SUFFIXES.some(suffix => host.endsWith(suffix))) return null
+  if (isIpLiteralHost(host)) return null
+  return url.toString()
+}
+
+function isStaticGrantUrl(value: string): boolean {
+  return normalizeGrantUrl(value) !== null
+}
+
+/**
+ * SPEC 026 §3.2 — the only permission a registry entry may ask for beyond the built-in policy.
+ * Pinned by `grantFingerprint` at install time; never carries a credential value.
+ */
+export const channelRegistryGrantSchema = z.strictObject({
+  channelId: z.string().regex(/^(?!local-)[a-z0-9-]{1,64}$/),
+  /** Exactly `https://<host><path>` after `new URL()` normalization. */
+  url: z.string().max(2048).refine(isStaticGrantUrl, {
+    message: '授权地址必须是精确的 HTTPS 域名地址'
+  }),
+  method: z.literal('GET'),
+  authType: z.literal('bearer'),
+  /** The single required secret credential key the grant may send. */
+  credentialKey: credentialKeySchema,
+  mappingKind: z.literal('wallet_balance')
+})
+export type ChannelRegistryGrant = z.infer<typeof channelRegistryGrantSchema>
+
+/**
+ * SPEC 026 §3.2 — canonical bytes hashed into `grantFingerprint`: fixed field order, no
+ * whitespace, `credentialFields` sorted by key, and never an actual credential value.
+ * The caller hashes the returned string with SHA-256 (main process only).
+ */
+export function channelGrantFingerprintPayload(input: {
+  grant: Pick<ChannelRegistryGrant, 'channelId' | 'url' | 'method' | 'authType' | 'mappingKind'>
+  credentialFields: readonly { key: string; secret: boolean }[]
+}): string {
+  const credentialFields = [...input.credentialFields]
+    .sort((left, right) => left.key < right.key ? -1 : left.key > right.key ? 1 : 0)
+    .map(field => ({ key: field.key, secret: field.secret }))
+  return JSON.stringify({
+    channelId: input.grant.channelId,
+    url: new URL(input.grant.url).toString(),
+    method: input.grant.method,
+    authType: input.grant.authType,
+    mappingKind: input.grant.mappingKind,
+    credentialFields
+  })
+}
+
+const channelRegistryEntryShape = z.strictObject({
+  id: z.string().regex(/^(?!local-)[a-z0-9-]{1,64}$/),
+  name: channelDisplayNameSchema,
+  version: semverSchema,
+  schemaVersion: z.literal(1),
+  minAppVersion: semverSchema,
+  sha256: sha256HexSchema,
+  /** Rule body size in bytes; hard cap from SPEC 026 §3.1. */
+  size: z.number().int().min(1).max(65_536),
+  grant: channelRegistryGrantSchema.optional()
+})
+
+function refineEntryGrant(
+  entry: { id: string; grant?: ChannelRegistryGrant },
+  ctx: z.RefinementCtx
+): void {
+  if (entry.grant !== undefined && entry.grant.channelId !== entry.id) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['grant', 'channelId'],
+      message: 'grant.channelId 必须与条目 id 一致'
+    })
+  }
+}
+
+export const channelRegistryEntrySchema = channelRegistryEntryShape.superRefine(refineEntryGrant)
+export type ChannelRegistryEntry = z.infer<typeof channelRegistryEntrySchema>
+
+export const channelRegistryIndexSchema = z.strictObject({
+  formatVersion: z.literal(1),
+  /** Strictly monotonic positive integer (anti-replay watermark). */
+  sequence: z.number().int().min(1),
+  keyId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/),
+  issuedAt: isoDateTimeSchema,
+  /** The complete effective revocation list; `local-` ids are never valid here. */
+  revokedIds: z.array(z.string().regex(/^(?!local-)[a-z0-9-]{1,64}$/)).max(500),
+  entries: z.array(channelRegistryEntrySchema).max(500)
+}).superRefine((index, ctx) => {
+  const seen = new Set<string>()
+  index.entries.forEach((entry, position) => {
+    if (seen.has(entry.id)) {
+      ctx.addIssue({ code: 'custom', path: ['entries', position, 'id'], message: '条目 id 重复' })
+      return
+    }
+    seen.add(entry.id)
+  })
+})
+export type ChannelRegistryIndex = z.infer<typeof channelRegistryIndexSchema>
+
+export const channelCatalogSourceSchema = z.enum(['bundled', 'registry'])
+export type ChannelCatalogSource = z.infer<typeof channelCatalogSourceSchema>
+
+export const channelInstalledSourceSchema = z.enum(['bundled', 'registry', 'local'])
+export type ChannelInstalledSource = z.infer<typeof channelInstalledSourceSchema>
+
+export const channelCatalogStatusSchema = z.enum(['available', 'incompatible', 'revoked'])
+export type ChannelCatalogStatus = z.infer<typeof channelCatalogStatusSchema>
+
+export const installedChannelStatusSchema = z.enum(['active', 'revoked', 'unavailable'])
+export type InstalledChannelStatus = z.infer<typeof installedChannelStatusSchema>
+
+/** SPEC 026 §4 — the confirm dialog's permission summary (exact address plus credential fields). */
+export const channelPermissionSummarySchema = z.strictObject({
+  url: z.string().max(2048),
+  method: z.enum(['GET', 'POST']),
+  authType: z.enum(['bearer', 'aliyun-acs3']),
+  credentialKeys: z.array(credentialKeySchema).min(1).max(16),
+  mappingKind: z.enum(['wallet_balance', 'aliyun_cash_coupons'])
+})
+export type ChannelPermissionSummary = z.infer<typeof channelPermissionSummarySchema>
+
+/** A discoverable catalog row: the signed entry plus what the manage view needs to render it. */
+export const channelCatalogEntrySchema = channelRegistryEntryShape.extend({
+  source: channelCatalogSourceSchema,
+  status: channelCatalogStatusSchema,
+  grantFingerprint: sha256HexSchema.nullable(),
+  permissions: channelPermissionSummarySchema.optional()
+}).superRefine(refineEntryGrant)
+export type ChannelCatalogEntry = z.infer<typeof channelCatalogEntrySchema>
+
+/** One installed channel: where it came from, what is pinned and whether it may run today. */
+export const installedChannelRecordSchema = z.strictObject({
+  id: channelDefinitionIdSchema,
+  name: channelDisplayNameSchema,
+  version: semverSchema,
+  source: channelInstalledSourceSchema,
+  /** SHA-256 of the installed rule bytes; null only when the record predates v0.8.1. */
+  sha256: sha256HexSchema.nullable(),
+  grantFingerprint: sha256HexSchema.nullable(),
+  status: installedChannelStatusSchema
+})
+export type InstalledChannelRecord = z.infer<typeof installedChannelRecordSchema>
+
+export const registryCheckStatusSchema = z.enum(['idle', 'checking', 'ok', 'partial', 'error'])
+export type RegistryCheckStatus = z.infer<typeof registryCheckStatusSchema>
+
+/** SPEC 026 §3.4.4 — last check, backoff evidence and the safe diagnostic code of the last error. */
+export const registryStatusSchema = z.strictObject({
+  lastCheckedAt: isoDateTimeSchema.nullable(),
+  lastSuccessAt: isoDateTimeSchema.nullable(),
+  status: registryCheckStatusSchema,
+  /** Channels whose rules were replaced by this check. */
+  updatedCount: z.number().int().min(0),
+  lastError: z.string().max(200).nullable(),
+  failureCount: z.number().int().min(0)
+})
+export type RegistryStatus = z.infer<typeof registryStatusSchema>
+
+/* --------------------------------------------------------------------------------------------
  * Quota metrics (integer cents only)
  * ------------------------------------------------------------------------------------------ */
 
@@ -276,7 +610,9 @@ export const channelWalletBalanceMetricSchema = z.strictObject({
   kind: z.literal('wallet_balance'),
   /** Sorted CNY → USD; currencies are never summed across each other. */
   balances: z.array(channelWalletBalanceSchema).min(1).max(8),
-  available: z.boolean().optional()
+  available: z.boolean().optional(),
+  /** SPEC 026 §3.3.3 — local ledger readings are estimates; the UI labels them accordingly. */
+  estimated: z.boolean().optional()
 })
 
 export const channelVoucherItemSchema = z.strictObject({
@@ -323,6 +659,8 @@ export const channelInstanceStateSchema = z.strictObject({
   source: channelInstanceSourceSchema.optional(),
   enabled: z.boolean(),
   pinToTray: z.boolean(),
+  /** SPEC 026 §3.3.2 — present only for `local_usage_ledger` instances. */
+  ledgerConfig: localLedgerInstanceConfigSchema.optional(),
   metric: quotaMetricSchema.nullable(),
   lastSuccessAt: isoDateTimeSchema.nullable(),
   lastAttemptAt: isoDateTimeSchema.nullable(),
@@ -341,7 +679,12 @@ export const channelInstanceConfigSchema = z.strictObject({
   channelId: channelDefinitionIdSchema,
   displayName: channelDisplayNameSchema,
   enabled: z.boolean(),
-  pinToTray: z.boolean().default(false)
+  pinToTray: z.boolean().default(false),
+  /**
+   * SPEC 026 §3.3.2 — calibration of a local ledger instance. Stored in clear text (it is not a
+   * credential) and absent for every network channel.
+   */
+  ledgerConfig: localLedgerInstanceConfigSchema.optional()
 })
 export type ChannelInstanceConfig = z.infer<typeof channelInstanceConfigSchema>
 
@@ -352,12 +695,19 @@ export const channelEnvOverrideSchema = z.strictObject({
 export type ChannelEnvOverride = z.infer<typeof channelEnvOverrideSchema>
 
 export interface ChannelsReport {
-  definitions: ChannelDefinition[]
+  /** SPEC 026 §3.3 — both definition branches; narrow with `isLocalUsageLedgerDefinition`. */
+  definitions: AnyChannelDefinition[]
   installedChannelIds: string[]
   states: ChannelInstanceState[]
   hiddenChannels: string[]
   checkedAt: string
   refreshing: boolean
+  /** SPEC 026 §3.4.1 — discoverable catalog rows (bundled snapshot plus the signed registry). */
+  catalog: ChannelCatalogEntry[]
+  /** SPEC 026 §3.4.1 — installed records with source, pinned fingerprint and run status. */
+  installed: InstalledChannelRecord[]
+  /** SPEC 026 §3.4.1/§3.4.4 — last check, failure count and the safe error code. */
+  registry: RegistryStatus
 }
 
 /* --------------------------------------------------------------------------------------------
@@ -391,8 +741,13 @@ export const saveChannelInputSchema = z.strictObject({
   instanceId: manualChannelInstanceIdSchema.optional(),
   channelId: channelDefinitionIdSchema,
   displayName: channelDisplayNameSchema,
-  /** Blank values keep the stored secret on edit; new instances require the definition's keys. */
-  credentials: credentialMapSchema
+  /**
+   * Blank values keep the stored secret on edit; new instances require the definition's keys.
+   * Omitted for `local_usage_ledger` instances, which never have a credential (SPEC 026 §3.5).
+   */
+  credentials: credentialMapSchema.optional(),
+  /** SPEC 026 §3.3.2/§3.5 — calibration of a local ledger instance; no network validation. */
+  ledgerConfig: localLedgerInstanceConfigSchema.optional()
 })
 export type SaveChannelInput = z.infer<typeof saveChannelInputSchema>
 
@@ -411,3 +766,44 @@ export const refreshChannelsInputSchema = z.strictObject({
 export type RefreshChannelsInput = z.infer<typeof refreshChannelsInputSchema>
 
 export const hiddenChannelsSchema = z.array(channelDefinitionIdSchema).max(200)
+
+/* --------------------------------------------------------------------------------------------
+ * SPEC 026 §3.5 — registry and local-import IPC inputs
+ * ------------------------------------------------------------------------------------------ */
+
+/**
+ * `channels:install` — the expectation captured in the confirm dialog. The main process re-reads
+ * the latest verified index and answers `registry_entry_changed` when either value moved.
+ */
+export const installChannelInputSchema = z.strictObject({
+  /** Registry/bundled ids only: `local-` definitions arrive through the import flow. */
+  channelId: z.string().regex(/^(?!local-)[a-z0-9-]{1,64}$/),
+  expectedSha256: sha256HexSchema,
+  /** Null for an entry that asks for no dynamic grant. */
+  expectedGrantFingerprint: sha256HexSchema.nullable()
+})
+export type InstallChannelInput = z.infer<typeof installChannelInputSchema>
+
+export const uninstallChannelInputSchema = z.strictObject({
+  channelId: channelDefinitionIdSchema
+})
+export type UninstallChannelInput = z.infer<typeof uninstallChannelInputSchema>
+
+/** SPEC 026 §3.3.4 — the renderer only ever holds the preview token, never a file path. */
+export const confirmLocalChannelImportInputSchema = z.strictObject({
+  token: z.string().trim().min(1).max(200)
+})
+export type ConfirmLocalChannelImportInput = z.infer<typeof confirmLocalChannelImportInputSchema>
+
+export const localChannelImportModeSchema = z.enum(['install', 'upgrade', 'already_installed'])
+export type LocalChannelImportMode = z.infer<typeof localChannelImportModeSchema>
+
+export const localChannelImportPreviewSchema = z.strictObject({
+  token: z.string().trim().min(1).max(200),
+  sha256: sha256HexSchema,
+  definition: localUsageLedgerDefinitionSchema,
+  mode: localChannelImportModeSchema,
+  /** Only set when `mode === 'upgrade'` (or when reporting an already installed version). */
+  previousVersion: semverSchema.optional()
+})
+export type LocalChannelImportPreview = z.infer<typeof localChannelImportPreviewSchema>

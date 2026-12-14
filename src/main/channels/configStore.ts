@@ -1,6 +1,10 @@
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { channelEnvOverrideSchema, channelInstanceConfigSchema } from '../../shared/channelTypes'
+import {
+  channelDefinitionIdSchema,
+  channelEnvOverrideSchema,
+  channelInstanceConfigSchema
+} from '../../shared/channelTypes'
 import type { ChannelEnvOverride, ChannelInstanceConfig } from '../../shared/channelTypes'
 import { writeJsonAtomic } from '../jsonFile'
 
@@ -47,7 +51,6 @@ export interface ChannelsConfigStore {
 
 export interface ChannelsConfigStoreOptions {
   userData: string
-  knownChannelIds: readonly string[]
   /** Fault-injection seam for the atomic write; defaults to `writeJsonAtomic`. */
   writeConfig?: (file: string, value: unknown) => Promise<void>
   /** Fault-injection seam for the initial read; defaults to `readFile`. */
@@ -70,9 +73,14 @@ function normalizeHiddenChannels(value: unknown): string[] {
   return ids
 }
 
+/**
+ * SPEC 026 §3.4.3 — an instance is kept whenever the row itself is well formed, even when the
+ * channel it names is currently unknown, revoked or gone. Dropping it here (as v0.8.0 did) would
+ * silently destroy the only pointer to a preserved ciphertext, so the channel id is *not* checked
+ * against the installed list; the service pauses such an instance and reports the reason instead.
+ */
 export function createChannelsConfigStore(options: ChannelsConfigStoreOptions): ChannelsConfigStore {
   const file = join(options.userData, 'channels-config.json')
-  const knownChannelIds = new Set(options.knownChannelIds)
   const write = options.writeConfig ?? writeJsonAtomic
   const read = options.readConfig ?? ((target: string) => readFile(target, 'utf8'))
 
@@ -140,9 +148,7 @@ export function createChannelsConfigStore(options: ChannelsConfigStoreOptions): 
       const parsed = channelInstanceConfigSchema.safeParse(entry)
       if (parsed.success) {
         const config = parsed.data
-        if (!CHANNEL_INSTANCE_ID_PATTERN.test(config.id) ||
-            !knownChannelIds.has(config.channelId) ||
-            seen.has(config.id)) {
+        if (!CHANNEL_INSTANCE_ID_PATTERN.test(config.id) || seen.has(config.id)) {
           preserved.push(entry)
           collectPreservedId(entry)
           continue
@@ -159,7 +165,7 @@ export function createChannelsConfigStore(options: ChannelsConfigStoreOptions): 
     if (isRecord(source.envOverrides)) {
       for (const [channelId, entry] of Object.entries(source.envOverrides)) {
         const parsed = channelEnvOverrideSchema.safeParse(entry)
-        if (parsed.success && knownChannelIds.has(channelId)) {
+        if (parsed.success && channelDefinitionIdSchema.safeParse(channelId).success) {
           envOverrides[channelId] = parsed.data
         } else {
           preservedEnvOverrides[channelId] = entry
@@ -200,7 +206,7 @@ export function createChannelsConfigStore(options: ChannelsConfigStoreOptions): 
         const nextHidden = normalizeHiddenChannels(draft.hiddenChannels)
         const nextEnvOverrides: Record<string, ChannelEnvOverride> = {}
         for (const [channelId, entry] of Object.entries(draft.envOverrides)) {
-          if (!knownChannelIds.has(channelId)) continue
+          if (!channelDefinitionIdSchema.safeParse(channelId).success) continue
           nextEnvOverrides[channelId] = channelEnvOverrideSchema.parse(entry)
         }
         const mergedEnvOverrides = { ...preservedEnvOverrides, ...nextEnvOverrides }

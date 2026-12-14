@@ -3,15 +3,36 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { writeJsonAtomic } from '../src/main/jsonFile'
+import { builtinDefinitions } from '../src/main/channels/builtinDefinitions'
 import { createChannelCredentialsStore } from '../src/main/channels/credentials'
 import { createChannelsService } from '../src/main/channels/service'
 import type { ChannelsService, ChannelsServiceDeps } from '../src/main/channels/service'
-import type { ChannelsReport } from '../src/shared/channelTypes'
+import { channelErrorCodeSchema, channelInstanceStateSchema } from '../src/shared/channelTypes'
+import type {
+  AnyChannelDefinition,
+  ChannelCatalogEntry,
+  ChannelDefinition,
+  ChannelRegistryGrant,
+  ChannelsReport,
+  InstalledChannelRecord,
+  InstallChannelInput,
+  LocalChannelImportPreview,
+  LocalUsageLedgerDefinition,
+  RegistryStatus
+} from '../src/shared/channelTypes'
+import type {
+  UsageBucket,
+  UsageSourceStatus,
+  UsageSummary,
+  UsageTokenTotals
+} from '../src/shared/types'
 
 const T0 = Date.parse('2026-05-28T08:00:00.000Z')
 const INSTANCE_A = 'ch-11111111-1111-1111-1111-111111111111'
+const INSTANCE_B = 'ch-22222222-2222-2222-2222-222222222222'
 const INSTANCE_ORPHAN = 'ch-33333333-3333-3333-3333-333333333333'
 const INSTANCE_DAMAGED = 'ch-44444444-4444-4444-4444-444444444444'
+const LOCAL_ID = 'local-opencsg'
 
 const dirs: string[] = []
 const services: ChannelsService[] = []
@@ -22,6 +43,175 @@ const decrypt = async (bytes: Buffer): Promise<string> => {
   if (!text.startsWith('enc:')) throw new Error('not ciphertext')
   return text.slice(4)
 }
+
+/** The shipped first-party rules, filtered so extra bundled channels never shift expectations. */
+const bundled: ChannelDefinition[] = builtinDefinitions.filter(
+  (definition) => definition.id === 'deepseek' || definition.id === 'aliyun-coupons'
+)
+const deepseekDefinition = bundled.find((definition) => definition.id === 'deepseek')!
+const aliyunDefinition = bundled.find((definition) => definition.id === 'aliyun-coupons')!
+
+function installedRecords(definitions: readonly AnyChannelDefinition[]): InstalledChannelRecord[] {
+  return definitions
+    .filter((definition): definition is ChannelDefinition => !('kind' in definition))
+    .map((definition) => ({
+      id: definition.id,
+      name: definition.name,
+      version: definition.version,
+      source: 'bundled',
+      sha256: null,
+      grantFingerprint: null,
+      status: 'active'
+    }))
+}
+
+/* --------------------------------------------------------------------------------------------
+ * Signed-registry client stub (SPEC 026 §3.5)
+ *
+ * The real client is covered by tests/channelRegistry.test.ts, which owns the Ed25519 key
+ * material. The service owns the state machine around it, so these tests drive the client
+ * through this stub: it exposes the exact contract (`start/snapshot/check/install/...`) and
+ * calls the host `onChange` callback whenever its in-memory state moves.
+ * ------------------------------------------------------------------------------------------ */
+
+type RegistryClient = ReturnType<NonNullable<ChannelsServiceDeps['registryFactory']>>
+type RegistrySnapshot = ReturnType<RegistryClient['snapshot']>
+
+interface RegistryStubState {
+  definitions: AnyChannelDefinition[]
+  catalog: ChannelCatalogEntry[]
+  installed: InstalledChannelRecord[]
+  registry: RegistryStatus
+  grants: Record<string, ChannelRegistryGrant>
+}
+
+interface RegistryStub {
+  state: RegistryStubState
+  calls: {
+    start: number
+    check: number
+    install: InstallChannelInput[]
+    uninstall: string[]
+    preview: string[]
+    confirm: string[]
+  }
+  handlers: {
+    check: (() => void | Promise<void>) | null
+    install: ((input: InstallChannelInput) => void | Promise<void>) | null
+    uninstall: ((channelId: string) => void | Promise<void>) | null
+    preview: ((filePath: string) => LocalChannelImportPreview | Promise<LocalChannelImportPreview>) | null
+    confirm: ((token: string) => void | Promise<void>) | null
+  }
+  registryFactory: (onChange: () => void) => RegistryClient
+  /** Push the current in-memory state to the service, as the client does after a state change. */
+  publish: () => void
+  setDefinitions: (definitions: AnyChannelDefinition[]) => void
+  setInstalled: (installed: InstalledChannelRecord[]) => void
+  setRegistry: (patch: Partial<RegistryStatus>) => void
+}
+
+function createRegistryStub(options: {
+  definitions?: AnyChannelDefinition[]
+  installed?: InstalledChannelRecord[]
+  catalog?: ChannelCatalogEntry[]
+  registry?: Partial<RegistryStatus>
+  grants?: Record<string, ChannelRegistryGrant>
+} = {}): RegistryStub {
+  const definitions = [...(options.definitions ?? bundled)]
+  const state: RegistryStubState = {
+    definitions,
+    catalog: [...(options.catalog ?? [])],
+    installed: [...(options.installed ?? installedRecords(definitions))],
+    registry: {
+      lastCheckedAt: null,
+      lastSuccessAt: new Date(T0 - 60_000).toISOString(),
+      status: 'ok',
+      updatedCount: 0,
+      lastError: null,
+      failureCount: 0,
+      ...options.registry
+    },
+    grants: { ...(options.grants ?? {}) }
+  }
+  const calls: RegistryStub['calls'] = {
+    start: 0,
+    check: 0,
+    install: [],
+    uninstall: [],
+    preview: [],
+    confirm: []
+  }
+  const handlers: RegistryStub['handlers'] = {
+    check: null,
+    install: null,
+    uninstall: null,
+    preview: null,
+    confirm: null
+  }
+  let notify: (() => void) | null = null
+  const stub: RegistryStub = {
+    state,
+    calls,
+    handlers,
+    publish: () => { notify?.() },
+    setDefinitions: (next) => {
+      state.definitions = [...next]
+      state.installed = installedRecords(next)
+      stub.publish()
+    },
+    setInstalled: (next) => {
+      state.installed = [...next]
+      stub.publish()
+    },
+    setRegistry: (patch) => {
+      state.registry = { ...state.registry, ...patch }
+      stub.publish()
+    },
+    registryFactory: (onChange) => {
+      notify = onChange
+      const client: RegistryClient = {
+        async start() { calls.start += 1 },
+        snapshot: () => ({
+          definitions: [...state.definitions],
+          localDefinitions: state.definitions.filter(
+            (definition): definition is LocalUsageLedgerDefinition => 'kind' in definition
+          ),
+          catalog: [...state.catalog],
+          installed: [...state.installed],
+          registry: { ...state.registry },
+          grants: { ...state.grants }
+        }) as unknown as RegistrySnapshot,
+        async check() {
+          calls.check += 1
+          if (handlers.check) await handlers.check()
+        },
+        async install(input) {
+          calls.install.push(input)
+          if (handlers.install) await handlers.install(input)
+        },
+        async uninstall(channelId) {
+          calls.uninstall.push(channelId)
+          if (handlers.uninstall) await handlers.uninstall(channelId)
+        },
+        async preview(filePath) {
+          calls.preview.push(filePath)
+          if (!handlers.preview) throw new Error('local_import_unavailable')
+          return await handlers.preview(filePath)
+        },
+        async confirm(token) {
+          calls.confirm.push(token)
+          if (handlers.confirm) await handlers.confirm(token)
+        }
+      }
+      return client
+    }
+  }
+  return stub
+}
+
+/* --------------------------------------------------------------------------------------------
+ * Fetch harnesses
+ * ------------------------------------------------------------------------------------------ */
 
 function deepseekBalance(balance: string, available = true): Response {
   const total = balance
@@ -44,6 +234,13 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   let resolve!: (value: T) => void
   const promise = new Promise<T>((done) => { resolve = done })
   return { promise, resolve }
+}
+
+/** Mirrors the real client's `ChannelRegistryError`: the bare safe code is the message. */
+function registryFailure(code: string): Error {
+  const error = new Error(code)
+  error.name = 'ChannelRegistryError'
+  return error
 }
 
 interface PendingFetch {
@@ -87,14 +284,15 @@ function createSignalFetchHarness(): SignalFetchHarness {
 function instanceConfig(
   id: string,
   channelId: string,
-  overrides: { enabled?: boolean; displayName?: string } = {}
+  overrides: { enabled?: boolean; displayName?: string; ledgerConfig?: unknown } = {}
 ): Record<string, unknown> {
   return {
     id,
     channelId,
     displayName: overrides.displayName ?? '主账号',
     enabled: overrides.enabled ?? false,
-    pinToTray: false
+    pinToTray: false,
+    ...(overrides.ledgerConfig === undefined ? {} : { ledgerConfig: overrides.ledgerConfig })
   }
 }
 
@@ -125,15 +323,41 @@ function createFetchHarness(): FetchHarness {
 interface Harness {
   userData: string
   service: ChannelsService
+  registry: RegistryStub
   updates: ChannelsReport[]
   fetch: FetchHarness
   control: { failConfigWrites: boolean }
   start: () => Promise<void>
 }
 
-async function createHarness(overrides: Partial<ChannelsServiceDeps> = {}): Promise<Harness> {
-  const userData = await mkdtemp(join(tmpdir(), 'channel-service-fixture-'))
-  dirs.push(userData)
+function buildService(
+  userData: string,
+  fetchImpl: typeof globalThis.fetch,
+  registryStub: RegistryStub,
+  overrides: Partial<ChannelsServiceDeps> = {},
+  onUpdated: (report: ChannelsReport) => void = () => {}
+): ChannelsService {
+  const service = createChannelsService({
+    userData,
+    fetch: fetchImpl,
+    encrypt,
+    decrypt,
+    onUpdated,
+    random: () => 0.5,
+    readEnv: () => undefined,
+    registryFactory: (onChange) => registryStub.registryFactory(onChange),
+    ...overrides
+  })
+  services.push(service)
+  return service
+}
+
+async function createHarness(
+  overrides: Partial<ChannelsServiceDeps> = {},
+  registryStub: RegistryStub = createRegistryStub()
+): Promise<Harness> {
+  const userData = overrides.userData ?? await mkdtemp(join(tmpdir(), 'channel-service-fixture-'))
+  if (overrides.userData === undefined) dirs.push(userData)
   const fetchHarness = createFetchHarness()
   const updates: ChannelsReport[] = []
   const control = { failConfigWrites: false }
@@ -145,6 +369,7 @@ async function createHarness(overrides: Partial<ChannelsServiceDeps> = {}): Prom
     onUpdated: (report) => { updates.push(report) },
     random: () => 0.5,
     readEnv: () => undefined,
+    registryFactory: (onChange) => registryStub.registryFactory(onChange),
     writeConfig: async (file, value) => {
       if (control.failConfigWrites) throw new Error('EIO')
       await writeJsonAtomic(file, value)
@@ -155,6 +380,7 @@ async function createHarness(overrides: Partial<ChannelsServiceDeps> = {}): Prom
   return {
     userData,
     service,
+    registry: registryStub,
     updates,
     fetch: fetchHarness,
     control,
@@ -201,11 +427,21 @@ async function readChannelsConfig(userData: string): Promise<{
   }
 }
 
-async function readCache(userData: string): Promise<{
-  entries: Record<string, { metric: { kind: string; totalBalanceCents?: string } }>
-}> {
-  return JSON.parse(await readFile(join(userData, 'channels-cache.json'), 'utf8')) as {
-    entries: Record<string, { metric: { kind: string; totalBalanceCents?: string } }>
+interface CacheFile {
+  entries: Record<string, { metric: { kind: string; totalBalanceCents?: string; estimated?: boolean } }>
+}
+
+async function readCache(userData: string): Promise<CacheFile> {
+  return JSON.parse(await readFile(join(userData, 'channels-cache.json'), 'utf8')) as CacheFile
+}
+
+function walletRow(amountCents: string): Record<string, unknown> {
+  return {
+    metric: {
+      kind: 'wallet_balance',
+      balances: [{ currency: 'CNY', totalCents: amountCents }]
+    },
+    lastSuccessAt: new Date(T0 - 60_000).toISOString()
   }
 }
 
@@ -237,17 +473,23 @@ afterEach(async () => {
     rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 })))
 })
 
+/* --------------------------------------------------------------------------------------------
+ * Containment: config, credentials, cache
+ * ------------------------------------------------------------------------------------------ */
+
 test('keeps one damaged instance from hiding the healthy ones and writes it back verbatim', async () => {
   const h = await createHarness()
   await writeFile(join(h.userData, 'config.json'), JSON.stringify({ accounts: [{ id: 'local' }], hiddenAccountIds: ['local'] }))
   const localConfigBefore = await readFile(join(h.userData, 'config.json'), 'utf8')
-  const damaged = { id: INSTANCE_DAMAGED, channelId: 'retired-channel', displayName: '旧渠道', enabled: true, pinToTray: true }
+  // A well-formed row for a channel that is no longer installed is kept and paused
+  // (SPEC 026 §3.4.3); only genuinely broken rows stay verbatim blobs.
+  const unknownChannel = { id: INSTANCE_DAMAGED, channelId: 'retired-channel', displayName: '旧渠道', enabled: true, pinToTray: true }
   const malformed = { id: 'not-an-instance', channelId: 'deepseek', displayName: '', enabled: true }
   await writeChannelsConfig(h.userData, {
     version: 1,
     instances: [
       { id: INSTANCE_A, channelId: 'deepseek', displayName: '主账号', enabled: false, pinToTray: false },
-      damaged,
+      unknownChannel,
       malformed
     ],
     hiddenChannels: ['deepseek', 'deepseek', '  ']
@@ -256,14 +498,16 @@ test('keeps one damaged instance from hiding the healthy ones and writes it back
 
   await h.start()
 
-  expect(h.service.getReport().states.map((state) => state.instanceId)).toEqual([INSTANCE_A])
+  const states = h.service.getReport().states
+  expect(states.map((state) => state.instanceId)).toEqual([INSTANCE_A, INSTANCE_DAMAGED])
+  expect(states[1]).toMatchObject({ enabled: true, issue: { code: 'channel_unavailable' } })
   expect(h.service.getReport().hiddenChannels).toEqual(['deepseek'])
 
   await h.service.saveHidden([])
 
   const written = await readChannelsConfig(h.userData)
   expect(written.instances.map((item) => item.id)).toEqual([INSTANCE_A, INSTANCE_DAMAGED, 'not-an-instance'])
-  expect(written.instances[1]).toEqual(damaged)
+  expect(written.instances[1]).toEqual(unknownChannel)
   expect(written.instances[2]).toEqual(malformed)
   expect(written.hiddenChannels).toEqual([])
   expect(await readFile(join(h.userData, 'config.json'), 'utf8')).toBe(localConfigBefore)
@@ -654,7 +898,6 @@ test('an unreadable credentials.enc surfaces an error instead of looking absent'
 
 test('cache rows with a bad version, key, channel id or metric are ignored', async () => {
   const h = await createHarness()
-  const INSTANCE_B = 'ch-22222222-2222-2222-2222-222222222222'
   const INSTANCE_C = 'ch-55555555-5555-5555-5555-555555555555'
   const INSTANCE_D = 'ch-66666666-6666-6666-6666-666666666666'
   await writeChannelsConfig(h.userData, {
@@ -682,8 +925,8 @@ test('cache rows with a bad version, key, channel id or metric are ignored', asy
     entries: {
       // Key and instanceId disagree: the map key is the service identity.
       [INSTANCE_A]: row(INSTANCE_B, 'deepseek', wallet),
-      // Unknown channel id: not an installed channel any more.
-      [INSTANCE_B]: row(INSTANCE_B, 'retired-channel', wallet),
+      // A syntactically invalid channel id is damage, not an unknown channel.
+      [INSTANCE_B]: row(INSTANCE_B, 'Retired Channel', wallet),
       // The shared metric schema rejects an unsupported currency.
       [INSTANCE_C]: row(INSTANCE_C, 'aliyun-coupons', {
         kind: 'wallet_balance',
@@ -770,7 +1013,6 @@ test('getReport drops an expired coupon immediately, without waiting for a timer
 test('save-instance validation waits for a free channel slot instead of bypassing the limit', async () => {
   const fetchState = createSignalFetchHarness()
   const h = await createHarness({ fetch: fetchState.fetch })
-  const INSTANCE_B = 'ch-22222222-2222-2222-2222-222222222222'
   await writeChannelsConfig(h.userData, {
     version: 1,
     instances: [
@@ -810,7 +1052,6 @@ test('save-instance validation waits for a free channel slot instead of bypassin
 test('a manual refresh waits for the slot queue instead of returning before its request', async () => {
   const fetchState = createSignalFetchHarness()
   const h = await createHarness({ fetch: fetchState.fetch })
-  const INSTANCE_B = 'ch-22222222-2222-2222-2222-222222222222'
   const INSTANCE_C = 'ch-55555555-5555-5555-5555-555555555555'
   await writeChannelsConfig(h.userData, {
     version: 1,
@@ -855,7 +1096,6 @@ test('a manual refresh waits for the slot queue instead of returning before its 
 test('stop aborts a validation already waiting for a slot and leaves no files', async () => {
   const fetchState = createSignalFetchHarness()
   const h = await createHarness({ fetch: fetchState.fetch })
-  const INSTANCE_B = 'ch-22222222-2222-2222-2222-222222222222'
   await writeChannelsConfig(h.userData, {
     version: 1,
     instances: [
@@ -999,6 +1239,10 @@ test('a failed ciphertext backup leaves the existing credential file untouched',
   expect((await readChannelsConfig(h.userData)).instances[0]?.displayName).toBe('主账号')
 })
 
+/* --------------------------------------------------------------------------------------------
+ * Env instances
+ * ------------------------------------------------------------------------------------------ */
+
 test('auto-discovers DEEPSEEK_API_KEY env instance first without writing credentials or scanning Aliyun env', async () => {
   const env: Record<string, string | undefined> = {
     DEEPSEEK_API_KEY: 'sk-env-live-1',
@@ -1048,16 +1292,9 @@ test('persists env instance toggles across restarts and drops vanished env vars 
 
   // Restart against the same userData: disabled and pinned preferences survive.
   const fetch2 = createFetchHarness()
-  const service2 = createChannelsService({
-    userData: h1.userData,
-    fetch: fetch2.fetch,
-    encrypt,
-    decrypt,
-    onUpdated: () => {},
-    random: () => 0.5,
+  const service2 = buildService(h1.userData, fetch2.fetch, createRegistryStub(), {
     readEnv: (name) => env[name]
   })
-  services.push(service2)
   await service2.start()
   await flush()
   expect(fetch2.calls).toHaveLength(0)
@@ -1110,16 +1347,9 @@ test('switching DEEPSEEK_API_KEY clears old balance reading and cache across run
 
   // Restarting with the SAME Key A reuses the cached balance before the first fetch resolves.
   const sameKeyFetch = createSignalFetchHarness()
-  const serviceSameKey = createChannelsService({
-    userData: h1.userData,
-    fetch: sameKeyFetch.fetch,
-    encrypt,
-    decrypt,
-    onUpdated: () => {},
-    random: () => 0.5,
+  const serviceSameKey = buildService(h1.userData, sameKeyFetch.fetch, createRegistryStub(), {
     readEnv: (name) => env[name]
   })
-  services.push(serviceSameKey)
   await serviceSameKey.start()
   expect(serviceSameKey.getReport().states[0]?.metric).toMatchObject({
     kind: 'wallet_balance',
@@ -1131,16 +1361,9 @@ test('switching DEEPSEEK_API_KEY clears old balance reading and cache across run
   env.DEEPSEEK_API_KEY = 'sk-env-account-b'
   const changedKeyFetch = createFetchHarness()
   changedKeyFetch.queue.push(async () => new Response('{}', { status: 401 }))
-  const serviceChangedKey = createChannelsService({
-    userData: h1.userData,
-    fetch: changedKeyFetch.fetch,
-    encrypt,
-    decrypt,
-    onUpdated: () => {},
-    random: () => 0.5,
+  const serviceChangedKey = buildService(h1.userData, changedKeyFetch.fetch, createRegistryStub(), {
     readEnv: (name) => env[name]
   })
-  services.push(serviceChangedKey)
   await serviceChangedKey.start()
   expect(serviceChangedKey.getReport().states[0]?.metric).toBeNull()
   await flush()
@@ -1222,4 +1445,590 @@ test('tray pinnedOnly refresh starts automatic polling for newly discovered unpi
 
   await advance(15 * 60_000)
   expect(h.fetch.calls).toHaveLength(2)
+})
+
+/* --------------------------------------------------------------------------------------------
+ * SPEC 026 §5 — registry state machine, hot swap, uninstall guard, local ledger
+ * ------------------------------------------------------------------------------------------ */
+
+test('v0.8.0 data upgrades in place and a rule the registry no longer installs is never resurrected', async () => {
+  const env: Record<string, string | undefined> = { DEEPSEEK_API_KEY: 'sk-env-migrate' }
+  const h = await createHarness({ readEnv: (name) => env[name] })
+  await writeChannelsConfig(h.userData, {
+    version: 1,
+    instances: [
+      { id: INSTANCE_A, channelId: 'deepseek', displayName: '主账号', enabled: false, pinToTray: true },
+      { id: INSTANCE_B, channelId: 'deepseek', displayName: '备用账号', enabled: false, pinToTray: false }
+    ],
+    hiddenChannels: ['aliyun-coupons'],
+    envOverrides: { deepseek: { enabled: false, pinToTray: true } }
+  })
+  await seedCredentials(h.userData, INSTANCE_A, { apiKey: 'sk-a' })
+  await seedCredentials(h.userData, INSTANCE_B, { apiKey: 'sk-b' })
+  await writeFile(join(h.userData, 'channels-cache.json'), JSON.stringify({
+    version: 1,
+    entries: {
+      [INSTANCE_A]: { instanceId: INSTANCE_A, channelId: 'deepseek', ...walletRow('4820') }
+    }
+  }))
+  const configBefore = await readFile(join(h.userData, 'channels-config.json'))
+  const credentialBefore = await readFile(join(h.userData, 'channels', INSTANCE_A, 'credentials.enc'))
+
+  await h.start()
+  await flush()
+
+  const report = h.service.getReport()
+  expect(report.states.map((state) => state.instanceId)).toEqual(['env:deepseek', INSTANCE_A, INSTANCE_B])
+  expect(report.states[0]).toMatchObject({ source: 'env', enabled: false, pinToTray: true })
+  expect(report.states[1]?.metric).toMatchObject({ kind: 'wallet_balance' })
+  expect(report.states[2]?.metric).toBeNull()
+  expect(report.hiddenChannels).toEqual(['aliyun-coupons'])
+  // The upgrade is read-only for v0.8.0 data: no config rewrite, no re-encryption.
+  expect(await readFile(join(h.userData, 'channels-config.json'))).toEqual(configBefore)
+  expect(await readFile(join(h.userData, 'channels', INSTANCE_A, 'credentials.enc'))).toEqual(credentialBefore)
+  h.service.stop()
+
+  // Next launch after the user uninstalled `deepseek`: the registry only lists Aliyun.
+  const next = await createHarness(
+    { userData: h.userData, readEnv: () => undefined },
+    createRegistryStub({ definitions: [aliyunDefinition], installed: installedRecords([aliyunDefinition]) })
+  )
+  await next.start()
+  await flush()
+
+  const afterRestart = next.service.getReport()
+  expect(afterRestart.definitions.map((definition) => definition.id)).toEqual(['aliyun-coupons'])
+  // Accounts of a channel the registry no longer installs stay, paused and explained.
+  expect(afterRestart.states.map((state) => state.instanceId)).toEqual([INSTANCE_A, INSTANCE_B])
+  expect(afterRestart.states[0]).toMatchObject({
+    channelId: 'deepseek',
+    issue: { code: 'channel_unavailable' }
+  })
+  expect(await readFile(join(h.userData, 'channels-config.json'))).toEqual(configBefore)
+  expect(await readFile(join(h.userData, 'channels', INSTANCE_A, 'credentials.enc'))).toEqual(credentialBefore)
+  expect(next.fetch.calls).toHaveLength(0)
+})
+
+test('a revoked rule keeps ciphertext and cache while another account is edited', async () => {
+  const h = await createHarness()
+  await writeChannelsConfig(h.userData, {
+    version: 1,
+    instances: [
+      { id: INSTANCE_A, channelId: 'deepseek', displayName: '主账号', enabled: false, pinToTray: false },
+      { id: INSTANCE_B, channelId: 'aliyun-coupons', displayName: '代金券', enabled: false, pinToTray: false }
+    ],
+    hiddenChannels: []
+  })
+  await seedCredentials(h.userData, INSTANCE_A, { apiKey: 'sk-a' })
+  await seedCredentials(h.userData, INSTANCE_B, { accessKeyId: 'LTAI', accessKeySecret: 'secret' })
+  await writeFile(join(h.userData, 'channels-cache.json'), JSON.stringify({
+    version: 1,
+    entries: {
+      [INSTANCE_A]: { instanceId: INSTANCE_A, channelId: 'deepseek', ...walletRow('4820') },
+      [INSTANCE_B]: {
+        instanceId: INSTANCE_B,
+        channelId: 'aliyun-coupons',
+        lastSuccessAt: new Date(T0 - 60_000).toISOString(),
+        metric: { kind: 'expiring_vouchers', currency: 'CNY', totalBalanceCents: '0', totalNominalCents: '0', items: [] }
+      }
+    }
+  }))
+  const credentialBefore = await readFile(join(h.userData, 'channels', INSTANCE_A, 'credentials.enc'))
+
+  await h.start()
+  expect(h.service.getReport().states[0]?.metric).toMatchObject({ kind: 'wallet_balance' })
+
+  // The signed index revokes DeepSeek: its definition disappears from the runnable set.
+  const revokedRecord: InstalledChannelRecord = {
+    id: 'deepseek',
+    name: 'DeepSeek',
+    version: '1.0.0',
+    source: 'registry',
+    sha256: null,
+    grantFingerprint: null,
+    status: 'revoked'
+  }
+  h.registry.setDefinitions([aliyunDefinition])
+  h.registry.setInstalled([...installedRecords([aliyunDefinition]), revokedRecord])
+  await flush()
+
+  const revoked = h.service.getReport().states.find((state) => state.instanceId === INSTANCE_A)
+  expect(revoked).toMatchObject({
+    issue: { code: 'channel_revoked' },
+    // A revoked reading is withdrawn from the report, while the cache row stays on disk.
+    metric: null,
+    lastSuccessAt: null,
+    stale: false
+  })
+  // The code the service emits must be a real member of the shared enum, parseable as-is.
+  expect(channelErrorCodeSchema.parse(revoked?.issue?.code)).toBe('channel_revoked')
+  expect(channelInstanceStateSchema.parse(revoked)).toMatchObject({ issue: { code: 'channel_revoked' } })
+
+  // Editing the healthy Aliyun account must not touch the preserved DeepSeek material.
+  await h.service.updateInstance({ instanceId: INSTANCE_B, displayName: '中国站账号' })
+  const written = await readChannelsConfig(h.userData)
+  expect(written.instances.map((item) => item.id)).toEqual([INSTANCE_A, INSTANCE_B])
+  expect(written.instances[0]).toMatchObject({ displayName: '主账号' })
+  expect(written.instances[1]).toMatchObject({ displayName: '中国站账号' })
+  expect(await readFile(join(h.userData, 'channels', INSTANCE_A, 'credentials.enc'))).toEqual(credentialBefore)
+  await flush()
+  // The file keeps the reading; only the report stops showing it.
+  expect((await readCache(h.userData)).entries[INSTANCE_A]?.metric).toMatchObject({ kind: 'wallet_balance' })
+  expect(h.fetch.calls).toHaveLength(0)
+  h.service.stop()
+
+  // Restarting under the same revocation must not revive the cached reading either.
+  const next = await createHarness(
+    { userData: h.userData },
+    createRegistryStub({
+      definitions: [aliyunDefinition],
+      installed: [...installedRecords([aliyunDefinition]), revokedRecord]
+    })
+  )
+  await next.start()
+  await flush()
+
+  expect(next.service.getReport().states.find((state) => state.instanceId === INSTANCE_A)).toMatchObject({
+    issue: { code: 'channel_revoked' },
+    metric: null
+  })
+  expect((await readCache(h.userData)).entries[INSTANCE_A]?.metric).toMatchObject({ kind: 'wallet_balance' })
+  expect(next.fetch.calls).toHaveLength(0)
+})
+
+test('a save validation cancelled by a rule swap never creates the account', async () => {
+  const h = await createHarness()
+  await h.start()
+
+  const late = deferred<Response>()
+  h.fetch.queue.push(async () => await late.promise)
+  const saving = h.service.saveInstance({
+    channelId: 'deepseek',
+    displayName: '规则热更中的账号',
+    credentials: { apiKey: 'sk-race' }
+  })
+  // Attach the rejection assertion before the request can settle.
+  const rejected = expect(saving).rejects.toMatchObject({ code: 'registry_entry_changed' })
+  await flush()
+  expect(h.fetch.calls).toHaveLength(1)
+
+  // The signed rule is replaced while the connectivity check is still running.
+  h.registry.setDefinitions([{ ...deepseekDefinition, version: '1.1.0' }, aliyunDefinition])
+  await flush()
+
+  // The old check answers late with a healthy balance: it must not create anything.
+  late.resolve(deepseekBalance('10.00'))
+  await rejected
+
+  expect(await readdir(join(h.userData, 'channels'))).toEqual([])
+  await expect(readFile(join(h.userData, 'channels-config.json'), 'utf8'))
+    .rejects.toMatchObject({ code: 'ENOENT' })
+  expect(h.service.getReport().states).toEqual([])
+})
+
+test('a save validation cancelled by a rule swap never rewrites an edited account', async () => {
+  const h = await createHarness()
+  await seedInstance(h.userData, INSTANCE_A, 'deepseek', { apiKey: 'sk-old' })
+  await h.start()
+  const credentialFile = join(h.userData, 'channels', INSTANCE_A, 'credentials.enc')
+  const credentialBefore = await readFile(credentialFile)
+
+  const late = deferred<Response>()
+  h.fetch.queue.push(async () => await late.promise)
+  const saving = h.service.saveInstance({
+    instanceId: INSTANCE_A,
+    channelId: 'deepseek',
+    displayName: '改名后的账号',
+    credentials: { apiKey: 'sk-new' }
+  })
+  const rejected = expect(saving).rejects.toMatchObject({ code: 'registry_entry_changed' })
+  await flush()
+  expect(h.fetch.calls).toHaveLength(1)
+
+  h.registry.setDefinitions([{ ...deepseekDefinition, version: '1.1.0' }, aliyunDefinition])
+  await flush()
+
+  late.resolve(deepseekBalance('10.00'))
+  await rejected
+
+  // Neither the ciphertext nor the display name may reflect the cancelled save.
+  expect(await readFile(credentialFile)).toEqual(credentialBefore)
+  expect((await readChannelsConfig(h.userData)).instances[0]).toMatchObject({ displayName: '主账号' })
+  expect(h.service.getReport().states[0]?.displayName).toBe('主账号')
+})
+
+test('revoking a rule aborts an in-flight save validation instead of letting it finish', async () => {
+  const fetchState = createSignalFetchHarness()
+  const h = await createHarness({ fetch: fetchState.fetch })
+  await h.start()
+
+  const saving = h.service.saveInstance({
+    channelId: 'deepseek',
+    displayName: '撤销中的账号',
+    credentials: { apiKey: 'sk-revoked' }
+  })
+  const rejected = expect(saving).rejects.toMatchObject({ code: 'registry_entry_changed' })
+  await flush()
+  expect(fetchState.calls).toBe(1)
+
+  h.registry.setDefinitions([aliyunDefinition])
+  await flush()
+
+  await rejected
+  expect(await readdir(join(h.userData, 'channels'))).toEqual([])
+  await expect(readFile(join(h.userData, 'channels-config.json'), 'utf8'))
+    .rejects.toMatchObject({ code: 'ENOENT' })
+})
+
+test('a hot rule swap fences the in-flight request so its late answer never overwrites the new reading', async () => {
+  const h = await createHarness()
+  await seedInstance(h.userData, INSTANCE_A, 'deepseek', { apiKey: 'sk-old' }, { enabled: true })
+  await h.start()
+  await flush()
+  expect(h.service.getReport().states[0]?.metric).toMatchObject({
+    kind: 'wallet_balance',
+    balances: [{ currency: 'CNY', totalCents: '4820' }]
+  })
+
+  // The second attempt starts under revision 1 and never answers on its own.
+  const late = deferred<Response>()
+  h.fetch.queue.push(async () => await late.promise)
+  const firstRefresh = h.service.refresh({ instanceId: INSTANCE_A })
+  await flush()
+  expect(h.fetch.calls).toHaveLength(2)
+
+  // A new signed rule replaces the definition while that request is in flight.
+  h.registry.setDefinitions([{ ...deepseekDefinition, version: '1.1.0' }, aliyunDefinition])
+  await flush()
+
+  // The next attempt (revision 2) answers with a fresh balance.
+  h.fetch.queue.push(async () => deepseekBalance('12.00'))
+  const secondRefresh = h.service.refresh({ instanceId: INSTANCE_A })
+  await flush()
+  expect(h.fetch.calls).toHaveLength(3)
+  await secondRefresh
+  expect(h.service.getReport().states[0]?.metric).toMatchObject({
+    kind: 'wallet_balance',
+    balances: [{ currency: 'CNY', totalCents: '1200' }]
+  })
+
+  // The revision-1 answer arrives last and must be dropped from memory and cache.
+  late.resolve(deepseekBalance('99.00'))
+  await firstRefresh
+  await flush()
+
+  expect(h.service.getReport().states[0]?.metric).toMatchObject({
+    kind: 'wallet_balance',
+    balances: [{ currency: 'CNY', totalCents: '1200' }]
+  })
+  expect((await readCache(h.userData)).entries[INSTANCE_A]?.metric).toMatchObject({
+    balances: [{ currency: 'CNY', totalCents: '1200' }]
+  })
+  expect(h.updates.some((report) =>
+    report.states[0]?.metric?.kind === 'wallet_balance' &&
+    report.states[0].metric.balances[0]?.totalCents === '9900')).toBe(false)
+})
+
+test('uninstall is refused while an account or env instance exists and runs once under a race', async () => {
+  const env: Record<string, string | undefined> = {}
+  const h = await createHarness({ readEnv: (name) => env[name] })
+  await writeChannelsConfig(h.userData, {
+    version: 1,
+    instances: [{ id: INSTANCE_A, channelId: 'deepseek', displayName: '主账号', enabled: false, pinToTray: false }],
+    hiddenChannels: [],
+    envOverrides: { deepseek: { enabled: false, pinToTray: false } }
+  })
+  await seedCredentials(h.userData, INSTANCE_A, { apiKey: 'sk-a' })
+  h.registry.handlers.uninstall = (channelId) => {
+    h.registry.setDefinitions(bundled.filter((definition) => definition.id !== channelId))
+  }
+
+  await h.start()
+  await flush()
+
+  await expect(h.service.uninstallChannel({ channelId: 'deepseek' }))
+    .rejects.toMatchObject({ code: 'has_manual_instances' })
+  expect(h.registry.calls.uninstall).toEqual([])
+
+  // An env-discovered account blocks the uninstall on its own as well.
+  env.DEEPSEEK_API_KEY = 'sk-env-guard'
+  await h.service.refresh()
+  expect(h.service.getReport().states).toHaveLength(2)
+  await expect(h.service.uninstallChannel({ channelId: 'deepseek' }))
+    .rejects.toMatchObject({ code: 'has_env_instance' })
+  expect(h.registry.calls.uninstall).toEqual([])
+
+  await h.service.removeInstance(INSTANCE_A)
+  delete env.DEEPSEEK_API_KEY
+  await h.service.refresh({ instanceId: 'env:deepseek' })
+  expect(h.service.getReport().states).toEqual([])
+
+  const results = await Promise.all([
+    h.service.uninstallChannel({ channelId: 'deepseek' }),
+    h.service.uninstallChannel({ channelId: 'deepseek' })
+  ])
+  expect(h.registry.calls.uninstall).toEqual(['deepseek'])
+  expect(results[0]?.definitions.map((definition) => definition.id)).toEqual(['aliyun-coupons'])
+  expect(results[1]?.definitions.map((definition) => definition.id)).toEqual(['aliyun-coupons'])
+})
+
+/* -------------------------------------- local ledger ------------------------------------- */
+
+const LOCAL_SUMMARY_STARTED_AT = new Date(T0 - 86_400_000).toISOString()
+
+function ledgerTotals(overrides: Partial<UsageTokenTotals>): UsageTokenTotals {
+  return {
+    uncachedInputTokens: 0,
+    cachedInputTokens: 0,
+    cacheCreationTokens: 0,
+    outputTokens: 0,
+    reasoningTokens: 0,
+    ...overrides
+  }
+}
+
+function ledgerSummary(
+  models: Array<{ model: string; totals: Partial<UsageTokenTotals> }>,
+  status: UsageSourceStatus = 'ok'
+): UsageSummary {
+  const buckets: UsageBucket[] = models.map((entry) => ({
+    day: '2026-05-27',
+    provider: 'opencode',
+    model: entry.model,
+    totals: ledgerTotals(entry.totals),
+    costUsd: 0,
+    cacheSavingsUsd: 0,
+    costSource: 'unpriced',
+    records: 1,
+    unpricedRecords: 0,
+    sessions: 1
+  }))
+  return {
+    readAt: new Date(T0).toISOString(),
+    timeZone: 'UTC',
+    sinceDay: '2026-05-26',
+    untilDay: '2026-05-27',
+    buckets,
+    sources: [{
+      provider: 'opencode',
+      status,
+      scannedFiles: 1,
+      skippedFiles: 0,
+      distinctSessions: 1
+    }],
+    pricing: { status: 'fresh', source: 'test', fetchedAt: null, knownModels: 0 },
+    scanDurationMs: 1,
+    modelPrices: {}
+  }
+}
+
+/** ¥100 initial minus ¥6.40 spent at the v1 price table. */
+function localDefinition(version: string, multiplier: number): LocalUsageLedgerDefinition {
+  return {
+    schemaVersion: 1,
+    kind: 'local_usage_ledger',
+    id: LOCAL_ID,
+    version,
+    name: 'OpenCSG 估算',
+    color: '#22C55E',
+    iconKey: 'generic',
+    refreshIntervalSec: 900,
+    currency: 'CNY',
+    ledger: {
+      sourceProvider: 'opencode',
+      modelPrefix: 'opencsg/',
+      rates: {
+        'deepseek-v3': {
+          inputPerMillion: (2 * multiplier).toFixed(4),
+          outputPerMillion: (8 * multiplier).toFixed(4)
+        }
+      }
+    }
+  }
+}
+
+function ledgerUsageSummary(): UsageSummary {
+  return ledgerSummary([
+    { model: 'opencsg/deepseek-v3', totals: { uncachedInputTokens: 1_000_000 } },
+    { model: 'opencsg/deepseek-v3', totals: { cachedInputTokens: 100_000 } },
+    { model: 'opencsg/deepseek-v3', totals: { cacheCreationTokens: 100_000 } },
+    { model: 'opencsg/deepseek-v3', totals: { outputTokens: 500_000 } }
+  ])
+}
+
+test('insufficient ledger usage hides the reading immediately and no restart can revive it', async () => {
+  let summary = ledgerUsageSummary()
+  const h = await createHarness(
+    { readLocalUsageSummary: async () => summary },
+    createRegistryStub({ definitions: [localDefinition('1.0.0', 1)] })
+  )
+  await h.start()
+
+  const saved = await h.service.saveInstance({
+    channelId: LOCAL_ID,
+    displayName: '本机估算',
+    ledgerConfig: { startedAt: LOCAL_SUMMARY_STARTED_AT, initialBalanceCents: '10000' }
+  })
+  expect(saved.states).toHaveLength(1)
+  const instanceId = saved.states[0]!.instanceId
+  expect(saved.states[0]).toMatchObject({
+    channelId: LOCAL_ID,
+    ledgerConfig: { startedAt: LOCAL_SUMMARY_STARTED_AT, initialBalanceCents: '10000' },
+    issue: null,
+    metric: { kind: 'wallet_balance', estimated: true, balances: [{ currency: 'CNY', totalCents: '9360' }] }
+  })
+  await flush()
+  expect((await readCache(h.userData)).entries[instanceId]?.metric).toMatchObject({ estimated: true })
+
+  // One model inside the window has no price: the estimate is no longer provable.
+  summary = ledgerSummary([
+    { model: 'opencsg/deepseek-v3', totals: { uncachedInputTokens: 1_000_000 } },
+    { model: 'opencsg/unpriced-model', totals: { outputTokens: 10 } }
+  ])
+  const insufficient = await h.service.refresh({ instanceId })
+  expect(insufficient.states[0]).toMatchObject({
+    metric: null,
+    lastSuccessAt: null,
+    issue: { code: 'insufficient_usage' }
+  })
+  // The issue is parsed against the real shared schema, not asserted as an opaque string.
+  expect(channelErrorCodeSchema.parse(insufficient.states[0]?.issue?.code)).toBe('insufficient_usage')
+  expect(channelInstanceStateSchema.parse(insufficient.states[0])).toMatchObject({
+    issue: { code: 'insufficient_usage' },
+    metric: null
+  })
+  await flush()
+  expect((await readCache(h.userData)).entries[instanceId]).toBeUndefined()
+  h.service.stop()
+
+  // Restart: the deleted reading must not come back from disk, even before the rescan.
+  const next = await createHarness(
+    { userData: h.userData, readLocalUsageSummary: async () => summary },
+    createRegistryStub({ definitions: [localDefinition('1.0.0', 1)] })
+  )
+  await next.start()
+  expect(next.service.getReport().states[0]?.metric).toBeNull()
+  await flush()
+  expect(next.service.getReport().states[0]).toMatchObject({
+    metric: null,
+    issue: { code: 'insufficient_usage' }
+  })
+  expect((await readCache(h.userData)).entries[instanceId]).toBeUndefined()
+})
+
+test('a local rule upgrade keeps the account, recomputes under the new price table and rejects a second instance', async () => {
+  const h = await createHarness(
+    {
+      readLocalUsageSummary: async () => ledgerUsageSummary(),
+      selectLocalChannelFile: async () => 'C:\\fixture\\local-opencsg.json'
+    },
+    createRegistryStub({
+      definitions: [localDefinition('1.0.0', 1)]
+    })
+  )
+  await h.start()
+
+  const saved = await h.service.saveInstance({
+    channelId: LOCAL_ID,
+    displayName: '本机估算',
+    ledgerConfig: { startedAt: LOCAL_SUMMARY_STARTED_AT, initialBalanceCents: '10000' }
+  })
+  const instanceId = saved.states[0]!.instanceId
+  expect(saved.states[0]?.metric).toMatchObject({
+    balances: [{ currency: 'CNY', totalCents: '9360' }]
+  })
+
+  // SPEC 026 §3.3.2 — one estimate per local channel.
+  await expect(h.service.saveInstance({
+    channelId: LOCAL_ID,
+    displayName: '第二个估算',
+    ledgerConfig: { startedAt: LOCAL_SUMMARY_STARTED_AT, initialBalanceCents: '5000' }
+  })).rejects.toMatchObject({ code: 'invalid_input' })
+  expect((await readChannelsConfig(h.userData)).instances).toHaveLength(1)
+
+  // A re-imported rule (same id, higher semver) replaces the price table.
+  h.registry.handlers.preview = async () => ({
+    token: 'local-token',
+    sha256: 'a'.repeat(64),
+    definition: localDefinition('1.1.0', 2),
+    mode: 'upgrade',
+    previousVersion: '1.0.0'
+  })
+  h.registry.handlers.confirm = () => {
+    h.registry.setDefinitions([localDefinition('1.1.0', 2)])
+  }
+  const preview = await h.service.previewLocalChannelImport()
+  expect(preview).toMatchObject({ token: 'local-token', mode: 'upgrade', previousVersion: '1.0.0' })
+
+  const upgraded = await h.service.confirmLocalChannelImport({ token: preview!.token })
+  expect(h.registry.calls.confirm).toEqual(['local-token'])
+  expect(upgraded.states).toHaveLength(1)
+  expect(upgraded.states[0]).toMatchObject({
+    instanceId,
+    displayName: '本机估算',
+    ledgerConfig: { startedAt: LOCAL_SUMMARY_STARTED_AT, initialBalanceCents: '10000' },
+    metric: { kind: 'wallet_balance', estimated: true, balances: [{ currency: 'CNY', totalCents: '8720' }] }
+  })
+  expect((await readChannelsConfig(h.userData)).instances[0]).toMatchObject({
+    id: instanceId,
+    ledgerConfig: { startedAt: LOCAL_SUMMARY_STARTED_AT, initialBalanceCents: '10000' }
+  })
+  await flush()
+  expect((await readCache(h.userData)).entries[instanceId]?.metric).toMatchObject({
+    balances: [{ currency: 'CNY', totalCents: '8720' }]
+  })
+})
+
+test('recalibrating a local instance invalidates the reading and recomputes the window', async () => {
+  const h = await createHarness(
+    { readLocalUsageSummary: async () => ledgerUsageSummary() },
+    createRegistryStub({ definitions: [localDefinition('1.0.0', 1)] })
+  )
+  await h.start()
+
+  const saved = await h.service.saveInstance({
+    channelId: LOCAL_ID,
+    displayName: '本机估算',
+    ledgerConfig: { startedAt: LOCAL_SUMMARY_STARTED_AT, initialBalanceCents: '10000' }
+  })
+  const instanceId = saved.states[0]!.instanceId
+
+  const recalibrated = await h.service.saveInstance({
+    instanceId,
+    channelId: LOCAL_ID,
+    displayName: '本机估算',
+    ledgerConfig: { startedAt: LOCAL_SUMMARY_STARTED_AT, initialBalanceCents: '20000' }
+  })
+  expect(recalibrated.states[0]).toMatchObject({
+    ledgerConfig: { initialBalanceCents: '20000' },
+    metric: { balances: [{ currency: 'CNY', totalCents: '19360' }] }
+  })
+  await flush()
+  expect((await readCache(h.userData)).entries[instanceId]?.metric).toMatchObject({
+    balances: [{ currency: 'CNY', totalCents: '19360' }]
+  })
+})
+
+test('local import preview is null without a picker and surfaces the registry rejection code', async () => {
+  const withoutPicker = await createHarness(
+    {},
+    createRegistryStub({ definitions: [localDefinition('1.0.0', 1)] })
+  )
+  await withoutPicker.start()
+
+  await expect(withoutPicker.service.previewLocalChannelImport()).resolves.toBeNull()
+
+  const withPicker = await createHarness(
+    { selectLocalChannelFile: async () => 'C:\\fixture\\local-opencsg.json' },
+    createRegistryStub({ definitions: [localDefinition('1.0.0', 1)] })
+  )
+  await withPicker.start()
+  withPicker.registry.handlers.preview = () => { throw registryFailure('local_import_invalid') }
+  await expect(withPicker.service.previewLocalChannelImport())
+    .rejects.toMatchObject({ code: 'local_import_invalid' })
+  expect(withPicker.registry.calls.preview).toEqual(['C:\\fixture\\local-opencsg.json'])
+
+  withPicker.registry.handlers.confirm = () => { throw registryFailure('local_import_token_invalid') }
+  await expect(withPicker.service.confirmLocalChannelImport({ token: 'missing' }))
+    .rejects.toMatchObject({ code: 'local_import_token_invalid' })
 })

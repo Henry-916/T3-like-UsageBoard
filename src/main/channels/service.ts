@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type {
+  AnyChannelDefinition,
+  ChannelCatalogEntry,
   ChannelDefinition,
   ChannelEnvOverride,
   ChannelErrorCode,
@@ -7,15 +9,29 @@ import type {
   ChannelInstanceSource,
   ChannelInstanceState,
   ChannelIssue,
+  ChannelRegistryGrant,
   ChannelsReport,
+  ConfirmLocalChannelImportInput,
+  InstallChannelInput,
+  InstalledChannelRecord,
+  LocalChannelImportPreview,
+  LocalLedgerInstanceConfig,
+  LocalUsageLedgerDefinition,
   QuotaMetric,
   RefreshChannelsInput,
+  RegistryStatus,
   SaveChannelInput,
+  UninstallChannelInput,
   UpdateChannelInput
 } from '../../shared/channelTypes'
-import { builtinDefinitions } from './builtinDefinitions'
+import {
+  isLocalUsageLedgerDefinition,
+  localLedgerInstanceConfigSchema
+} from '../../shared/channelTypes'
+import type { UsageSummary } from '../../shared/types'
+import { calculateLocalLedger } from './localLedger'
 import { createChannelsCacheStore } from './cache'
-import type { ChannelsCacheStore } from './cache'
+import type { CachedChannelReading, ChannelsCacheStore } from './cache'
 import { createChannelsConfigStore } from './configStore'
 import type { ChannelsConfigStore } from './configStore'
 import { ChannelCredentialError, createChannelCredentialsStore } from './credentials'
@@ -23,6 +39,7 @@ import type { ChannelCredentialsStore } from './credentials'
 import { runChannelRequest } from './engine'
 import { readHostEnvVar } from './env'
 import { envInstanceIdFor, getHostEnvCredentialPolicy, isEnvInstanceId } from './policy'
+import { createChannelRegistry } from './registry/client'
 
 const GLOBAL_CONCURRENCY = 4
 const CHANNEL_CONCURRENCY = 2
@@ -32,7 +49,32 @@ const BACKOFF_STEPS_MS = [60_000, 120_000, 240_000, 480_000] as const
 const VOUCHER_TIMER_CAP_MS = 24 * 60 * 60 * 1000
 const PERMANENT_FAILURES = new Set<ChannelErrorCode>(['auth_failed', 'permission_denied', 'decrypt_failed'])
 
+/** SPEC 026 §3.4.4 — a successful check is good for a day; failures back off 15m / 1h / 6h. */
+const REGISTRY_REFRESH_MS = 24 * 60 * 60 * 1000
+const REGISTRY_START_DELAY_MS = 60_000
+const REGISTRY_JITTER_MS = 30_000
+const REGISTRY_BACKOFF_MS = [15 * 60_000, 60 * 60_000, 6 * 60 * 60_000] as const
+
+/**
+ * SPEC 026 §3.3.3 — the safe local-ledger "not enough data" issue. It is a member of the shared
+ * error enum (`channelErrorCodeSchema`), so the report never carries a code the renderer cannot
+ * narrow on.
+ */
+const INSUFFICIENT_USAGE: ChannelErrorCode = 'insufficient_usage'
+
+const EMPTY_REGISTRY_STATUS: RegistryStatus = {
+  lastCheckedAt: null,
+  lastSuccessAt: null,
+  status: 'idle',
+  updatedCount: 0,
+  lastError: null,
+  failureCount: 0
+}
+
 type ChannelOutcome = { ok: true; metric: QuotaMetric } | { ok: false; issue: ChannelIssue }
+
+type ChannelRegistry = ReturnType<typeof createChannelRegistry>
+type ChannelRegistrySnapshot = ReturnType<ChannelRegistry['snapshot']>
 
 export type ChannelsServiceErrorCode =
   | ChannelErrorCode
@@ -40,6 +82,14 @@ export type ChannelsServiceErrorCode =
   | 'not_found'
   | 'channel_id_immutable'
   | 'config_write_failed'
+  | 'has_manual_instances'
+  | 'has_env_instance'
+  /**
+   * The registry stack's own safe codes pass through unchanged (`registry_entry_changed`,
+   * `registry_entry_revoked`, `local_import_*`, …). They are documented in
+   * `src/main/channels/registry/` and always travel as the bare code, never a message.
+   */
+  | (string & {})
 
 /** Safe failure for callers/IPC: the message is the code and nothing else. */
 export class ChannelsServiceError extends Error {
@@ -59,8 +109,17 @@ export interface ChannelsServiceDeps {
   encrypt: (plain: string) => Promise<Buffer>
   decrypt: (bytes: Buffer) => Promise<string>
   onUpdated: (report: ChannelsReport) => void
-  /** Defaults to the bundled definitions; tests may inject narrative fixtures. */
-  definitions?: readonly ChannelDefinition[]
+  /** Host app version, used for the registry's `minAppVersion` compatibility check. */
+  appVersion?: string
+  /** Only an unpackaged dev/test build may accept a loopback registry URL. */
+  allowDevRegistry?: boolean
+  /**
+   * SPEC 026 §3.3.3 — the host's own OpenCode reader. It must force a real refresh and share an
+   * in-flight scan, and it must reject on a scan failure instead of reviving an old snapshot.
+   */
+  readLocalUsageSummary?: (startedAt: string, nowIso: string) => Promise<UsageSummary>
+  /** SPEC 026 §3.3.4 — the main-process single-file picker; the renderer never sees a path. */
+  selectLocalChannelFile?: () => Promise<string | null>
   now?: () => number
   /** `Math.random` in production; 0.5 disables the ±15% jitter in tests. */
   random?: () => number
@@ -70,6 +129,11 @@ export interface ChannelsServiceDeps {
   readConfig?: (file: string) => Promise<string>
   /** Host-whitelisted environment variable reader; defaults to `readHostEnvVar`. */
   readEnv?: (name: string) => string | undefined | Promise<string | undefined>
+  /**
+   * Test seam: build the registry client with the service's invalidation callback.
+   * Production always builds the real signed-registry client.
+   */
+  registryFactory?: (onChange: () => void) => ChannelRegistry
 }
 
 export interface ChannelsService {
@@ -81,6 +145,12 @@ export interface ChannelsService {
   updateInstance: (input: UpdateChannelInput) => Promise<ChannelsReport>
   removeInstance: (instanceId: string) => Promise<ChannelsReport>
   saveHidden: (ids: string[]) => Promise<ChannelsReport>
+  /** SPEC 026 §3.5 — manual registry check; shares the in-flight check with the auto timer. */
+  checkChannelRegistryUpdates: () => Promise<ChannelsReport>
+  installChannel: (input: InstallChannelInput) => Promise<ChannelsReport>
+  uninstallChannel: (input: UninstallChannelInput) => Promise<ChannelsReport>
+  previewLocalChannelImport: () => Promise<LocalChannelImportPreview | null>
+  confirmLocalChannelImport: (input: ConfirmLocalChannelImportInput) => Promise<ChannelsReport>
 }
 
 interface InstanceRuntime {
@@ -116,12 +186,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function normalizedHiddenChannels(ids: readonly string[], installed: ReadonlySet<string>): string[] {
+function normalizedHiddenChannels(ids: readonly string[], known: ReadonlySet<string>): string[] {
   const next: string[] = []
   for (const id of ids) {
     if (typeof id !== 'string') continue
     const value = id.trim()
-    if (!value || !installed.has(value) || next.includes(value)) continue
+    if (!value || !known.has(value) || next.includes(value)) continue
     next.push(value)
   }
   return next
@@ -135,6 +205,30 @@ function readCredentialInput(value: unknown): Record<string, string> {
     credentials[key] = raw
   }
   return credentials
+}
+
+function readLedgerConfigInput(value: Record<string, unknown>): LocalLedgerInstanceConfig | undefined {
+  const raw = value.ledgerConfig
+  if (raw === undefined) return undefined
+  const parsed = localLedgerInstanceConfigSchema.safeParse(raw)
+  if (!parsed.success) throw new ChannelsServiceError('invalid_input')
+  return parsed.data
+}
+
+function sameLedgerConfig(
+  left: LocalLedgerInstanceConfig | undefined,
+  right: LocalLedgerInstanceConfig | undefined
+): boolean {
+  if (left === undefined || right === undefined) return left === right
+  return left.startedAt === right.startedAt && left.initialBalanceCents === right.initialBalanceCents
+}
+
+/**
+ * Definition identity for hot swap detection: the whole rule body, so a version bump, an interval
+ * change or a new price table all count as a new revision.
+ */
+function definitionSignature(definition: AnyChannelDefinition): string {
+  return JSON.stringify(definition)
 }
 
 /**
@@ -176,9 +270,7 @@ function fingerprintCredentials(channelId: string, credentials: Record<string, s
 }
 
 class ChannelsServiceImpl implements ChannelsService {
-  readonly #definitions: ChannelDefinition[]
-  readonly #installedChannelIds: string[]
-  readonly #byChannelId: Map<string, ChannelDefinition>
+  readonly #registry: ChannelRegistry
   readonly #configStore: ChannelsConfigStore
   readonly #credentials: ChannelCredentialsStore
   readonly #cache: ChannelsCacheStore
@@ -189,7 +281,26 @@ class ChannelsServiceImpl implements ChannelsService {
   readonly #now: () => number
   readonly #random: () => number
   readonly #readEnv: (name: string) => string | undefined | Promise<string | undefined>
-  readonly #validationControllers = new Set<AbortController>()
+  readonly #validationControllers = new Set<{ channelId: string; controller: AbortController }>()
+  /**
+   * SPEC 026 §3.4.4 — monotonic per-channel rule generation. Every save-in-progress
+   * captures it and refuses to write once it moved, so a late connectivity-check
+   * answer can never create an account against a rule that was swapped or revoked.
+   */
+  readonly #definitionGenerations = new Map<string, number>()
+  /** SPEC 026 §3.5 — channels mid-uninstall: a racing save must not attach to a gone rule. */
+  readonly #pendingUninstall = new Set<string>()
+  /** One in-flight uninstall per channel, so a double click is not two removals. */
+  readonly #uninstallPromises = new Map<string, Promise<ChannelsReport>>()
+
+  #definitions: AnyChannelDefinition[] = []
+  #byChannelId = new Map<string, AnyChannelDefinition>()
+  #signatures = new Map<string, string>()
+  #catalog: ChannelCatalogEntry[] = []
+  #installedRecords: InstalledChannelRecord[] = []
+  #registryStatus: RegistryStatus = { ...EMPTY_REGISTRY_STATUS }
+  #grants: Record<string, ChannelRegistryGrant> = {}
+  #installedChannelIds: string[] = []
   #hiddenChannels: string[] = []
   #envOverrides: Record<string, ChannelEnvOverride> = {}
   #checkedAt: string
@@ -200,19 +311,28 @@ class ChannelsServiceImpl implements ChannelsService {
   #slotWaiters: SlotWaiter[] = []
   #voucherTimer: ReturnType<typeof setTimeout> | null = null
   #cachePersist: Promise<void> = Promise.resolve()
+  #registryCheckTimer: ReturnType<typeof setTimeout> | null = null
+  #registryCheckPromise: Promise<void> | null = null
+  #registryLock: Promise<unknown> = Promise.resolve()
+  #applyPromise: Promise<void> | null = null
+  #applyRequested = false
 
   constructor(deps: ChannelsServiceDeps) {
     this.#deps = deps
-    this.#definitions = [...(deps.definitions ?? builtinDefinitions)]
-    this.#installedChannelIds = this.#definitions.map((definition) => definition.id)
-    this.#byChannelId = new Map(this.#definitions.map((definition) => [definition.id, definition]))
     this.#now = deps.now ?? (() => Date.now())
     this.#random = deps.random ?? (() => Math.random())
     this.#readEnv = deps.readEnv ?? readHostEnvVar
     this.#checkedAt = this.#isoNow()
+    this.#registry = deps.registryFactory?.(() => this.#scheduleRegistryApply()) ?? createChannelRegistry({
+      userData: deps.userData,
+      fetch: deps.fetch,
+      appVersion: deps.appVersion ?? '0.8.1',
+      now: this.#now,
+      allowDevRegistry: deps.allowDevRegistry,
+      onChange: () => this.#scheduleRegistryApply()
+    })
     this.#configStore = createChannelsConfigStore({
       userData: deps.userData,
-      knownChannelIds: this.#installedChannelIds,
       writeConfig: deps.writeConfig,
       readConfig: deps.readConfig
     })
@@ -223,7 +343,6 @@ class ChannelsServiceImpl implements ChannelsService {
     })
     this.#cache = createChannelsCacheStore({
       userData: deps.userData,
-      knownChannelIds: this.#installedChannelIds,
       now: this.#now
     })
   }
@@ -237,6 +356,15 @@ class ChannelsServiceImpl implements ChannelsService {
   }
 
   async #startInternal(): Promise<void> {
+    try {
+      // SPEC 026 §3.4.4 — the local snapshot opens instantly; the client owns the
+      // "don't touch the network yet" decision and reports a broken store itself.
+      await this.#registry.start()
+    } catch {
+      // A damaged registry store must never keep the app from starting.
+    }
+    if (this.#stopped) return
+    this.#adoptRegistrySnapshot(this.#registry.snapshot())
     const snapshot = await this.#configStore.load()
     if (this.#stopped) return
     this.#hiddenChannels = [...snapshot.hiddenChannels]
@@ -254,45 +382,47 @@ class ChannelsServiceImpl implements ChannelsService {
     await this.#syncEnvInstances(false)
     if (this.#stopped) return
     for (const config of snapshot.instances) {
-      const reading = cached.get(config.id)
-      this.#states.set(config.id, {
-        config,
-        source: 'manual',
-        credentialFingerprint: null,
-        revision: 1,
-        metric: reading?.metric ?? null,
-        lastSuccessAt: reading?.lastSuccessAt ?? null,
-        lastAttemptAt: null,
-        issue: null,
-        refreshing: false,
-        paused: false,
-        failures: 0,
-        timer: null,
-        abort: null,
-        inflight: null,
-        inflightRevision: null
-      })
+      const issue = this.#byChannelId.has(config.channelId)
+        ? null
+        : this.#unavailableIssue(config.channelId)
+      // SPEC 026 §3.4.4 — a revoked reading is never shown again, not even from disk. The
+      // cache row itself is left untouched, so the account's record survives a re-trust.
+      const reading = issue?.code === 'channel_revoked' ? undefined : cached.get(config.id)
+      const state = this.#createRuntime(config, 'manual', null, reading)
+      if (issue) {
+        // SPEC 026 §3.4.3 — a revoked/missing rule keeps its account, ciphertext and (for a
+        // merely missing rule) its reading; it is only paused and labelled until trusted again.
+        state.issue = issue
+        state.paused = true
+      }
+      this.#states.set(config.id, state)
     }
     this.#started = true
     for (const state of this.#states.values()) {
-      if (state.config.enabled) this.#schedule(state, 0)
+      if (state.config.enabled && !state.paused) this.#schedule(state, 0)
     }
+    this.#scheduleRegistryCheck()
     this.#publish()
   }
 
   stop(): void {
     if (this.#stopped) return
     this.#stopped = true
+    this.#applyRequested = false
     for (const state of this.#states.values()) {
       this.#clearTimer(state)
       this.#abort(state)
     }
-    for (const controller of this.#validationControllers) controller.abort()
+    for (const controller of this.#validationControllers) controller.controller.abort()
     this.#validationControllers.clear()
     this.#failSlotWaiters()
     if (this.#voucherTimer !== null) {
       clearTimeout(this.#voucherTimer)
       this.#voucherTimer = null
+    }
+    if (this.#registryCheckTimer !== null) {
+      clearTimeout(this.#registryCheckTimer)
+      this.#registryCheckTimer = null
     }
   }
 
@@ -310,6 +440,9 @@ class ChannelsServiceImpl implements ChannelsService {
       source: state.source,
       enabled: state.config.enabled,
       pinToTray: state.config.pinToTray,
+      ...(state.config.ledgerConfig === undefined
+        ? {}
+        : { ledgerConfig: { ...state.config.ledgerConfig } }),
       metric: state.metric,
       lastSuccessAt: state.lastSuccessAt,
       lastAttemptAt: state.lastAttemptAt,
@@ -319,12 +452,16 @@ class ChannelsServiceImpl implements ChannelsService {
       issue: state.issue
     }))
     return {
+      // Both definition branches travel here: consumers narrow with `isLocalUsageLedgerDefinition`.
       definitions: [...this.#definitions],
       installedChannelIds: [...this.#installedChannelIds],
       states,
       hiddenChannels: [...this.#hiddenChannels],
       checkedAt: this.#checkedAt,
-      refreshing: states.some((state) => state.refreshing)
+      refreshing: states.some((state) => state.refreshing),
+      catalog: this.#catalog.map((entry) => ({ ...entry })),
+      installed: this.#installedRecords.map((record) => ({ ...record })),
+      registry: { ...this.#registryStatus }
     }
   }
 
@@ -360,11 +497,22 @@ class ChannelsServiceImpl implements ChannelsService {
     if (!definition) throw new ChannelsServiceError('invalid_input')
     const displayName = typeof input.displayName === 'string' ? input.displayName.trim() : ''
     if (!displayName) throw new ChannelsServiceError('invalid_input')
-    const provided = readCredentialInput(input.credentials)
+    const ledgerConfig = readLedgerConfigInput(input)
     const instanceId = typeof input.instanceId === 'string' && input.instanceId.length > 0
       ? input.instanceId
       : null
     if (instanceId !== null && isEnvInstanceId(instanceId)) throw new ChannelsServiceError('invalid_input')
+    if (isLocalUsageLedgerDefinition(definition)) {
+      // A local ledger has no credential and no network validation (SPEC 026 §3.5).
+      if (input.credentials !== undefined && Object.keys(readCredentialInput(input.credentials)).length > 0) {
+        throw new ChannelsServiceError('invalid_input')
+      }
+      if (ledgerConfig === undefined) throw new ChannelsServiceError('invalid_input')
+      if (instanceId !== null) return await this.#editLocalInstance(instanceId, definition, displayName, ledgerConfig)
+      return await this.#addLocalInstance(definition, displayName, ledgerConfig)
+    }
+    if (ledgerConfig !== undefined) throw new ChannelsServiceError('invalid_input')
+    const provided = readCredentialInput(input.credentials)
     if (instanceId !== null) return await this.#editInstance(instanceId, definition, displayName, provided)
     return await this.#addInstance(definition, displayName, provided)
   }
@@ -469,7 +617,7 @@ class ChannelsServiceImpl implements ChannelsService {
   async saveHidden(ids: string[]): Promise<ChannelsReport> {
     await this.#ensureStarted()
     if (!Array.isArray(ids)) throw new ChannelsServiceError('invalid_input')
-    const next = normalizedHiddenChannels(ids, new Set(this.#installedChannelIds))
+    const next = normalizedHiddenChannels(ids, this.#knownChannelIds())
     try {
       await this.#configStore.mutate((draft) => { draft.hiddenChannels = next })
     } catch {
@@ -480,15 +628,377 @@ class ChannelsServiceImpl implements ChannelsService {
     return this.getReport()
   }
 
-  /* --------------------------------------------------------------------------------------- */
+  /* ------------------------------- registry / local import -------------------------------- */
+
+  async checkChannelRegistryUpdates(): Promise<ChannelsReport> {
+    await this.#ensureStarted()
+    await this.#runRegistryCheck()
+    return this.getReport()
+  }
+
+  async installChannel(input: InstallChannelInput): Promise<ChannelsReport> {
+    await this.#ensureStarted()
+    if (!isRecord(input)) throw new ChannelsServiceError('invalid_input')
+    const channelId = typeof input.channelId === 'string' ? input.channelId : ''
+    const expectedSha256 = typeof input.expectedSha256 === 'string' ? input.expectedSha256 : ''
+    const expectedGrantFingerprint = input.expectedGrantFingerprint
+    if (!channelId || !expectedSha256 ||
+        (expectedGrantFingerprint !== null && typeof expectedGrantFingerprint !== 'string')) {
+      throw new ChannelsServiceError('invalid_input')
+    }
+    await this.#withRegistryLock(async () => {
+      try {
+        await this.#registry.install({ channelId, expectedSha256, expectedGrantFingerprint })
+      } catch (error) {
+        throw this.#registryError(error)
+      }
+      await this.#applyRegistrySnapshot().catch(() => undefined)
+    })
+    this.#publish()
+    return this.getReport()
+  }
+
+  async uninstallChannel(input: UninstallChannelInput): Promise<ChannelsReport> {
+    await this.#ensureStarted()
+    if (!isRecord(input)) throw new ChannelsServiceError('invalid_input')
+    const channelId = typeof input.channelId === 'string' ? input.channelId.trim() : ''
+    if (!channelId || isEnvInstanceId(channelId)) throw new ChannelsServiceError('invalid_input')
+    // A double click must uninstall once: the second caller joins the first attempt.
+    const inflight = this.#uninstallPromises.get(channelId)
+    if (inflight) return await inflight
+    const run = this.#uninstallChannelOnce(channelId)
+    this.#uninstallPromises.set(channelId, run)
+    try {
+      return await run
+    } finally {
+      if (this.#uninstallPromises.get(channelId) === run) this.#uninstallPromises.delete(channelId)
+    }
+  }
+
+  async #uninstallChannelOnce(channelId: string): Promise<ChannelsReport> {
+    await this.#withRegistryLock(async () => {
+      // SPEC 026 §3.4.5 — an account (manual or env) would be orphaned by removing the rule.
+      const instances = [...this.#states.values()].filter((state) => state.config.channelId === channelId)
+      if (instances.some((state) => state.source === 'env')) {
+        throw new ChannelsServiceError('has_env_instance')
+      }
+      if (instances.length > 0) throw new ChannelsServiceError('has_manual_instances')
+      if (this.#pendingUninstall.has(channelId)) throw new ChannelsServiceError('invalid_input')
+      this.#pendingUninstall.add(channelId)
+      try {
+        await this.#registry.uninstall(channelId)
+      } catch (error) {
+        throw this.#registryError(error)
+      } finally {
+        this.#pendingUninstall.delete(channelId)
+      }
+      await this.#applyRegistrySnapshot().catch(() => undefined)
+    })
+    this.#publish()
+    return this.getReport()
+  }
+
+  async previewLocalChannelImport(): Promise<LocalChannelImportPreview | null> {
+    await this.#ensureStarted()
+    const select = this.#deps.selectLocalChannelFile
+    if (!select) return null
+    const filePath = await select()
+    if (typeof filePath !== 'string' || filePath.length === 0) return null
+    return await this.#withRegistryLock(async () => {
+      try {
+        return await this.#registry.preview(filePath)
+      } catch (error) {
+        throw this.#registryError(error)
+      }
+    })
+  }
+
+  async confirmLocalChannelImport(input: ConfirmLocalChannelImportInput): Promise<ChannelsReport> {
+    await this.#ensureStarted()
+    if (!isRecord(input)) throw new ChannelsServiceError('invalid_input')
+    const token = typeof input.token === 'string' ? input.token.trim() : ''
+    if (!token) throw new ChannelsServiceError('invalid_input')
+    await this.#withRegistryLock(async () => {
+      try {
+        await this.#registry.confirm(token)
+      } catch (error) {
+        throw this.#registryError(error)
+      }
+      await this.#applyRegistrySnapshot().catch(() => undefined)
+    })
+    this.#publish()
+    return this.getReport()
+  }
+
+  /* -------------------------------------- registry state ---------------------------------- */
+
+  /**
+   * SPEC 026 §3.4.4 — a registry change is applied through a coalescing queue: the client may
+   * fire several times per check, and a slow instance must never delay the revoke/fence step.
+   */
+  #scheduleRegistryApply(): void {
+    if (this.#stopped) return
+    this.#applyRequested = true
+    if (this.#applyPromise) return
+    this.#applyPromise = (async () => {
+      try {
+        while (this.#applyRequested && !this.#stopped) {
+          this.#applyRequested = false
+          try {
+            await this.#applyRegistrySnapshotOnce()
+          } catch {
+            // A broken snapshot apply keeps the last good report alive.
+          }
+        }
+      } finally {
+        this.#applyPromise = null
+        if (this.#applyRequested && !this.#stopped) this.#scheduleRegistryApply()
+      }
+    })()
+  }
+
+  async #applyRegistrySnapshot(): Promise<void> {
+    this.#scheduleRegistryApply()
+    await this.#applyPromise
+  }
+
+  #definitionsFromSnapshot(snapshot: ChannelRegistrySnapshot): Map<string, AnyChannelDefinition> {
+    // `definitions` is `AnyChannelDefinition[]` and already carries both branches (SPEC 026
+    // §3.3), so keying it by id is the whole merge; `localDefinitions` is redundant here.
+    return new Map(snapshot.definitions.map((definition) => [definition.id, definition]))
+  }
+
+  #adoptRegistrySnapshot(snapshot: ChannelRegistrySnapshot, byId?: Map<string, AnyChannelDefinition>): void {
+    this.#definitions = [...(byId ?? this.#definitionsFromSnapshot(snapshot)).values()]
+    this.#byChannelId = new Map(this.#definitions.map((definition) => [definition.id, definition]))
+    this.#signatures = new Map(
+      this.#definitions.map((definition) => [definition.id, definitionSignature(definition)])
+    )
+    this.#installedChannelIds = this.#definitions.map((definition) => definition.id)
+    this.#catalog = [...snapshot.catalog]
+    this.#installedRecords = [...snapshot.installed]
+    this.#registryStatus = { ...snapshot.registry }
+    this.#grants = { ...snapshot.grants }
+  }
+
+  async #applyRegistrySnapshotOnce(): Promise<void> {
+    const snapshot = this.#registry.snapshot()
+    const nextById = this.#definitionsFromSnapshot(snapshot)
+    const changed = new Set<string>()
+    for (const [channelId, definition] of nextById) {
+      if (this.#signatures.get(channelId) !== definitionSignature(definition)) {
+        changed.add(channelId)
+      }
+    }
+    const removed = new Set<string>()
+    for (const channelId of this.#signatures.keys()) {
+      if (!nextById.has(channelId)) removed.add(channelId)
+    }
+    // Fence before anything else: a rule that moved is no longer the one any
+    // in-progress save validated its credentials against (SPEC 026 §3.4.4).
+    for (const channelId of changed) this.#advanceDefinition(channelId)
+    for (const channelId of removed) this.#advanceDefinition(channelId)
+    const previousById = this.#byChannelId
+    this.#adoptRegistrySnapshot(snapshot, nextById)
+    if (!this.#started || this.#stopped) return
+
+    const recompute: InstanceRuntime[] = []
+    for (const state of [...this.#states.values()]) {
+      const channelId = state.config.channelId
+      if (!nextById.has(channelId)) {
+        // An env account holds no ciphertext, so a revoked rule simply drops it.
+        if (state.source === 'env') {
+          this.#removeEnvRuntime(state.config.id)
+          continue
+        }
+        // SPEC 026 §3.4.3/§3.4.4 — a rule can leave the runnable set one snapshot before the
+        // index records its revocation, and the two safe codes differ. Re-derive the reason on
+        // every snapshot, but only re-mark when it actually moved (no idle revision bumps).
+        if (state.issue?.code !== this.#unavailableIssue(channelId).code) {
+          this.#markChannelUnavailable(state)
+        }
+        continue
+      }
+      if (!changed.has(channelId)) continue
+      const previous = previousById.get(channelId)
+      const next = nextById.get(channelId)
+      // SPEC 026 §3.4.4 — replace the rule serially: every in-flight response was
+      // produced under the old revision and must never land on the new one.
+      state.revision += 1
+      this.#abort(state)
+      if (state.issue?.code === 'channel_unavailable' || state.issue?.code === 'channel_revoked') {
+        state.issue = null
+      }
+      state.paused = false
+      state.failures = 0
+      const wasLocal = previous !== undefined && isLocalUsageLedgerDefinition(previous)
+      const isLocal = next !== undefined && isLocalUsageLedgerDefinition(next)
+      if (wasLocal && isLocal) {
+        // SPEC 026 §3.3.3 — a new price table invalidates the reading for the whole
+        // window; keep the account and recompute it under the new rates.
+        this.#clearTimer(state)
+        this.#invalidateLocalReading(state)
+        recompute.push(state)
+        continue
+      }
+      const intervalChanged = previous === undefined ||
+        previous.refreshIntervalSec !== next?.refreshIntervalSec
+      if (intervalChanged && state.config.enabled) this.#schedule(state, this.#intervalDelay(state))
+    }
+    this.#publish()
+    for (const state of recompute) {
+      if (this.#stopped || !state.config.enabled) continue
+      if (this.#states.get(state.config.id) !== state) continue
+      await this.#attempt(state, 'auto').catch(() => undefined)
+    }
+    if (recompute.length > 0) {
+      await this.#flushCache()
+      this.#publish()
+    }
+  }
+
+  #markChannelUnavailable(state: InstanceRuntime): void {
+    state.revision += 1
+    this.#abort(state)
+    this.#clearTimer(state)
+    state.paused = true
+    state.failures = 0
+    const issue = this.#unavailableIssue(state.config.channelId)
+    state.issue = issue
+    if (issue.code === 'channel_revoked') {
+      // SPEC 026 §3.4.4 — never show a revoked reading, and never revive one from cache. The
+      // persisted row is kept as it is: only the presentation of it is withdrawn.
+      state.metric = null
+      state.lastSuccessAt = null
+    }
+    // Config, ciphertext and the persisted cache row stay exactly as they are.
+    this.#publish()
+  }
+
+  /**
+   * SPEC 026 §3.4.3/§3.4.4 — the safe reason an instance lost its rule. A revocation recorded by
+   * the signed index is `channel_revoked`; a rule that is merely missing, damaged or no longer
+   * installed is `channel_unavailable`.
+   */
+  #unavailableIssue(channelId: string): ChannelIssue {
+    const revoked = this.#installedRecords.some(
+      (record) => record.id === channelId && record.status === 'revoked'
+    )
+    return { code: revoked ? 'channel_revoked' : 'channel_unavailable' }
+  }
+
+  #registryError(error: unknown): ChannelsServiceError {
+    if (error instanceof ChannelsServiceError) return error
+    // `ChannelRegistryError` carries a bare safe code as its message; anything else
+    // (a raw fs error, a verify failure with Chinese prose) is never forwarded.
+    if (error instanceof Error && error.name === 'ChannelRegistryError' &&
+        /^[a-z][a-z0-9_]{0,63}$/.test(error.message)) {
+      return new ChannelsServiceError(error.message, undefined, error)
+    }
+    return new ChannelsServiceError('registry_rejected', undefined, error)
+  }
+
+  #withRegistryLock<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.#registryLock.catch(() => undefined).then(task)
+    this.#registryLock = next.catch(() => undefined)
+    return next
+  }
+
+  #runRegistryCheck(): Promise<void> {
+    this.#registryCheckPromise ??= this.#runRegistryCheckOnce()
+      .finally(() => { this.#registryCheckPromise = null })
+    return this.#registryCheckPromise
+  }
+
+  async #runRegistryCheckOnce(): Promise<void> {
+    if (this.#registryCheckTimer !== null) {
+      clearTimeout(this.#registryCheckTimer)
+      this.#registryCheckTimer = null
+    }
+    try {
+      // Manual and scheduled checks share one call; the client dedupes the rest.
+      await this.#withRegistryLock(async () => { await this.#registry.check() })
+    } catch {
+      // The client records the safe diagnostic code in its own state.
+    }
+    await this.#applyRegistrySnapshot().catch(() => undefined)
+    this.#scheduleRegistryCheck()
+  }
+
+  #scheduleRegistryCheck(delay?: number): void {
+    if (this.#stopped) return
+    if (this.#registryCheckTimer !== null) {
+      clearTimeout(this.#registryCheckTimer)
+      this.#registryCheckTimer = null
+    }
+    if (!this.#started) return
+    const wait = Math.max(0, delay ?? this.#nextRegistryCheckDelay())
+    this.#registryCheckTimer = setTimeout(() => {
+      this.#registryCheckTimer = null
+      void this.#runRegistryCheck().catch(() => undefined)
+    }, wait)
+  }
+
+  #nextRegistryCheckDelay(): number {
+    const status = this.#registryStatus
+    if (status.status === 'error' || status.status === 'partial') {
+      const index = Math.min(Math.max(status.failureCount, 1), REGISTRY_BACKOFF_MS.length) - 1
+      return REGISTRY_BACKOFF_MS[index] ?? REGISTRY_BACKOFF_MS[REGISTRY_BACKOFF_MS.length - 1]!
+    }
+    const lastSuccess = status.lastSuccessAt === null ? Number.NaN : Date.parse(status.lastSuccessAt)
+    const due = Number.isFinite(lastSuccess)
+      ? lastSuccess + REGISTRY_REFRESH_MS - this.#now()
+      : REGISTRY_START_DELAY_MS
+    // Start-up checks are staggered so every install does not hit the CDN at once.
+    return Math.max(REGISTRY_START_DELAY_MS, due) + Math.round(this.#random() * REGISTRY_JITTER_MS)
+  }
+
+  #knownChannelIds(): Set<string> {
+    const ids = new Set<string>(this.#installedChannelIds)
+    for (const record of this.#installedRecords) ids.add(record.id)
+    for (const state of this.#states.values()) ids.add(state.config.channelId)
+    return ids
+  }
+
+  /* ---------------------------------------- instances ------------------------------------- */
+
+  #createRuntime(
+    config: ChannelInstanceConfig,
+    source: ChannelInstanceSource,
+    credentialFingerprint: string | null,
+    reading?: CachedChannelReading
+  ): InstanceRuntime {
+    return {
+      config,
+      source,
+      credentialFingerprint,
+      revision: 1,
+      metric: reading?.metric ?? null,
+      lastSuccessAt: reading?.lastSuccessAt ?? null,
+      lastAttemptAt: null,
+      issue: null,
+      refreshing: false,
+      paused: false,
+      failures: 0,
+      timer: null,
+      abort: null,
+      inflight: null,
+      inflightRevision: null
+    }
+  }
 
   async #addInstance(
     definition: ChannelDefinition,
     displayName: string,
     provided: Record<string, string>
   ): Promise<ChannelsReport> {
+    this.#assertNotUninstalling(definition.id)
     const credentials = mergeCredentials(definition, provided, null)
+    // SPEC 026 §3.4.4 — the connectivity check is a real request; a rule swap or a
+    // revocation while it runs must cancel it and reject the write it was validating.
+    const generation = this.#definitionGeneration(definition.id)
     const outcome = await this.#validate(definition, credentials)
+    this.#assertDefinitionCurrent(definition.id, generation)
     if (this.#stopped) throw new ChannelsServiceError('unknown')
     if (!outcome.ok) throw new ChannelsServiceError(outcome.issue.code, outcome.issue.retryAfterSec)
     const instanceId = `ch-${randomUUID()}`
@@ -496,6 +1006,12 @@ class ChannelsServiceImpl implements ChannelsService {
       await this.#credentials.write(instanceId, credentials)
     } catch {
       throw new ChannelsServiceError('unknown')
+    }
+    // Re-check right before the durable account row: a rule swap during the
+    // ciphertext write must not leave an account created under the old rule.
+    if (this.#definitionGeneration(definition.id) !== generation) {
+      await this.#credentials.remove(instanceId).catch(() => undefined)
+      throw new ChannelsServiceError('registry_entry_changed')
     }
     const config: ChannelInstanceConfig = {
       id: instanceId,
@@ -511,23 +1027,7 @@ class ChannelsServiceImpl implements ChannelsService {
       await this.#credentials.remove(instanceId).catch(() => undefined)
       throw new ChannelsServiceError('config_write_failed')
     }
-    const state: InstanceRuntime = {
-      config,
-      source: 'manual',
-      credentialFingerprint: null,
-      revision: 1,
-      metric: null,
-      lastSuccessAt: null,
-      lastAttemptAt: null,
-      issue: null,
-      refreshing: false,
-      paused: false,
-      failures: 0,
-      timer: null,
-      abort: null,
-      inflight: null,
-      inflightRevision: null
-    }
+    const state = this.#createRuntime(config, 'manual', null)
     this.#states.set(instanceId, state)
     this.#applyOutcome(state, state.revision, outcome)
     await this.#flushCache()
@@ -560,7 +1060,14 @@ class ChannelsServiceImpl implements ChannelsService {
         state.revision += 1
         this.#abort(state)
       }
+      // SPEC 026 §3.4.4 — capture the rule generation before the connectivity check
+      // and refuse the write if the rule was swapped or revoked while it ran.
+      const generation = this.#definitionGeneration(definition.id)
       const outcome = await this.#validate(definition, merged)
+      if (this.#definitionGeneration(definition.id) !== generation) {
+        if (this.#byChannelId.has(definition.id)) this.#resumeScheduling(state)
+        throw new ChannelsServiceError('registry_entry_changed')
+      }
       if (!outcome.ok) {
         // The save failed, but the instance still exists: resume polling rather
         // than leaving it fenced with no timer.
@@ -578,6 +1085,12 @@ class ChannelsServiceImpl implements ChannelsService {
         } catch {
           this.#resumeScheduling(state)
           throw new ChannelsServiceError('unknown')
+        }
+        // Re-check after the backup read: the rule must still be the one this
+        // save validated against when the ciphertext is replaced.
+        if (this.#definitionGeneration(definition.id) !== generation) {
+          if (this.#byChannelId.has(definition.id)) this.#resumeScheduling(state)
+          throw new ChannelsServiceError('registry_entry_changed')
         }
         try {
           await this.#credentials.write(instanceId, merged)
@@ -615,6 +1128,98 @@ class ChannelsServiceImpl implements ChannelsService {
       this.#publish()
       return this.getReport()
     })
+  }
+
+  async #addLocalInstance(
+    definition: LocalUsageLedgerDefinition,
+    displayName: string,
+    ledgerConfig: LocalLedgerInstanceConfig
+  ): Promise<ChannelsReport> {
+    return await this.#withLock(`local:${definition.id}`, async () => {
+      this.#assertNotUninstalling(definition.id)
+      // SPEC 026 §3.3.2 — one estimate per local channel: the aggregate has no
+      // account dimension, so a second instance would double-count the same usage.
+      if (this.#hasAnyInstance(definition.id)) throw new ChannelsServiceError('invalid_input')
+      const generation = this.#definitionGeneration(definition.id)
+      const config: ChannelInstanceConfig = {
+        id: `ch-${randomUUID()}`,
+        channelId: definition.id,
+        displayName,
+        enabled: true,
+        pinToTray: false,
+        ledgerConfig: { ...ledgerConfig }
+      }
+      // The rule must still be the one this save was requested against.
+      this.#assertDefinitionCurrent(definition.id, generation)
+      try {
+        await this.#configStore.mutate((draft) => { draft.instances.push(config) })
+      } catch {
+        throw new ChannelsServiceError('config_write_failed')
+      }
+      const state = this.#createRuntime(config, 'manual', null)
+      this.#states.set(config.id, state)
+      // There is no upstream check: compute the first estimate right away so the
+      // report the renderer receives already carries (or explicitly lacks) a reading.
+      await this.#attempt(state, 'manual')
+      await this.#flushCache()
+      this.#publish()
+      return this.getReport()
+    })
+  }
+
+  async #editLocalInstance(
+    instanceId: string,
+    definition: LocalUsageLedgerDefinition,
+    displayName: string,
+    ledgerConfig: LocalLedgerInstanceConfig
+  ): Promise<ChannelsReport> {
+    return await this.#withLock(instanceId, async () => {
+      const state = this.#states.get(instanceId)
+      if (!state) throw new ChannelsServiceError('not_found')
+      if (state.config.channelId !== definition.id) throw new ChannelsServiceError('channel_id_immutable')
+      if (state.source === 'env') throw new ChannelsServiceError('invalid_input')
+      const next: ChannelInstanceConfig = { ...state.config, displayName, ledgerConfig: { ...ledgerConfig } }
+      const recalibrated = !sameLedgerConfig(state.config.ledgerConfig, ledgerConfig)
+      const generation = this.#definitionGeneration(definition.id)
+      if (recalibrated) {
+        // Fence BEFORE the write: an estimate from the previous baseline must not
+        // land after the user recalibrated it.
+        state.revision += 1
+        this.#abort(state)
+        this.#clearTimer(state)
+      }
+      // A rule swap while this save was waiting on the instance lock must not be
+      // written under the old price table.
+      this.#assertDefinitionCurrent(definition.id, generation)
+      try {
+        await this.#writeInstanceConfig(instanceId, next)
+      } catch (error) {
+        if (recalibrated) this.#resumeScheduling(state)
+        throw error
+      }
+      state.config = next
+      if (recalibrated) {
+        // SPEC 026 §3.3.3 — invalidate the old reading and recompute the window now.
+        this.#invalidateLocalReading(state)
+        state.paused = false
+        state.failures = 0
+        if (state.config.enabled) await this.#attempt(state, 'manual')
+      }
+      await this.#flushCache()
+      this.#publish()
+      return this.getReport()
+    })
+  }
+
+  #hasAnyInstance(channelId: string): boolean {
+    for (const state of this.#states.values()) {
+      if (state.config.channelId === channelId) return true
+    }
+    return false
+  }
+
+  #assertNotUninstalling(channelId: string): void {
+    if (this.#pendingUninstall.has(channelId)) throw new ChannelsServiceError('invalid_input')
   }
 
   async #writeInstanceConfig(instanceId: string, next: ChannelInstanceConfig): Promise<void> {
@@ -682,29 +1287,18 @@ class ChannelsServiceImpl implements ChannelsService {
             this.#cache.delete(instanceId)
             this.#queueCachePersist()
           }
-          const state: InstanceRuntime = {
-            config: {
+          const state = this.#createRuntime(
+            {
               id: instanceId,
               channelId: definition.id,
               displayName: envPolicy.displayName,
               enabled: override?.enabled ?? true,
               pinToTray: override?.pinToTray ?? false
             },
-            source: 'env',
-            credentialFingerprint: fingerprint,
-            revision: 1,
-            metric: reading?.metric ?? null,
-            lastSuccessAt: reading?.lastSuccessAt ?? null,
-            lastAttemptAt: null,
-            issue: null,
-            refreshing: false,
-            paused: false,
-            failures: 0,
-            timer: null,
-            abort: null,
-            inflight: null,
-            inflightRevision: null
-          }
+            'env',
+            fingerprint,
+            reading
+          )
           this.#states.set(instanceId, state)
           if (scheduleNew && state.config.enabled) this.#schedule(state, 0)
         } else if (existing && existing.source === 'env') {
@@ -774,7 +1368,10 @@ class ChannelsServiceImpl implements ChannelsService {
   ): Promise<ChannelOutcome> {
     if (this.#stopped) return { ok: false, issue: { code: 'unknown' } }
     const controller = new AbortController()
-    this.#validationControllers.add(controller)
+    // Registered by channel so a rule swap or revocation can cancel a save's own
+    // connectivity check, exactly like a scheduled attempt (SPEC 026 §3.4.4).
+    const registration = { channelId: definition.id, controller }
+    this.#validationControllers.add(registration)
     let release: (() => void) | null = null
     try {
       // Validation is a real upstream request: it must wait for the same global
@@ -788,13 +1385,34 @@ class ChannelsServiceImpl implements ChannelsService {
         credentials,
         fetch: this.#deps.fetch,
         signal: controller.signal,
-        now: this.#now
+        now: this.#now,
+        grant: this.#grants[definition.id]
       })
     } catch (error) {
       return { ok: false, issue: { code: this.#throwCode(error) } }
     } finally {
       release?.()
-      this.#validationControllers.delete(controller)
+      this.#validationControllers.delete(registration)
+    }
+  }
+
+  #definitionGeneration(channelId: string): number {
+    return this.#definitionGenerations.get(channelId) ?? 0
+  }
+
+  #assertDefinitionCurrent(channelId: string, generation: number): void {
+    if (this.#definitionGeneration(channelId) !== generation) {
+      throw new ChannelsServiceError('registry_entry_changed')
+    }
+  }
+
+  /** Bumps the channel's rule generation and cancels every save check running for it. */
+  #advanceDefinition(channelId: string): void {
+    this.#definitionGenerations.set(channelId, this.#definitionGeneration(channelId) + 1)
+    for (const registration of [...this.#validationControllers]) {
+      if (registration.channelId !== channelId) continue
+      this.#validationControllers.delete(registration)
+      if (!registration.controller.signal.aborted) registration.controller.abort()
     }
   }
 
@@ -826,7 +1444,9 @@ class ChannelsServiceImpl implements ChannelsService {
     }
     const definition = this.#byChannelId.get(state.config.channelId)
     if (!definition) {
-      this.#applyOutcome(state, state.revision, { ok: false, issue: { code: 'policy_denied' } })
+      // SPEC 026 §3.4.3 — a revoked or missing rule stops scheduling but keeps
+      // the account, its ciphertext and its last reading.
+      this.#markChannelUnavailable(state)
       return
     }
     const revision = state.revision
@@ -857,44 +1477,53 @@ class ChannelsServiceImpl implements ChannelsService {
   async #run(
     state: InstanceRuntime,
     revision: number,
-    definition: ChannelDefinition,
+    definition: AnyChannelDefinition,
     controller: AbortController
   ): Promise<void> {
     let outcome: ChannelOutcome | null = null
     let release: (() => void) | null = null
     let envFingerprint: string | undefined
     try {
-      // Read under the same per-instance lock that guards ciphertext writes, so
-      // a refresh can never decrypt a half-written credential file.
-      let credentials: Record<string, string> | null
-      if (state.source === 'env') {
-        credentials = await this.#resolveEnvCredentials(state.config.channelId)
+      if (isLocalUsageLedgerDefinition(definition)) {
+        // No network, no credential and no slot: the host's own scan is the source.
+        outcome = await this.#readLedgerOutcome(definition, state)
         if (this.#isStale(state, revision) || controller.signal.aborted) return
-        if (credentials === null) {
-          this.#removeEnvRuntime(state.config.id)
-          return
-        }
-        envFingerprint = fingerprintCredentials(state.config.channelId, credentials)
-        if (state.credentialFingerprint !== envFingerprint) {
-          this.#clearEnvReading(state, envFingerprint)
-          this.#publish()
-        }
       } else {
-        credentials = await this.#withLock(state.config.id, async () => {
-          if (this.#isStale(state, revision) || controller.signal.aborted) return null
-          return await this.#credentials.read(state.config.id)
+        // Read under the same per-instance lock that guards ciphertext writes, so
+        // a refresh can never decrypt a half-written credential file.
+        let credentials: Record<string, string> | null
+        if (state.source === 'env') {
+          credentials = await this.#resolveEnvCredentials(state.config.channelId)
+          if (this.#isStale(state, revision) || controller.signal.aborted) return
+          if (credentials === null) {
+            this.#removeEnvRuntime(state.config.id)
+            return
+          }
+          envFingerprint = fingerprintCredentials(state.config.channelId, credentials)
+          if (state.credentialFingerprint !== envFingerprint) {
+            this.#clearEnvReading(state, envFingerprint)
+            this.#publish()
+          }
+        } else {
+          credentials = await this.#withLock(state.config.id, async () => {
+            if (this.#isStale(state, revision) || controller.signal.aborted) return null
+            return await this.#credentials.read(state.config.id)
+          })
+          if (credentials === null) return
+        }
+        release = await this.#acquireSlot(state.config.channelId, controller.signal)
+        if (this.#isStale(state, revision) || controller.signal.aborted) return
+        outcome = await runChannelRequest({
+          definition,
+          credentials,
+          fetch: this.#deps.fetch,
+          signal: controller.signal,
+          now: this.#now,
+          // SPEC 026 §3.2 — only the fingerprint pinned at install time may reach
+          // the network; the registry never hands us a grant for another target.
+          grant: this.#grants[definition.id]
         })
-        if (credentials === null) return
       }
-      release = await this.#acquireSlot(state.config.channelId, controller.signal)
-      if (this.#isStale(state, revision) || controller.signal.aborted) return
-      outcome = await runChannelRequest({
-        definition,
-        credentials,
-        fetch: this.#deps.fetch,
-        signal: controller.signal,
-        now: this.#now
-      })
     } catch (error) {
       if (this.#isStale(state, revision) || controller.signal.aborted) return
       outcome = { ok: false, issue: { code: this.#throwCode(error) } }
@@ -902,6 +1531,48 @@ class ChannelsServiceImpl implements ChannelsService {
       release?.()
     }
     if (outcome) this.#applyOutcome(state, revision, outcome, envFingerprint)
+  }
+
+  /**
+   * SPEC 026 §3.3.3 — a local reading is either a fresh, fully priced estimate or
+   * `insufficient_usage`; a failed scan is reported as a failure (never masked by
+   * re-reading an old snapshot).
+   */
+  async #readLedgerOutcome(
+    definition: LocalUsageLedgerDefinition,
+    state: InstanceRuntime
+  ): Promise<ChannelOutcome> {
+    const config = state.config.ledgerConfig
+    if (!config) return { ok: false, issue: { code: 'invalid_data' } }
+    const read = this.#deps.readLocalUsageSummary
+    if (!read) return { ok: false, issue: { code: 'channel_unavailable' } }
+    const nowIso = this.#isoNow()
+    let summary: UsageSummary
+    try {
+      summary = await read(config.startedAt, nowIso)
+    } catch {
+      return { ok: false, issue: { code: 'service_unavailable' } }
+    }
+    if (this.#stopped) return { ok: false, issue: { code: 'unknown' } }
+    let metric: QuotaMetric | null
+    try {
+      metric = calculateLocalLedger(definition, config, summary, nowIso)
+    } catch {
+      return { ok: false, issue: { code: 'invalid_data' } }
+    }
+    if (metric === null) return { ok: false, issue: { code: INSUFFICIENT_USAGE } }
+    return { ok: true, metric }
+  }
+
+  #invalidateLocalReading(state: InstanceRuntime): void {
+    // Memory and disk are invalidated together: an estimate that cannot be proven
+    // any more must never be revived by a restart (SPEC 026 §3.3.3).
+    state.metric = null
+    state.lastSuccessAt = null
+    state.issue = null
+    this.#cache.delete(state.config.id)
+    this.#scheduleVoucherTimer()
+    this.#queueCachePersist()
   }
 
   /* -------------------------------------- rate limiting ------------------------------------ */
@@ -1011,6 +1682,15 @@ class ChannelsServiceImpl implements ChannelsService {
       this.#schedule(state, this.#intervalDelay(state))
       this.#scheduleVoucherTimer()
     } else {
+      if (outcome.issue.code === INSUFFICIENT_USAGE) {
+        // Never keep an estimate the host cannot prove: drop the in-memory value
+        // and the persisted reading in the same step (SPEC 026 §3.3.3).
+        state.metric = null
+        state.lastSuccessAt = null
+        this.#cache.delete(state.config.id)
+        this.#queueCachePersist()
+        this.#scheduleVoucherTimer()
+      }
       state.issue = outcome.issue
       state.failures += 1
       if (PERMANENT_FAILURES.has(outcome.issue.code)) {

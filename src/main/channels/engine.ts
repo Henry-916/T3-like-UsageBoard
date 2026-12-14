@@ -5,6 +5,7 @@ import type {
   ChannelDefinition,
   ChannelErrorCode,
   ChannelIssue,
+  ChannelRegistryGrant,
   ChannelWalletBalance,
   ChannelWalletBalanceMapping,
   QuotaMetric
@@ -23,6 +24,12 @@ export interface RunChannelRequestInput {
   fetch: typeof globalThis.fetch
   signal: AbortSignal
   now: () => number
+  /**
+   * SPEC 026 §3.2 — the signed grant this registry channel was installed under. The service passes
+   * it only for a registry channel whose fingerprint is pinned and still matches the signed
+   * directory; built-in and local channels never carry one.
+   */
+  grant?: ChannelRegistryGrant
 }
 
 export type RunChannelRequestResult =
@@ -462,7 +469,8 @@ export async function runChannelRequest({
   credentials,
   fetch: fetchImpl,
   signal,
-  now
+  now,
+  grant
 }: RunChannelRequestInput): Promise<RunChannelRequestResult> {
   // 定义本身是不可信数据，先过共享 schema，再做宿主策略校验。
   const parsed = channelDefinitionSchema.safeParse(definition)
@@ -474,7 +482,7 @@ export async function runChannelRequest({
   const mapping = def.mapping
   if (mapping.requestId !== request.id) return DENIED
 
-  const policyCode = validateChannelRequest(def, request)
+  const policyCode = validateChannelRequest(def, request, grant)
   if (policyCode) return fail(policyCode)
 
   const authResult = authorizeChannelRequest(def, request, credentials)
