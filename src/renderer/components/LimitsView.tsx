@@ -614,17 +614,21 @@ function ChannelAccountCell({ row, definition, interaction }: {
       )) : <span className="channel-cell-empty">暂无有效余额</span>)
         : row.hasReading ? (
           <>
-            <span className="channel-cell-amount">{formatChannelMoney(row.voucherTotalCents ?? '0', 'CNY')}</span>
             {row.voucherRatioPercent !== null && (
               <span className="channel-ratio" aria-hidden="true">
-                <span className="channel-ratio-fill" style={{ width: `${row.voucherRatioPercent}%` }} />
+                <span className="channel-ratio-fill"
+                  data-nonzero={row.voucherRatioPercent > 0 ? 'true' : undefined}
+                  style={{ width: `${row.voucherRatioPercent}%` }} />
               </span>
             )}
-            {row.voucherCount === 0
-              ? <span className="channel-cell-note">无可用券</span>
-              : row.voucherEarliestExpiry && (
-                <span className="channel-cell-date">{channelLocalDate(row.voucherEarliestExpiry)}</span>
-              )}
+            <span className="channel-cell-content">
+              <span className="channel-cell-amount">{formatChannelMoney(row.voucherTotalCents ?? '0', 'CNY')}</span>
+              {row.voucherCount === 0
+                ? <span className="channel-cell-note">无可用券</span>
+                : row.voucherEarliestExpiry && (
+                  <span className="channel-cell-date">{channelLocalDate(row.voucherEarliestExpiry)}</span>
+                )}
+            </span>
           </>
         ) : <span className="channel-cell-empty">暂无有效余额</span>}
     </button>
@@ -638,6 +642,7 @@ export function ChannelDetails({ id, definition, state }: {
 }) {
   const metric = state.metric
   const wallet = channelWalletDetails(metric)
+  const multiCurrency = wallet.length > 1
   const available = channelWalletAvailable(metric)
   const vouchers = channelVoucherDetails(metric)
   const updated = channelDateTime(state.lastSuccessAt)
@@ -650,17 +655,17 @@ export function ChannelDetails({ id, definition, state }: {
       {metric?.kind === 'wallet_balance' && (
         <dl className="limit-metrics">
           {wallet.map((balance) => (
-            <Detail key={`${balance.currency}-total`} label={`${balance.currency} 总余额`}>
+            <Detail key={`${balance.currency}-total`} label={multiCurrency ? `${balance.currency} 总余额` : '总余额'}>
               {formatChannelMoney(balance.totalCents, balance.currency)}
             </Detail>
           ))}
           {wallet.filter((balance) => balance.cashCents !== undefined).map((balance) => (
-            <Detail key={`${balance.currency}-cash`} label={`${balance.currency} 充值余额`}>
+            <Detail key={`${balance.currency}-cash`} label={multiCurrency ? `${balance.currency} 充值余额` : '充值余额'}>
               {formatChannelMoney(balance.cashCents, balance.currency)}
             </Detail>
           ))}
           {wallet.filter((balance) => balance.grantCents !== undefined).map((balance) => (
-            <Detail key={`${balance.currency}-grant`} label={`${balance.currency} 赠金余额`}>
+            <Detail key={`${balance.currency}-grant`} label={multiCurrency ? `${balance.currency} 赠金余额` : '赠金余额'}>
               {formatChannelMoney(balance.grantCents, balance.currency)}
             </Detail>
           ))}

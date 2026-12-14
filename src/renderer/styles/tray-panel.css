@@ -182,16 +182,22 @@
   white-space: nowrap;
 }
 .tray-channel-row + .tray-channel-row { margin-block-start: 5px; }
+.tray-channel-row[data-channel-kind="wallet"] .tray-channel-name {
+  grid-column: 1 / 3;
+}
+.tray-channel-row[data-channel-kind="wallet"] .tray-channel-aux {
+  display: none;
+}
 .tray-channel-name { display: flex; align-items: center; gap: 4px; min-inline-size: 0; }
 .tray-channel-warning { flex: none; color: var(--warning, #fe9a00); }
 .tray-channel-aux { display: flex; align-items: center; min-inline-size: 0; }
 .tray-channel-ratio {
   position: relative;
-  inline-size: 32px;
-  block-size: 4px;
+  inline-size: 100%;
+  block-size: 6px;
   overflow: hidden;
   border-radius: 999px;
-  background: repeating-linear-gradient(135deg, #2b2b2b 0 1px, #1b1b1b 1px 3px);
+  background: repeating-linear-gradient(135deg, #2b2b2b 0 2px, #1b1b1b 2px 5px);
 }
 .tray-channel-ratio-fill {
   position: absolute;
@@ -199,6 +205,9 @@
   inset-inline-start: 0;
   border-radius: inherit;
   background: #a8a8ad;
+}
+.tray-channel-ratio-fill[data-nonzero="true"] {
+  min-inline-size: 4px;
 }
 .tray-channel-amount {
   min-inline-size: 0;

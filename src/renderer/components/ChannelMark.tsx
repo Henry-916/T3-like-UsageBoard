@@ -1,58 +1,46 @@
-import type { ReactNode } from 'react'
 import type { ChannelDefinition } from '../../shared/channelTypes'
 
 /**
- * Host-owned marks, one per `iconKey`. Channel definitions only name a key, so
- * nothing from a definition is ever parsed as markup. Shells stay self
- * contained: the tint and the tile travel with the component so it can sit in
- * the settings page, the limits view or the tray without a stylesheet.
+ * Host-owned brand marks, one per `iconKey`. Channel definitions only name a key,
+ * so nothing from a definition is ever parsed as markup.
+ *
+ * DeepSeek and Alibaba Cloud glyphs adapted from `@lobehub/icons` (MIT), matching
+ * the bare-SVG aesthetic of `ProviderMark.tsx`.
  */
-const marks: Record<string, ReactNode> = {
-  deepseek: (
-    <>
-      <path d="M3.9 10.3c1.9-2.5 4.5-3.8 7.6-3.8 4 0 6.9 2.2 6.9 5.1 0 1.6-.9 3-2.4 4" />
-      <path d="M6.3 15.7c1.5 1 3.4 1.5 5.5 1.5 2.3 0 4.5-.6 6.1-1.8" />
-      <circle cx="9.2" cy="11" r="1" fill="currentColor" stroke="none" />
-    </>
-  ),
-  aliyun: (
-    <>
-      <path d="M8.9 5.3H6.4a1.9 1.9 0 0 0-1.9 1.9v9.6a1.9 1.9 0 0 0 1.9 1.9h2.5" />
-      <path d="M15.1 5.3h2.5a1.9 1.9 0 0 1 1.9 1.9v9.6a1.9 1.9 0 0 1-1.9 1.9h-2.5" />
-      <path d="M9.7 12h4.6" />
-    </>
-  ),
-  generic: (
-    <>
-      <circle cx="12" cy="12" r="7.3" />
-      <path d="M12 8.3a3.7 3.7 0 0 1 0 7.4" />
-    </>
-  )
-}
-
 export function ChannelMark({ definition, size = 18 }: { definition: ChannelDefinition; size?: number }) {
   const color = definition.color
-  return (
-    <span
-      className="channel-mark"
-      data-icon-key={definition.iconKey}
-      aria-hidden="true"
-      style={{
-        display: 'grid',
-        flex: 'none',
-        placeItems: 'center',
-        width: size,
-        height: size,
-        borderRadius: Math.max(4, Math.round(size * 0.3)),
-        color,
-        backgroundColor: `color-mix(in oklab, ${color} 16%, transparent)`,
-        boxShadow: `inset 0 0 0 1px color-mix(in oklab, ${color} 30%, transparent)`
-      }}
-    >
-      <svg viewBox="0 0 24 24" width={size * 0.62} height={size * 0.62} fill="none" stroke="currentColor"
-        strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" focusable="false">
-        {marks[definition.iconKey] ?? marks.generic}
+  const shared = {
+    className: 'channel-mark shrink-0',
+    'data-icon-key': definition.iconKey,
+    'aria-hidden': true as const,
+    width: size,
+    height: size,
+    viewBox: '0 0 24 24',
+    focusable: false as const,
+    style: { flex: 'none' as const }
+  }
+
+  if (definition.iconKey === 'deepseek') {
+    return (
+      <svg {...shared} fill={color}>
+        <path d="M23.748 4.482c-.254-.124-.364.113-.512.234-.051.039-.094.09-.137.136-.372.397-.806.657-1.373.626-.829-.046-1.537.214-2.163.848-.133-.782-.575-1.248-1.247-1.548-.352-.156-.708-.311-.955-.65-.172-.241-.219-.51-.305-.774-.055-.16-.11-.323-.293-.35-.2-.031-.278.136-.356.276-.313.572-.434 1.202-.422 1.84.027 1.436.633 2.58 1.838 3.393.137.093.172.187.129.323-.082.28-.18.552-.266.833-.055.179-.137.217-.329.14a5.526 5.526 0 01-1.736-1.18c-.857-.828-1.631-1.742-2.597-2.458a11.365 11.365 0 00-.689-.471c-.985-.957.13-1.743.388-1.836.27-.098.093-.432-.779-.428-.872.004-1.67.295-2.687.684a3.055 3.055 0 01-.465.137 9.597 9.597 0 00-2.883-.102c-1.885.21-3.39 1.102-4.497 2.623C.082 8.606-.231 10.684.152 12.85c.403 2.284 1.569 4.175 3.36 5.653 1.858 1.533 3.997 2.284 6.438 2.14 1.482-.085 3.133-.284 4.994-1.86.47.234.962.327 1.78.397.63.059 1.236-.03 1.705-.128.735-.156.684-.837.419-.961-2.155-1.004-1.682-.595-2.113-.926 1.096-1.296 2.746-2.642 3.392-7.003.05-.347.007-.565 0-.845-.004-.17.035-.237.23-.256a4.173 4.173 0 001.545-.475c1.396-.763 1.96-2.015 2.093-3.517.02-.23-.004-.467-.247-.588zM11.581 18c-2.089-1.642-3.102-2.183-3.52-2.16-.392.024-.321.471-.235.763.09.288.207.486.371.739.114.167.192.416-.113.603-.673.416-1.842-.14-1.897-.167-1.361-.802-2.5-1.86-3.301-3.307-.774-1.393-1.224-2.887-1.298-4.482-.02-.386.093-.522.477-.592a4.696 4.696 0 011.529-.039c2.132.312 3.946 1.265 5.468 2.774.868.86 1.525 1.887 2.202 2.891.72 1.066 1.494 2.082 2.48 2.914.348.292.625.514.891.677-.802.09-2.14.11-3.054-.614zm1-6.44a.306.306 0 01.415-.287.302.302 0 01.2.288.306.306 0 01-.31.307.303.303 0 01-.304-.308zm3.11 1.596c-.2.081-.399.151-.59.16a1.245 1.245 0 01-.798-.254c-.274-.23-.47-.358-.552-.758a1.73 1.73 0 01.016-.588c.07-.327-.008-.537-.239-.727-.187-.156-.426-.199-.688-.199a.559.559 0 01-.254-.078c-.11-.054-.2-.19-.114-.358.028-.054.16-.186.192-.21.356-.202.767-.136 1.146.016.352.144.618.408 1.001.782.391.451.462.576.685.914.176.265.336.537.445.848.067.195-.019.354-.25.452z" />
       </svg>
-    </span>
+    )
+  }
+
+  if (definition.iconKey === 'aliyun') {
+    return (
+      <svg {...shared} fill={color}>
+        <path d="M14.752 4.64h5.274C22.242 4.64 24 6.475 24 8.691V15.8a3.947 3.947 0 01-3.974 3.975h-5.274l1.299-1.835 3.822-1.222c.688-.23 1.146-.918 1.146-1.605v-5.81c0-.687-.458-1.375-1.146-1.605L16.05 6.475l-1.3-1.835zM2.98 15.111c0 .688.46 1.376 1.147 1.606l3.822 1.146 1.3 1.835H3.974A3.947 3.947 0 010 15.723V8.69c0-2.216 1.758-4.05 3.975-4.05h5.273L7.95 6.474 4.127 7.697c-.688.23-1.146.918-1.146 1.606v5.808z" />
+        <path d="M16.051 11.213H8.025v1.835h8.026v-1.835z" />
+      </svg>
+    )
+  }
+
+  return (
+    <svg {...shared} fill="none" stroke={color} strokeWidth={1.9} strokeLinecap="round" strokeLinejoin="round">
+      <circle cx="12" cy="12" r="8.2" />
+      <path d="M12 7.8a4.2 4.2 0 0 1 0 8.4" />
+    </svg>
   )
 }

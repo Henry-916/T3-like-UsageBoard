@@ -578,7 +578,7 @@ describe('tray external channels', () => {
     expect(byClass(nodes, 'tray-channel-row')).toHaveLength(0)
   })
 
-  it('shows a pinned channel even when hiddenChannels hides it, with DeepSeek placeholder slots', () => {
+  it('shows a pinned channel even when hiddenChannels hides it, without a trailing dash on wallet rows', () => {
     hookState.channels = report({
       hiddenChannels: ['deepseek'],
       states: [walletState({ pinToTray: true })]
@@ -587,7 +587,7 @@ describe('tray external channels', () => {
     const rows = byClass(nodes, 'tray-channel-row')
     expect(rows).toHaveLength(1)
     expect(textOf(rows[0].props.children)).toContain('¥48.20')
-    expect(textOf(rows[0].props.children)).toContain('—')
+    expect(textOf(byClass(elements(rows[0].props.children), 'tray-channel-date')[0].props.children)).toBe('')
     expect(textOf(nodes)).not.toContain('暂无可用额度')
   })
 

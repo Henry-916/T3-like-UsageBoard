@@ -390,7 +390,9 @@ function TrayChannelRow({ state, definition, showTooltip, hideTooltip }: {
           <span className="tray-channel-ratio" aria-hidden="true"
             onPointerEnter={(event) => showTooltip(ratioKey, `当前有效券剩余 ${Math.round(ratio)}%`, event)}
             onPointerLeave={() => hideTooltip(ratioKey)}>
-            <span className="tray-channel-ratio-fill" style={{ width: `${ratio}%` }} />
+            <span className="tray-channel-ratio-fill"
+              data-nonzero={ratio > 0 ? 'true' : undefined}
+              style={{ width: `${ratio}%` }} />
           </span>
         )}
       </span>
@@ -400,7 +402,7 @@ function TrayChannelRow({ state, definition, showTooltip, hideTooltip }: {
       <span className="tray-channel-date"
         onPointerEnter={row.kind === 'vouchers' && date !== '—' ? (event) => showTooltip(dateKey, `最早到期 ${date}`, event) : undefined}
         onPointerLeave={row.kind === 'vouchers' && date !== '—' ? () => hideTooltip(dateKey) : undefined}>
-        {row.kind === 'vouchers' ? date : '—'}
+        {row.kind === 'vouchers' ? date : ''}
       </span>
     </div>
   )
