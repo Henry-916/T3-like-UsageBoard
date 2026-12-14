@@ -24,6 +24,8 @@ import type {
 /** OpenCode records are retained for 92 days; an earlier `startedAt` can never be complete. */
 export const LOCAL_LEDGER_RETENTION_MS = 92 * 24 * 60 * 60 * 1000
 
+const HOUR_MS = 60 * 60 * 1000
+
 /** Rate strings are `major currency × 10^4` (at most four decimal places). */
 const RATE_SCALE = 10_000n
 /**
@@ -53,30 +55,133 @@ interface ScaledRates {
   cacheWrite: bigint
 }
 
+interface CompiledTimeRule {
+  timeZone: string
+  weekdays: ReadonlySet<number> | null
+  startHour: number
+  endHour: number
+  rates: ScaledRates
+}
+
+interface CompiledModelRates {
+  base: ScaledRates
+  timeRules: readonly CompiledTimeRule[]
+}
+
+const WEEKDAY_INDEX: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6
+}
+
+function parseScaledRates(value: {
+  inputPerMillion: string
+  outputPerMillion: string
+  cacheReadPerMillion?: string
+  cacheWritePerMillion?: string
+}): ScaledRates | null {
+  const input = parseRateScaled(value.inputPerMillion)
+  const output = parseRateScaled(value.outputPerMillion)
+  if (input === null || output === null) return null
+  // Omitted cache rates fall back to the input price (SPEC 026 §3.3.1).
+  const cacheRead = value.cacheReadPerMillion === undefined
+    ? input
+    : parseRateScaled(value.cacheReadPerMillion)
+  const cacheWrite = value.cacheWritePerMillion === undefined
+    ? input
+    : parseRateScaled(value.cacheWritePerMillion)
+  if (cacheRead === null || cacheWrite === null) return null
+  return { input, output, cacheRead, cacheWrite }
+}
+
 /**
  * Builds the lookup table once per calculation. Price keys are already
  * normalized on import, but the shared normalizer is applied again so a
  * hand-written definition can never silently miss a match (or collide).
  */
-function buildRateTable(rates: LedgerRates, modelPrefix: string): Map<string, ScaledRates> | null {
-  const table = new Map<string, ScaledRates>()
+function buildRateTable(rates: LedgerRates, modelPrefix: string): Map<string, CompiledModelRates> | null {
+  const table = new Map<string, CompiledModelRates>()
   for (const [rawKey, value] of Object.entries(rates)) {
     const key = normalizeLedgerRateKey(modelPrefix, rawKey)
     if (!key || table.has(key)) return null
-    const input = parseRateScaled(value.inputPerMillion)
-    const output = parseRateScaled(value.outputPerMillion)
-    if (input === null || output === null) return null
-    // Omitted cache rates fall back to the input price (SPEC 026 §3.3.1).
-    const cacheRead = value.cacheReadPerMillion === undefined
-      ? input
-      : parseRateScaled(value.cacheReadPerMillion)
-    const cacheWrite = value.cacheWritePerMillion === undefined
-      ? input
-      : parseRateScaled(value.cacheWritePerMillion)
-    if (cacheRead === null || cacheWrite === null) return null
-    table.set(key, { input, output, cacheRead, cacheWrite })
+    const base = parseScaledRates(value)
+    if (!base) return null
+    const timeRules: CompiledTimeRule[] = []
+    for (const rule of value.timeRules ?? []) {
+      if (rule.startHour === rule.endHour) return null
+      try {
+        new Intl.DateTimeFormat('en-US', { timeZone: rule.timeZone })
+      } catch {
+        return null
+      }
+      const ruleRates = parseScaledRates(rule)
+      if (!ruleRates) return null
+      timeRules.push({
+        timeZone: rule.timeZone,
+        weekdays: rule.weekdays ? new Set(rule.weekdays) : null,
+        startHour: rule.startHour,
+        endHour: rule.endHour,
+        rates: ruleRates
+      })
+    }
+    table.set(key, { base, timeRules })
   }
   return table
+}
+
+function localTimeSlot(
+  hourStartMs: number,
+  timeZone: string,
+  formatters: Map<string, Intl.DateTimeFormat>
+): { weekday: number; hour: number } | null {
+  let formatter = formatters.get(timeZone)
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      weekday: 'short',
+      hour: '2-digit',
+      hour12: false
+    })
+    formatters.set(timeZone, formatter)
+  }
+  const parts = formatter.formatToParts(hourStartMs)
+  const weekdayPart = parts.find((part) => part.type === 'weekday')?.value
+  const hourPart = parts.find((part) => part.type === 'hour')?.value
+  if (!weekdayPart || !hourPart) return null
+  const weekday = WEEKDAY_INDEX[weekdayPart]
+  const rawHour = Number.parseInt(hourPart, 10)
+  if (weekday === undefined || !Number.isInteger(rawHour)) return null
+  return { weekday, hour: rawHour % 24 }
+}
+
+function ruleMatchesHour(rule: CompiledTimeRule, weekday: number, hour: number): boolean {
+  if (rule.weekdays && !rule.weekdays.has(weekday)) return false
+  if (rule.startHour < rule.endHour) {
+    return hour >= rule.startHour && hour < rule.endHour
+  }
+  // Overnight window (e.g. 22:00..08:00).
+  return hour >= rule.startHour || hour < rule.endHour
+}
+
+function resolveBucketRates(
+  compiled: CompiledModelRates,
+  bucket: UsageBucket,
+  formatters: Map<string, Intl.DateTimeFormat>
+): ScaledRates | null {
+  if (compiled.timeRules.length === 0) return compiled.base
+  if (bucket.hourStart === undefined) return null
+  const hourStartMs = Date.parse(bucket.hourStart)
+  if (!Number.isFinite(hourStartMs)) return null
+  for (const rule of compiled.timeRules) {
+    const slot = localTimeSlot(hourStartMs, rule.timeZone, formatters)
+    if (!slot) return null
+    if (ruleMatchesHour(rule, slot.weekday, slot.hour)) return rule.rates
+  }
+  return compiled.base
 }
 
 function tokenAmount(value: unknown): bigint | null {
@@ -127,12 +232,15 @@ export function calculateLocalLedger(
   if (!rates) return null
 
   let costScaled = 0n
+  const formatters = new Map<string, Intl.DateTimeFormat>()
   for (const bucket of summary.buckets ?? []) {
     if (bucket.provider !== provider) continue
     if (!bucket.model.toLowerCase().startsWith(prefix)) continue
     if (!bucketInsideWindow(bucket, startedMs, nowMs)) continue
-    const rate = rates.get(normalizeLedgerRateKey(modelPrefix, bucket.model))
+    const compiled = rates.get(normalizeLedgerRateKey(modelPrefix, bucket.model))
     // A model inside the window without a price makes the whole reading invalid.
+    if (!compiled) return null
+    const rate = resolveBucketRates(compiled, bucket, formatters)
     if (!rate) return null
     const uncachedInput = tokenAmount(bucket.totals?.uncachedInputTokens)
     const cachedInput = tokenAmount(bucket.totals?.cachedInputTokens)
@@ -260,6 +368,24 @@ export function createLocalUsageSummaryReader(
     // instead of resurrecting an old balance.
     const opencode = refreshed.sources?.find((source) => source.provider === 'opencode')
     if (!opencode || opencode.status !== 'ok') return refreshed
-    return await options.getSummary(windowInput(startedMs, nowMs), false, 'opencode')
+    // A start time at or after `now` has an empty window (0 spent) instead of throwing on sinceTime >= untilTime.
+    if (startedMs >= nowMs) {
+      return { ...refreshed, buckets: [] }
+    }
+    // Align hourly buckets to whole UTC hours when `startedMs` is mid-hour so no bucket
+    // straddles a peak/off-peak hour boundary (e.g. 22:00 or 08:00 Asia/Shanghai).
+    const remainder = ((startedMs % HOUR_MS) + HOUR_MS) % HOUR_MS
+    const nextHourMs = remainder === 0 ? startedMs : startedMs + (HOUR_MS - remainder)
+    if (remainder === 0 || nextHourMs >= nowMs) {
+      return await options.getSummary(windowInput(startedMs, nowMs), false, 'opencode')
+    }
+    const [head, tail] = await Promise.all([
+      options.getSummary(windowInput(startedMs, nextHourMs), false, 'opencode'),
+      options.getSummary(windowInput(nextHourMs, nowMs), false, 'opencode')
+    ])
+    return {
+      ...tail,
+      buckets: [...(head.buckets ?? []), ...(tail.buckets ?? [])]
+    }
   }
 }

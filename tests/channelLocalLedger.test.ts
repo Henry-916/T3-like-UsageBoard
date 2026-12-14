@@ -1,7 +1,8 @@
 import { expect, test } from 'vitest'
 import { calculateLocalLedger, createLocalUsageSummaryReader } from '../src/main/channels/localLedger'
 import type { LocalUsageSummaryGetter } from '../src/main/channels/localLedger'
-import type { LocalLedgerInstanceConfig, LocalUsageLedgerDefinition } from '../src/shared/channelTypes'
+import { localUsageLedgerDefinitionSchema } from '../src/shared/channelTypes'
+import type { LocalLedgerInstanceConfig, LocalLedgerTimeRule, LocalUsageLedgerDefinition } from '../src/shared/channelTypes'
 import type {
   UsageBucket,
   UsageProviderKind,
@@ -76,6 +77,7 @@ interface RateSpec {
   outputPerMillion: string
   cacheReadPerMillion?: string
   cacheWritePerMillion?: string
+  timeRules?: LocalLedgerTimeRule[]
 }
 
 function definition(
@@ -320,10 +322,13 @@ test('overlapping refreshes with different start times share exactly one scan', 
   expect(a.sources[0]?.status).toBe('ok')
   expect(b.sources[0]?.status).toBe('ok')
   expect(refreshCalls(usage)).toHaveLength(1)
-  expect(readCalls(usage)).toHaveLength(2)
-  // Each caller still reads its own exact [startedAt, now) window.
+  // First caller starts on the hour (1 read); second starts at 09:30 and splits
+  // into [09:30, 10:00) + [10:00, NOW) so no bucket straddles an hour boundary.
+  expect(readCalls(usage)).toHaveLength(3)
   const starts = readCalls(usage).map((call) => call.input.sinceTime)
-  expect(new Set(starts).size).toBe(2)
+  expect(starts).toContain(START)
+  expect(starts).toContain('2026-05-01T09:30:00.000Z')
+  expect(starts).toContain('2026-05-01T10:00:00.000Z')
 })
 
 test('a failed scan rejects every caller and never falls back to a stale summary marked ok', async () => {
@@ -435,4 +440,139 @@ test('sequential identical reads still trigger a fresh scan (no stale in-memory 
   await reader(START, NOW)
   await reader(START, NOW)
   expect(refreshCalls(usage)).toHaveLength(2)
+})
+
+test('applies overnight peak/off-peak timeRules in the configured IANA time zone', () => {
+  const peakOffPeakDef = definition({
+    'deepseek-v4.1-flash-1017': {
+      // 忙时（08:00–22:00 Asia/Shanghai）
+      inputPerMillion: '2.2',
+      outputPerMillion: '8.8',
+      cacheReadPerMillion: '0.04',
+      cacheWritePerMillion: '2.2',
+      timeRules: [{
+        // 闲时（22:00–08:00 Asia/Shanghai）
+        timeZone: 'Asia/Shanghai',
+        startHour: 22,
+        endHour: 8,
+        inputPerMillion: '1.1',
+        outputPerMillion: '4.4',
+        cacheReadPerMillion: '0.02',
+        cacheWritePerMillion: '1.1'
+      }]
+    }
+  })
+
+  // 2026-12-14 21:00 CST = 13:00 UTC (peak): 1M input (¥2.20) + 1M output (¥8.80) = ¥11.00
+  // 2026-12-14 22:00 CST = 14:00 UTC (off-peak): 1M input (¥1.10) + 1M output (¥4.40) = ¥5.50
+  // 2026-12-15 00:00 CST = 16:00 UTC (off-peak midnight wrap): 1M cacheRead (¥0.02) = ¥0.02
+  // 2026-12-15 07:00 CST = 23:00 UTC (off-peak): 1M output (¥4.40) = ¥4.40
+  // 2026-12-15 08:00 CST = 00:00 UTC (peak): 1M input (¥2.20) = ¥2.20
+  // Total spent = ¥23.12 -> ¥199.00 - ¥23.12 = ¥175.88
+  const data = summary([
+    bucket({ model: 'opencsg/deepseek-v4.1-flash-1017', hourStart: '2026-12-14T13:00:00.000Z', uncachedInputTokens: 1_000_000, outputTokens: 1_000_000 }),
+    bucket({ model: 'opencsg/deepseek-v4.1-flash-1017', hourStart: '2026-12-14T14:00:00.000Z', uncachedInputTokens: 1_000_000, outputTokens: 1_000_000 }),
+    bucket({ model: 'opencsg/deepseek-v4.1-flash-1017', hourStart: '2026-12-14T16:00:00.000Z', cachedInputTokens: 1_000_000 }),
+    bucket({ model: 'opencsg/deepseek-v4.1-flash-1017', hourStart: '2026-12-14T23:00:00.000Z', outputTokens: 1_000_000 }),
+    bucket({ model: 'opencsg/deepseek-v4.1-flash-1017', hourStart: '2026-12-15T00:00:00.000Z', uncachedInputTokens: 1_000_000 })
+  ])
+
+  const metric = calculateLocalLedger(
+    peakOffPeakDef,
+    config({ startedAt: '2026-12-14T05:00:00.000Z', initialBalanceCents: '19900' }),
+    data,
+    '2026-12-15T02:00:00.000Z'
+  )
+  expect(metric).toEqual({
+    kind: 'wallet_balance',
+    balances: [{ currency: 'CNY', totalCents: '17588' }],
+    estimated: true
+  })
+})
+
+test('supports weekday-filtered timeRules and exact non-half off-peak rates', () => {
+  const weekendDef = definition({
+    'deepseek-v4-pro': {
+      inputPerMillion: '9.9',
+      outputPerMillion: '29.7',
+      cacheReadPerMillion: '0.99',
+      timeRules: [{
+        timeZone: 'Asia/Shanghai',
+        weekdays: [0, 6],
+        startHour: 22,
+        endHour: 8,
+        inputPerMillion: '4.95',
+        outputPerMillion: '14.85',
+        cacheReadPerMillion: '0.49'
+      }]
+    }
+  })
+
+  // 2026-12-13 is Sunday (0) in Asia/Shanghai; 2026-12-14 is Monday (1).
+  // Sunday 22:00 CST (14:00 UTC) matches -> 1M cacheRead = ¥0.49
+  // Monday 22:00 CST (14:00 UTC) does not match weekdays [0, 6] -> base rate ¥0.99
+  const data = summary([
+    bucket({ model: 'opencsg/deepseek-v4-pro', hourStart: '2026-12-13T14:00:00.000Z', cachedInputTokens: 1_000_000 }),
+    bucket({ model: 'opencsg/deepseek-v4-pro', hourStart: '2026-12-14T14:00:00.000Z', cachedInputTokens: 1_000_000 })
+  ])
+
+  const metric = calculateLocalLedger(
+    weekendDef,
+    config({ startedAt: '2026-12-13T00:00:00.000Z', initialBalanceCents: '10000' }),
+    data,
+    '2026-12-15T00:00:00.000Z'
+  )
+  expect(metric).toMatchObject({ balances: [{ totalCents: '9852' }] })
+})
+
+test('aligns mid-hour startedAt to whole UTC hours and returns zero spent when startedAt >= now', async () => {
+  const usage = createFakeUsage()
+  const reader = createLocalUsageSummaryReader({ getSummary: usage.getSummary })
+
+  // Mid-hour start 05:33 UTC (13:33 CST) splits cleanly into [05:33, 06:00) + [06:00, 15:00).
+  await reader('2026-12-14T05:33:00.000Z', '2026-12-14T15:00:00.000Z')
+  expect(refreshCalls(usage)).toHaveLength(1)
+  const reads = readCalls(usage)
+  expect(reads).toHaveLength(2)
+  expect(reads[0]!.input.sinceTime).toBe('2026-12-14T05:33:00.000Z')
+  expect(reads[0]!.input.untilTime).toBe('2026-12-14T06:00:00.000Z')
+  expect(reads[1]!.input.sinceTime).toBe('2026-12-14T06:00:00.000Z')
+  expect(reads[1]!.input.untilTime).toBe('2026-12-14T15:00:00.000Z')
+
+  // Future startedAt yields empty buckets without invoking windowInput(sinceTime >= untilTime).
+  const futureSummary = await reader('2026-12-14T16:00:00.000Z', '2026-12-14T15:00:00.000Z')
+  expect(futureSummary.buckets).toEqual([])
+  expect(readCalls(usage)).toHaveLength(2)
+})
+
+test('rejects invalid timeZone or zero-length timeRules in localUsageLedgerDefinitionSchema', () => {
+  const badZone = definition({
+    'model-a': {
+      inputPerMillion: '2',
+      outputPerMillion: '4',
+      timeRules: [{
+        timeZone: 'Mars/Olympus',
+        startHour: 22,
+        endHour: 8,
+        inputPerMillion: '1',
+        outputPerMillion: '2'
+      }]
+    }
+  })
+  expect(localUsageLedgerDefinitionSchema.safeParse(badZone).success).toBe(false)
+
+  const sameHour = definition({
+    'model-a': {
+      inputPerMillion: '2',
+      outputPerMillion: '4',
+      timeRules: [{
+        timeZone: 'Asia/Shanghai',
+        startHour: 22,
+        endHour: 22,
+        inputPerMillion: '1',
+        outputPerMillion: '2'
+      }]
+    }
+  })
+  expect(localUsageLedgerDefinitionSchema.safeParse(sameHour).success).toBe(false)
 })

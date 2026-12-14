@@ -295,6 +295,41 @@ const ledgerModelPrefixSchema = z.string().trim().min(2).max(64)
 
 /** Decimal major-currency string per million tokens, at most 4 decimals, no sign/exponent. */
 const ledgerRateStringSchema = z.string().trim().regex(/^\d{1,10}(?:\.\d{1,4})?$/)
+
+function isValidIanaTimeZone(value: string): boolean {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: value })
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Optional time-of-day pricing override (e.g. OpenCSG 22:00–08:00 Asia/Shanghai off-peak).
+ * Uses explicit per-million decimal strings rather than floating multipliers so all ledger
+ * math remains exact BigInt arithmetic (even when off-peak rates are not an exact half).
+ */
+export const localLedgerTimeRuleSchema = z.strictObject({
+  timeZone: z.string().trim().min(1).max(64).refine(isValidIanaTimeZone, {
+    message: '时区必须是合法的 IANA 时区名称'
+  }),
+  /** Optional day-of-week filter: 0 = Sunday .. 6 = Saturday. Omitted means every day. */
+  weekdays: z.array(z.number().int().min(0).max(6)).min(1).max(7).optional(),
+  /** Inclusive local start hour (0..23). */
+  startHour: z.number().int().min(0).max(23),
+  /** Exclusive local end hour (0..23); wraps past midnight when startHour > endHour. */
+  endHour: z.number().int().min(0).max(23),
+  inputPerMillion: ledgerRateStringSchema,
+  outputPerMillion: ledgerRateStringSchema,
+  cacheReadPerMillion: ledgerRateStringSchema.optional(),
+  cacheWritePerMillion: ledgerRateStringSchema.optional()
+}).refine((rule) => rule.startHour !== rule.endHour, {
+  path: ['endHour'],
+  message: '峰谷时段的起止小时不能相同'
+})
+export type LocalLedgerTimeRule = z.infer<typeof localLedgerTimeRuleSchema>
+
 /**
  * A `rates` map key is matched verbatim and is never transformed: a `trim()` in a Zod v4 record
  * key schema rewrites the parsed key, so `{"model":1," model ":2}` would collapse into one entry
@@ -309,7 +344,9 @@ export const localLedgerRateSchema = z.strictObject({
   outputPerMillion: ledgerRateStringSchema,
   /** Omitted falls back to `inputPerMillion` (SPEC 026 §3.3.1). */
   cacheReadPerMillion: ledgerRateStringSchema.optional(),
-  cacheWritePerMillion: ledgerRateStringSchema.optional()
+  cacheWritePerMillion: ledgerRateStringSchema.optional(),
+  /** Optional time-of-day overrides evaluated in order; unmatched hours fall back to the base rate. */
+  timeRules: z.array(localLedgerTimeRuleSchema).max(8).optional()
 })
 export type LocalLedgerRate = z.infer<typeof localLedgerRateSchema>
 
