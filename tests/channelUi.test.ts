@@ -253,6 +253,20 @@ function voucherState(overrides: Partial<ChannelInstanceState> = {}): ChannelIns
   }
 }
 
+/* ------------------------------------------------------------------------------------------
+ * SPEC 030 §2.4 — the icons the host ships as verified `data:` URLs, keyed by channel id.
+ * ---------------------------------------------------------------------------------------- */
+
+/** A real 1×1 PNG, the same shape `verifyIcon` accepts. */
+const pngIcon = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+const svgIcon = `data:image/svg+xml;base64,${btoa(
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="#ff6a00"/></svg>'
+)}`
+
+function channelIcons(): Record<string, string> {
+  return { deepseek: pngIcon, 'aliyun-coupons': svgIcon, 'wallet-demo': svgIcon }
+}
+
 function report(overrides: Partial<ChannelsReport> = {}): ChannelsReport {
   return {
     definitions: [deepseek, aliyun],
@@ -263,6 +277,7 @@ function report(overrides: Partial<ChannelsReport> = {}): ChannelsReport {
     refreshing: false,
     catalog: [],
     installed: [],
+    channelIcons: channelIcons(),
     registry: {
       lastCheckedAt: null, lastSuccessAt: null, status: 'idle',
       updatedCount: 0, lastError: null, failureCount: 0
@@ -342,21 +357,25 @@ function manageReport(overrides: Partial<ChannelsReport> = {}): ChannelsReport {
       {
         id: 'deepseek', name: 'DeepSeek', version: '1.0.0', schemaVersion: 1, minAppVersion: '0.8.0',
         size: 1024, source: 'bundled', status: 'available',
+        description: '读取官方余额接口里的充值余额与赠金。',
         sha256: 'a'.repeat(64), grantFingerprint: null
       },
       {
         id: 'aliyun-coupons', name: '阿里云代金券', version: '1.0.0', schemaVersion: 1, minAppVersion: '0.8.0',
         size: 1024, source: 'bundled', status: 'available',
+        description: '查询中国站现金代金券余额与最早到期时间。',
         sha256: 'b'.repeat(64), grantFingerprint: null
       },
       {
         id: 'wallet-demo', name: '示例钱包', version: '1.2.0', schemaVersion: 1, minAppVersion: '0.8.0',
         size: 2048, source: 'registry', status: 'available',
+        description: '示例钱包接口，用来演示安装与权限确认。',
         sha256: 'c'.repeat(64), grantFingerprint: 'f'.repeat(64), grant: walletDemoGrant
       },
       {
         id: 'broken-one', name: '不兼容渠道', version: '2.0.0', schemaVersion: 1, minAppVersion: '9.0.0',
         size: 1024, source: 'registry', status: 'incompatible',
+        description: '需要更高版本的客户端。',
         sha256: 'd'.repeat(64), grantFingerprint: null
       }
     ],
@@ -634,6 +653,60 @@ describe('provider filter and external channels', () => {
   })
 })
 
+describe('channel marks come from the shipped icon (SPEC 030 §2.4)', () => {
+  const mark = (src?: string, size?: number) => ChannelMark({ src, size }) as ReactElement<any>
+
+  it('renders a verified PNG or SVG data URL as an image with no markup parsing', () => {
+    for (const src of [pngIcon, svgIcon]) {
+      const node = mark(src, 24)
+      expect(node.type).toBe('img')
+      expect(node.props.src).toBe(src)
+      expect(node.props.width).toBe(24)
+      expect(node.props.height).toBe(24)
+      expect(node.props.alt).toBe('')
+      expect(node.props['aria-hidden']).toBe('true')
+      expect(node.props.draggable).toBe(false)
+      expect(node.props.style).toEqual({ flex: 'none', objectFit: 'contain' })
+      expect(hasClass(node, 'channel-mark')).toBe(true)
+      expect(node.props.dangerouslySetInnerHTML).toBeUndefined()
+      expect(node.props.children).toBeUndefined()
+    }
+  })
+
+  it('falls back to the one neutral placeholder for a missing or untrusted value', () => {
+    const values = [
+      undefined,
+      '',
+      'https://example.com/icon.png',
+      'data:image/gif;base64,R0lGODlhAQABAAAAACw=',
+      'data:image/svg+xml;utf8,<svg><script>alert(1)</script></svg>',
+      'data:image/svg+xml;base64,<svg onload="alert(1)"/>'
+    ]
+    for (const value of values) {
+      const node = mark(value)
+      expect(node.type).toBe('svg')
+      expect(node.props['data-icon-fallback']).toBe('true')
+      expect(node.props.dangerouslySetInnerHTML).toBeUndefined()
+      expect(elements(node.props.children).filter((child) => child.type === 'path')).toHaveLength(2)
+    }
+  })
+
+  it('keeps no brand drawing: every channel without an icon renders the same placeholder', () => {
+    const none = mark(undefined, 18)
+    const rejected = mark('not-an-icon', 18)
+    expect(JSON.stringify(none.props)).toBe(JSON.stringify(rejected.props))
+    expect(none.props.stroke).toBe('#8b93a7')
+    expect(none.props.viewBox).toBe('0 0 24 24')
+    expect(none.props['data-icon-key']).toBeUndefined()
+  })
+
+  it('takes the size the caller asks for', () => {
+    expect(mark(undefined, 14).props.width).toBe(14)
+    expect(mark(svgIcon, 24).props.height).toBe(24)
+    expect(mark(undefined).props.width).toBe(18)
+  })
+})
+
 describe('account view external channel rows', () => {
   it('renders a single wallet account as one focused balance card', () => {
     const nodes = renderLimits(report({ states: [walletState()] }))
@@ -884,18 +957,18 @@ describe('settings external channels page', () => {
       .toBe('手动添加的账号凭据仅在本机加密保存。')
   })
 
-  it('hands 管理渠道 to the settings header: a bare back arrow, one title, no subtitle', () => {
+  it('hands 插件市场 to the settings header: a bare back arrow, one title, no subtitle', () => {
     hookState.channels = manageReport()
     const { render } = mountSettings('channels')
     const list = render()
     expect(byClass(list, 'settings-subtitle').map((node) => textOf(node.props.children)).join(''))
       .toBe('手动添加的账号凭据仅在本机加密保存。')
 
-    buttonByLabel(list, '管理渠道')!.props.onClick()
+    buttonByLabel(list, '插件市场')!.props.onClick()
     const managing = render()
     const heading = byClass(managing, 'settings-heading-back')
     expect(heading).toHaveLength(1)
-    expect(textOf(heading[0].props.children)).toBe('管理渠道')
+    expect(textOf(heading[0].props.children)).toBe('插件市场')
     expect(byClass(managing, 'settings-subtitle')).toHaveLength(0)
     // The page itself no longer repeats the title, and its tools sit on one row.
     const head = byClass(managing, 'channels-manage-head')
@@ -903,6 +976,10 @@ describe('settings external channels page', () => {
     expect(textOf(head[0].props.children)).not.toContain('返回')
     expect(byClass(managing, 'channels-manage-title')).toHaveLength(0)
     expect(textOf(byClass(managing, 'channels-manage-status')[0].props.children)).toContain('上次检查')
+    // SPEC 030 §2.4 — the head row starts with the two tabs, the market one selected by default.
+    const tabs = byClass(managing, 'channel-tab')
+    expect(tabs.map((node) => textOf(node.props.children).trim())).toEqual(['插件市场', '已安装 (2)'])
+    expect(tabs.map((node) => node.props['aria-selected'])).toEqual([true, false])
 
     buttonByLabel(managing, '返回外部渠道')!.props.onClick()
     const back = render()
@@ -1166,33 +1243,70 @@ describe('local ledger and registry copy (SPEC 026)', () => {
   })
 })
 
-describe('rule-library management view (SPEC 026 §4)', () => {
+describe('插件市场 view (SPEC 026 §4 / SPEC 030 §2.4)', () => {
   beforeEach(() => {
     hookState.channels = manageReport()
   })
 
   function openManage() {
-    const open = buttonByLabel(renderPanel(), '管理渠道')!
+    const open = buttonByLabel(renderPanel(), '插件市场')!
     open.props.onClick()
     return renderPanel()
   }
 
-  it('lists installed rows first with source labels, reasons and the last check time', () => {
+  const rowNames = (nodes: readonly ReactElement<any>[]) => byClass(nodes, 'channel-catalog-row')
+    .map((row) => textOf(byClass(elements(row.props.children), 'channel-catalog-name')[0].props.children))
+  const rowMark = (row: ReactElement<any>) => byClass(elements(row.props.children), 'channel-mark')[0]
+  const searchInput = (nodes: readonly ReactElement<any>[]) =>
+    nodes.find((node) => node.type === 'input' && hasClass(node, 'channels-search-input'))!
+
+  it('opens on 插件市场 with every catalog entry, its shipped icon and its introduction', () => {
     const nodes = openManage()
+    const tabs = byClass(nodes, 'channel-tab')
+    expect(tabs.map((node) => textOf(node.props.children).trim())).toEqual(['插件市场', '已安装 (2)'])
+    expect(tabs.map((node) => node.props['aria-selected'])).toEqual([true, false])
+
     const rows = byClass(nodes, 'channel-catalog-row')
-    const names = rows.map((row) =>
-      textOf(byClass(elements(row.props.children), 'channel-catalog-name')[0].props.children))
-    expect(names).toEqual(['DeepSeek', '阿里云代金券', '示例钱包', '不兼容渠道'])
-    expect(rows.filter((row) => row.props['data-installed'] === 'true')).toHaveLength(2)
-    const sources = byClass(nodes, 'channel-catalog-source').map((node) => textOf(node.props.children))
-    expect(sources).toEqual(['内置', '内置', '规则库', '规则库'])
-    expect(textOf(byClass(nodes, 'channels-manage-status')[0].props.children)).toContain('上次检查')
-    expect(textOf(nodes)).toContain('当前版本不支持该渠道')
-    // Installed rows offer 卸载; only the available catalog entry offers 安装.
-    expect(nodes.filter((node) => node.type === 'button' && textOf(node.props.children).trim() === '卸载')).toHaveLength(2)
+    expect(rowNames(nodes)).toEqual(['DeepSeek', '阿里云代金券', '示例钱包', '不兼容渠道'])
+    // The row draws exactly what the host verified: a PNG for one channel, an SVG for another,
+    // and the neutral placeholder for an entry the host has no icon for.
+    expect(rowMark(rows[0]).type).toBe('img')
+    expect(rowMark(rows[0]).props.src).toBe(pngIcon)
+    expect(rowMark(rows[2]).props.src).toBe(svgIcon)
+    expect(rowMark(rows[3]).type).toBe('svg')
+    expect(rowMark(rows[3]).props['data-icon-fallback']).toBe('true')
+    // One introduction line per row, straight from the signed entry.
+    expect(textOf(rows[2].props.children)).toContain('示例钱包接口，用来演示安装与权限确认。')
+    expect(textOf(rows[1].props.children)).toContain('查询中国站现金代金券余额与最早到期时间。')
+    // Installed entries stay listed but only say 已安装; 安装 appears once, 卸载 not at all.
+    expect(byClass(nodes, 'channel-catalog-installed').map((node) => textOf(node.props.children)))
+      .toEqual(['已安装', '已安装'])
     expect(nodes.filter((node) => node.type === 'button' && textOf(node.props.children).trim() === '安装')).toHaveLength(1)
+    expect(nodes.filter((node) => node.type === 'button' && textOf(node.props.children).trim() === '卸载')).toHaveLength(0)
+    expect(textOf(nodes)).toContain('当前版本不支持该渠道')
+    expect(textOf(byClass(nodes, 'channels-manage-status')[0].props.children)).toContain('上次检查')
     // No unrelated explanatory labels are added to the catalog rows.
     expect(textOf(nodes)).not.toContain('可用')
+  })
+
+  it('switches to 已安装 with the local records, the source pill and 卸载', () => {
+    byClass(openManage(), 'channel-tab')[1].props.onClick()
+    const nodes = renderPanel()
+    expect(byClass(nodes, 'channel-tab').map((node) => node.props['aria-selected'])).toEqual([false, true])
+
+    const rows = byClass(nodes, 'channel-catalog-row')
+    expect(rowNames(nodes)).toEqual(['DeepSeek', '阿里云代金券'])
+    expect(byClass(nodes, 'channel-catalog-source').map((node) => textOf(node.props.children)))
+      .toEqual(['内置', '内置'])
+    expect(byClass(nodes, 'channel-catalog-installed')).toHaveLength(0)
+    expect(nodes.filter((node) => node.type === 'button' && textOf(node.props.children).trim() === '卸载')).toHaveLength(2)
+    expect(nodes.filter((node) => node.type === 'button' && textOf(node.props.children).trim() === '安装')).toHaveLength(0)
+    expect(rowMark(rows[1]).props.src).toBe(svgIcon)
+    // The introduction still follows the record through its catalog entry.
+    expect(textOf(rows[0].props.children)).toContain('读取官方余额接口里的充值余额与赠金。')
+
+    byClass(nodes, 'channel-tab')[0].props.onClick()
+    expect(rowNames(renderPanel())).toEqual(['DeepSeek', '阿里云代金券', '示例钱包', '不兼容渠道'])
   })
 
   it('gives every source the one quiet pill and warns that a local rule never self-updates', () => {
@@ -1205,16 +1319,46 @@ describe('rule-library management view (SPEC 026 §4)', () => {
         }
       ]
     })
-    const nodes = openManage()
-    const sources = byClass(nodes, 'channel-catalog-source')
-    expect(sources.map((node) => textOf(node.props.children)))
-      .toEqual(['内置', '内置', '本地导入', '规则库', '规则库'])
+    byClass(openManage(), 'channel-tab')[1].props.onClick()
+    const sources = byClass(renderPanel(), 'channel-catalog-source')
+    expect(sources.map((node) => textOf(node.props.children))).toEqual(['内置', '内置', '本地'])
     const local = sources.filter((node) => node.props['data-source'] === 'local')
     expect(local).toHaveLength(1)
-    expect(local[0].props.title).toBe('旧版手动导入的本地规则，请卸载后从规则库安装对应渠道。')
-    // Only the local row carries the promise; the other two stay silent.
+    expect(local[0].props.title).toBe('旧版手动导入的本地规则，请卸载后从插件市场安装对应渠道。')
+    // Only the local row carries the promise; the others stay silent.
     expect(sources.filter((node) => node.props['data-source'] !== 'local')
       .every((node) => node.props.title === undefined)).toBe(true)
+  })
+
+  it('filters by name, id or introduction and says 没有匹配的插件 when nothing is left', () => {
+    const nodes = openManage()
+    expect(searchInput(nodes).props.placeholder).toBe('搜索插件名称或简介...')
+
+    searchInput(nodes).props.onChange({ currentTarget: { value: '示例钱包' } })
+    expect(rowNames(renderPanel())).toEqual(['示例钱包'])
+
+    searchInput(renderPanel()).props.onChange({ currentTarget: { value: 'BROKEN' } })
+    expect(rowNames(renderPanel())).toEqual(['不兼容渠道'])
+
+    searchInput(renderPanel()).props.onChange({ currentTarget: { value: '代金券余额' } })
+    expect(rowNames(renderPanel())).toEqual(['阿里云代金券'])
+
+    searchInput(renderPanel()).props.onChange({ currentTarget: { value: '  ' } })
+    expect(rowNames(renderPanel())).toEqual(['DeepSeek', '阿里云代金券', '示例钱包', '不兼容渠道'])
+
+    searchInput(renderPanel()).props.onChange({ currentTarget: { value: 'zzz' } })
+    const empty = renderPanel()
+    expect(rowNames(empty)).toEqual([])
+    expect(textOf(empty)).toContain('没有匹配的插件')
+  })
+
+  it('never hides an installed row from the search, and keeps the filter across tabs', () => {
+    const nodes = openManage()
+    searchInput(nodes).props.onChange({ currentTarget: { value: 'deepseek' } })
+    byClass(renderPanel(), 'channel-tab')[1].props.onClick()
+    const installed = renderPanel()
+    expect(rowNames(installed)).toEqual(['DeepSeek'])
+    expect(searchInput(installed).props.value).toBe('deepseek')
   })
 
   it('asks for no network permission when the signed entry is a local estimate ledger', () => {
@@ -1272,14 +1416,20 @@ describe('rule-library management view (SPEC 026 §4)', () => {
   })
 
   it('shows the exact request and credential in the install dialog and re-asks on registry_entry_changed', async () => {
-    buttonByLabel(renderPanel(), '管理渠道')!.props.onClick()
+    buttonByLabel(renderPanel(), '插件市场')!.props.onClick()
     buttonByLabel(renderPanel(), '安装')!.props.onClick()
     const dialog = renderPanel().find((node) => node.props?.role === 'dialog')!
     const dialogText = textOf(dialog.props.children)
     expect(dialogText).toContain('示例钱包')
     expect(dialogText).toContain('v1.2.0')
+    expect(dialogText).toContain('示例钱包接口，用来演示安装与权限确认。')
     expect(dialogText).toContain('https://wallet.example.com/balance')
     expect(dialogText).toContain('apiKey')
+    // SPEC 030 §2.4 — the dialog header draws the same shipped icon, never a brand drawing.
+    const head = byClass(elements(dialog.props.children), 'channel-dialog-head')[0]
+    const headMark = byClass(elements(head.props.children), 'channel-mark')[0]
+    expect(headMark.type).toBe('img')
+    expect(headMark.props.src).toBe(svgIcon)
 
     hookState.registry.install.mockRejectedValueOnce(new Error('channels: registry_entry_changed'))
     hookState.registry.reload.mockImplementationOnce(async () => {
@@ -1309,7 +1459,7 @@ describe('rule-library management view (SPEC 026 §4)', () => {
   }
 
   it('submits the version and permission it showed even when the catalog updates behind the dialog', async () => {
-    buttonByLabel(renderPanel(), '管理渠道')!.props.onClick()
+    buttonByLabel(renderPanel(), '插件市场')!.props.onClick()
     buttonByLabel(renderPanel(), '安装')!.props.onClick()
     expect(textOf(dialogOf(renderPanel()).props.children)).toContain('v1.2.0')
 
@@ -1343,7 +1493,7 @@ describe('rule-library management view (SPEC 026 §4)', () => {
   })
 
   it('re-locks the refreshed row after registry_entry_changed and waits for a second click', async () => {
-    buttonByLabel(renderPanel(), '管理渠道')!.props.onClick()
+    buttonByLabel(renderPanel(), '插件市场')!.props.onClick()
     buttonByLabel(renderPanel(), '安装')!.props.onClick()
 
     const moved = manageReport({
@@ -1375,7 +1525,7 @@ describe('rule-library management view (SPEC 026 §4)', () => {
   })
 
   it('never installs the old snapshot when the entry disappeared after registry_entry_changed', async () => {
-    buttonByLabel(renderPanel(), '管理渠道')!.props.onClick()
+    buttonByLabel(renderPanel(), '插件市场')!.props.onClick()
     buttonByLabel(renderPanel(), '安装')!.props.onClick()
 
     const withoutEntry = manageReport({
@@ -1391,12 +1541,14 @@ describe('rule-library management view (SPEC 026 §4)', () => {
     expect(hookState.registry.install).toHaveBeenCalledTimes(1)
     const nodes = renderPanel()
     expect(nodes.some((node) => node.props?.role === 'dialog')).toBe(false)
-    expect(textOf(nodes)).toContain('该渠道已不在规则库中，无法安装。')
+    expect(textOf(nodes)).toContain('该渠道已不在插件市场中，无法安装。')
     expect(buttonByLabel(nodes, '确认安装')).toBeUndefined()
   })
 
   it('keeps both uninstall guards actionable', async () => {
-    buttonByLabel(renderPanel(), '管理渠道')!.props.onClick()
+    buttonByLabel(renderPanel(), '插件市场')!.props.onClick()
+    // 卸载 lives on the 已安装 tab, next to the record it removes.
+    byClass(renderPanel(), 'channel-tab')[1].props.onClick()
     hookState.registry.uninstall.mockRejectedValueOnce(new Error('channels: has_manual_instances'))
     buttonByLabel(renderPanel(), '卸载')!.props.onClick()
     await flush()
@@ -1461,18 +1613,6 @@ describe('local estimate form and presentation (SPEC 026 §4 / SPEC 029 §2.4)',
     byClass(renderPanel(), 'channels-add')[0].props.onClick({ currentTarget: {} })
     const form = renderPanel().find((node) => node.type === 'form')!
     expect(textOf(form.props.children)).toContain('起始余额（美元）')
-  })
-
-  it('draws its own brand mark for the opencsg icon key', () => {
-    const opencsg = { ...localChannel, iconKey: 'opencsg' } as ChannelDefinition
-    const mark = elements(ChannelMark({ definition: opencsg, size: 18 }))[0]
-    expect(mark.props['data-icon-key']).toBe('opencsg')
-    expect(mark.props.viewBox).toBe('0 0 24 24')
-    expect(mark.props.stroke).toBe(opencsg.color)
-    const shapes = elements(mark.props.children)
-    // 中心饱满粗体 O + 上下对称短刻度 + 上下对称双圆弧
-    expect(shapes.filter((node) => node.type === 'rect')).toHaveLength(1)
-    expect(shapes.filter((node) => node.type === 'path')).toHaveLength(4)
   })
 
   it('marks the estimate and the insufficient local usage in the account view', () => {

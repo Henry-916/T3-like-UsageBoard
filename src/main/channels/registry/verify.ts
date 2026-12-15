@@ -9,8 +9,10 @@ import {
 import type {
   AnyChannelDefinition,
   ChannelDefinition,
+  ChannelIconMime,
   ChannelRegistryEntry,
   ChannelRegistryGrant,
+  ChannelRegistryIcon,
   ChannelRegistryIndex
 } from '../../../shared/channelTypes'
 import {
@@ -48,6 +50,7 @@ export type RegistryVerifyErrorCode =
   | 'definition_invalid'
   | 'definition_mismatch'
   | 'definition_denied'
+  | 'invalid_icon'
 
 /** Thrown for every rejected index/rule; `code` is a safe diagnostic, never upstream content. */
 export class RegistryVerifyError extends Error {
@@ -118,6 +121,107 @@ function signatureIsValid(bytes: Buffer, signature: Buffer, publicKeyPem: string
 
 function sha256Hex(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex')
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * SPEC 030 §2.2 — plugin icons (PNG / inert SVG, pinned by sha256 + size)
+ * ---------------------------------------------------------------------------------------------- */
+
+/** Hard cap from SPEC 030 §2.2; mirrored by `channelRegistryIconSchema.size`. */
+export const MAX_REGISTRY_ICON_BYTES = 32_768
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+
+/**
+ * Active content, external references and remote fetches are rejected outright: an icon renders
+ * through `<img src="data:...">` in a sandboxed surface, and an inert image is all it may ever be.
+ * The patterns run on the bytes after the exact SVG namespace declaration was stripped.
+ */
+const SVG_FORBIDDEN_PATTERNS: readonly RegExp[] = [
+  /<!doctype/i,
+  /<!entity/i,
+  /<\s*(?:script|foreignobject|iframe|object|embed|image|use|style|audio|video|animate|set)\b/i,
+  /(?:\s|\/)on[a-z]+\s*=/i,
+  /\b(?:xlink:)?href\s*=/i,
+  /\b(?:javascript|vbscript|data)\s*:/i,
+  /https?:\/\//i,
+  /@import\b/i
+]
+
+/** `'image/png' -> 'png'`, `'image/svg+xml' -> 'svg'` — the only two stored icon extensions. */
+export function iconExtensionForMime(mime: ChannelIconMime): 'png' | 'svg' {
+  return mime === 'image/png' ? 'png' : 'svg'
+}
+
+function verifyPngIcon(bytes: Buffer): void {
+  if (bytes.length < PNG_SIGNATURE.length || !bytes.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)) {
+    throw new RegistryVerifyError('invalid_icon', 'PNG 图标缺少合法文件头')
+  }
+}
+
+function verifySvgIcon(bytes: Buffer): void {
+  if (bytes.includes(0)) {
+    throw new RegistryVerifyError('invalid_icon', 'SVG 图标包含 NUL 字节')
+  }
+  let text: string
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+  } catch {
+    throw new RegistryVerifyError('invalid_icon', 'SVG 图标不是合法 UTF-8')
+  }
+  // Only the exact namespace declaration is allowed to carry a URL; everything else stays banned.
+  const stripped = text.replace(
+    /(?<=\s)xmlns=(["'])http:\/\/www\.w3\.org\/2000\/svg\1(?=[\s/>])/g,
+    ''
+  )
+  const trimmed = stripped.trim()
+  if (!trimmed.startsWith('<svg') || !trimmed.endsWith('</svg>')) {
+    throw new RegistryVerifyError('invalid_icon', 'SVG 图标不是以 <svg> 开头的文档')
+  }
+  for (const pattern of SVG_FORBIDDEN_PATTERNS) {
+    if (pattern.test(trimmed)) {
+      throw new RegistryVerifyError('invalid_icon', 'SVG 图标包含被禁止的内容或外部引用')
+    }
+  }
+}
+
+/**
+ * Verifies one plugin icon against its signed metadata and returns the exact bytes.
+ *
+ * Order mirrors `verifyDefinition`: size first (the cheap structural bound), then the signed
+ * digest, then the format-specific structure. A tampered, oversized or crafted icon therefore
+ * never reaches the renderer, and the digest the user's index pinned is the digest of the bytes
+ * that get displayed.
+ */
+export function verifyIcon(bytes: Buffer, meta: ChannelRegistryIcon): Buffer {
+  if (!Buffer.isBuffer(bytes) || bytes.length === 0) {
+    throw new RegistryVerifyError('invalid_icon', '图标内容为空')
+  }
+  if (bytes.length !== meta.size) {
+    throw new RegistryVerifyError('invalid_icon', '图标字节数与目录声明不一致')
+  }
+  if (bytes.length > MAX_REGISTRY_ICON_BYTES) {
+    throw new RegistryVerifyError('invalid_icon', `图标超过 ${MAX_REGISTRY_ICON_BYTES} 字节上限`)
+  }
+  if (sha256Hex(bytes) !== meta.sha256) {
+    throw new RegistryVerifyError('invalid_icon', '图标摘要与目录声明不一致')
+  }
+  switch (meta.mime) {
+    case 'image/png':
+      verifyPngIcon(bytes)
+      break
+    case 'image/svg+xml':
+      verifySvgIcon(bytes)
+      break
+    default:
+      throw new RegistryVerifyError('invalid_icon', '不支持的图标格式')
+  }
+  return bytes
+}
+
+/** SPEC 030 §2.1 — the exact `data:` URL shape the renderer accepts (`img-src 'self' data:`). */
+export function iconToDataUrl(bytes: Buffer, mime: ChannelIconMime): string {
+  return `data:${mime};base64,${bytes.toString('base64')}`
 }
 
 /* ------------------------------------------------------------------------------------------------

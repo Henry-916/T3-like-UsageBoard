@@ -1,17 +1,18 @@
-import { ArrowLeft, Check, Copy, Eye, EyeOff, ExternalLink, LoaderCircle, Plus, RefreshCw, Trash2 } from 'lucide-react'
+import { ArrowLeft, Check, Copy, Eye, EyeOff, ExternalLink, LoaderCircle, Plus, RefreshCw, Search, Trash2 } from 'lucide-react'
 import {
   Fragment, useCallback, useEffect, useId, useLayoutEffect, useRef, useState,
   type FormEvent, type Ref
 } from 'react'
 import type {
-  AnyChannelDefinition, ChannelDefinition, ChannelsReport, SaveChannelInput
+  AnyChannelDefinition, ChannelsReport, SaveChannelInput
 } from '../../shared/channelTypes'
 import {
-  catalogStatusText, channelAccountName, channelCheckText, channelGuideLinkOpenable, channelLedgerConfig,
-  channelMarkDefinition, channelMetricEstimated, channelPermissionSummary, channelSourceLabel, channelUpdatedText,
-  installedStatusText, isLocalChannelDefinition, isRegistryEntryChanged, ledgerBalanceCents, ledgerBalanceInput,
+  catalogStatusText, channelAccountName, channelCheckText, channelDescription, channelGuideLinkOpenable,
+  channelIconUrl, channelInstalledRows, channelLedgerConfig, channelMarketRows,
+  channelMetricEstimated, channelPermissionSummary, channelSourceLabel, channelUpdatedText, filterChannelRows,
+  isLocalChannelDefinition, isRegistryEntryChanged, ledgerBalanceCents, ledgerBalanceInput,
   ledgerDateTimeInput, ledgerStartedAtIso, registryResultText, uninstallErrorText,
-  type ChannelLedgerConfig
+  type ChannelLedgerConfig, type ChannelMarketTab
 } from '../channelPresentation'
 import { useChannelsData } from '../hooks/useChannelsData'
 import { ChannelMark } from './ChannelMark'
@@ -109,9 +110,6 @@ function statusOf(state: ChannelState): { tone: Tone; text: string } {
   return at ? { tone: 'quiet', text: at } : { tone: 'quiet', text: '等待首次刷新' }
 }
 
-/** The generic host mark for a catalog entry whose definition is not on this machine yet. */
-const unknownChannelMark = { color: '#8b93a7', iconKey: 'generic' } as ChannelDefinition
-
 function ChannelRow({ state, expanded, busy, estimated, onEdit, onToggle, onPin, onRemove, onRemoved }: {
   state: ChannelState
   expanded: boolean
@@ -198,20 +196,6 @@ function ChannelRow({ state, expanded, busy, estimated, onEdit, onToggle, onPin,
   )
 }
 
-/** One row of 管理渠道: installed entries first, then the installable catalog. */
-interface CatalogRowView {
-  id: string
-  name: string
-  version: string
-  source: string
-  installed: boolean
-  statusText: string | null
-  installable: boolean
-  entryStatus: string | undefined
-  /** The catalog row to lock into the install dialog; absent for a local or legacy record. */
-  entry: CatalogEntry | null
-}
-
 type CatalogEntry = ChannelsReport['catalog'][number]
 
 /**
@@ -255,6 +239,9 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange, managing, onMa
   const [installNotice, setInstallNotice] = useState('')
   const [installing, setInstalling] = useState(false)
   const [uninstallingId, setUninstallingId] = useState<string | null>(null)
+  // SPEC 030 §2.4 — the 插件市场 view: two tabs and one live filter over name/id/description.
+  const [marketTab, setMarketTab] = useState<ChannelMarketTab>('market')
+  const [search, setSearch] = useState('')
   const formId = useId()
   const nameField = useRef<HTMLInputElement>(null)
   const credentialFields = useRef(new Map<string, HTMLInputElement>())
@@ -666,7 +653,7 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange, managing, onMa
     )
   }
 
-  /* ---------------------------------- SPEC 026 §4: 管理渠道 ---------------------------------- */
+  /* ------------------------ SPEC 026 §4 / SPEC 030 §2.4: 插件市场 ------------------------ */
 
   async function checkRegistry() {
     if (!registry || checking) return
@@ -709,7 +696,7 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange, managing, onMa
         if (!next) {
           // The entry is gone: never fall through to installing the old snapshot.
           setInstallTarget(null)
-          setActionError('该渠道已不在规则库中，无法安装。')
+          setActionError('该渠道已不在插件市场中，无法安装。')
           return
         }
         setInstallTarget(lockCatalogEntry(next))
@@ -736,59 +723,43 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange, managing, onMa
   }
 
   function renderManage(activeReport: ChannelsReport) {
-    const catalog: CatalogEntry[] = activeReport.catalog ?? []
-    const installed = activeReport.installed ?? []
-    const catalogById = new Map(catalog.map((entry) => [entry.id, entry]))
-    const installedIdSet = new Set([
-      ...installed.map((record) => record.id),
-      // An installed channel without a catalog row (a local import) still never offers 安装.
-      ...activeReport.installedChannelIds
-    ])
+    const installedRows = channelInstalledRows(activeReport)
+    const marketRows = channelMarketRows(activeReport)
+    const rows = filterChannelRows(marketTab === 'installed' ? installedRows : marketRows, search)
     const definitionById = new Map(definitions.map((definition) => [definition.id, definition]))
-    const rows: CatalogRowView[] = [
-      ...installed.map((record) => ({
-        id: record.id,
-        name: record.name,
-        version: record.version,
-        source: record.source,
-        installed: true,
-        statusText: installedStatusText(record),
-        installable: false,
-        entryStatus: catalogById.get(record.id)?.status,
-        entry: catalogById.get(record.id) ?? null
-      })),
-      ...catalog.filter((entry) => !installedIdSet.has(entry.id)).map((entry) => ({
-        id: entry.id,
-        name: entry.name,
-        version: entry.version,
-        source: entry.source,
-        installed: false,
-        statusText: catalogStatusText(entry),
-        installable: entry.status === 'available',
-        entryStatus: entry.status,
-        entry
-      }))
-    ]
     // The dialog renders this snapshot, never the live catalog row.
     const target = installTarget
     const targetDefinition = target ? definitionById.get(target.id) ?? null : null
     const permission = target ? channelPermissionSummary(target, targetDefinition) : null
+    const targetDescription = channelDescription(target)
+    const tabId = (tab: ChannelMarketTab) => `${formId}-${tab}-tab`
+    const panelId = `${formId}-market-panel`
+    const emptyText = search.trim()
+      ? '没有匹配的插件'
+      : marketTab === 'installed' ? '尚未安装任何插件。' : '市场暂时没有插件。'
 
     return (
       <div className="channels-manage">
         <div className="channels-manage-head">
-          {hostManaged ? (
-            <p className="channels-manage-status">{channelCheckText(activeReport.registry?.lastCheckedAt)}</p>
-          ) : (
+          {!hostManaged && (
             <div className="channels-manage-title">
               <button type="button" className="action-button channels-back" disabled={busyWrite}
                 onClick={() => showView('accounts')}>
                 <ArrowLeft size={13} aria-hidden="true" />返回
               </button>
-              <strong>管理渠道</strong>
+              <strong>插件市场</strong>
             </div>
           )}
+          <div className="channel-tabs segmented" role="tablist" aria-label="插件视图">
+            <button type="button" id={tabId('market')} role="tab" className="channel-tab"
+              aria-selected={marketTab === 'market'} aria-controls={panelId}
+              onClick={() => setMarketTab('market')}>插件市场</button>
+            <button type="button" id={tabId('installed')} role="tab" className="channel-tab"
+              aria-selected={marketTab === 'installed'} aria-controls={panelId}
+              onClick={() => setMarketTab('installed')}>已安装 ({installedRows.length})</button>
+          </div>
           <div className="channels-manage-actions">
+            <span className="channels-manage-status">{channelCheckText(activeReport.registry?.lastCheckedAt)}</span>
             <button type="button" className="action-button" disabled={checking || installing}
               onClick={() => void checkRegistry()}>
               {checking
@@ -798,58 +769,68 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange, managing, onMa
             </button>
           </div>
         </div>
-        {!hostManaged && (
-          <p className="channels-manage-status">{channelCheckText(activeReport.registry?.lastCheckedAt)}</p>
-        )}
+        <div className="channels-search">
+          <Search size={13} aria-hidden="true" />
+          <input type="search" className="channels-search-input" value={search} autoComplete="off"
+            spellCheck={false} placeholder="搜索插件名称或简介..." aria-label="搜索插件"
+            onChange={(event) => setSearch(event.currentTarget.value)} />
+        </div>
         {registryNote && <p className="channels-manage-note" role="status">{registryNote}</p>}
 
-        <ul className="channel-catalog">
-          {rows.map((row) => (
-            <li key={row.id} className="channel-catalog-row" data-installed={row.installed ? 'true' : undefined}
-              data-status={row.entryStatus}>
-              <ChannelMark definition={definitionById.has(row.id)
-                ? channelMarkDefinition(definitionById.get(row.id)!)
-                : unknownChannelMark} size={22} />
-              <div className="channel-catalog-ident">
-                <span className="channel-catalog-name">{row.name}</span>
-                <span className="channel-catalog-meta">
-                  <span className="channel-catalog-version">v{row.version}</span>
-                  {/* Legacy local records never auto-update; point to the rule library instead. */}
-                  <span className="channel-catalog-source" data-source={row.source}
-                    title={row.source === 'local' ? '旧版手动导入的本地规则，请卸载后从规则库安装对应渠道。' : undefined}>
-                    {channelSourceLabel(row.source)}
+        <div className="channel-catalog-panel" id={panelId} role="tabpanel" aria-labelledby={tabId(marketTab)}>
+          <ul className="channel-catalog">
+            {rows.map((row) => (
+              <li key={row.id} className="channel-catalog-row" data-installed={row.installed ? 'true' : undefined}
+                data-status={row.entry?.status}>
+                <ChannelMark src={row.iconUrl ?? undefined} size={24} />
+                <div className="channel-catalog-ident">
+                  <span className="channel-catalog-name">{row.name}</span>
+                  <span className="channel-catalog-meta">
+                    <span className="channel-catalog-version">v{row.version}</span>
+                    {marketTab === 'installed' && (
+                      // Legacy local records never auto-update; point to the market instead.
+                      <span className="channel-catalog-source" data-source={row.source}
+                        title={row.source === 'local' ? '旧版手动导入的本地规则，请卸载后从插件市场安装对应渠道。' : undefined}>
+                        {channelSourceLabel(row.source)}
+                      </span>
+                    )}
+                    {row.statusText && <span className="channel-catalog-status">{row.statusText}</span>}
                   </span>
-                </span>
-                {row.statusText && <span className="channel-catalog-status">{row.statusText}</span>}
-              </div>
-              <div className="channel-catalog-actions">
-                {row.installed ? (
-                  <button type="button" className="channel-catalog-uninstall" disabled={uninstallingId !== null || installing}
-                    onClick={() => void uninstallRecord(row.id)}>卸载</button>
-                ) : row.installable && row.entry ? (
-                  <button type="button" className="action-button primary-action" disabled={installing}
-                    onClick={() => {
-                      setInstallNotice('')
-                      // Lock what the dialog will show and the two values it will submit.
-                      setInstallTarget(lockCatalogEntry(row.entry!))
-                    }}>安装</button>
-                ) : null}
-              </div>
-            </li>
-          ))}
-        </ul>
+                  {row.description && <span className="channel-catalog-desc">{row.description}</span>}
+                </div>
+                <div className="channel-catalog-actions">
+                  {row.installed ? (marketTab === 'installed' ? (
+                    <button type="button" className="channel-catalog-uninstall" disabled={uninstallingId !== null || installing}
+                      onClick={() => void uninstallRecord(row.id)}>卸载</button>
+                  ) : (
+                    <span className="channel-catalog-installed">已安装</span>
+                  )) : row.installable && row.entry ? (
+                    <button type="button" className="action-button primary-action" disabled={installing}
+                      onClick={() => {
+                        setInstallNotice('')
+                        // Lock what the dialog will show and the two values it will submit.
+                        setInstallTarget(lockCatalogEntry(row.entry!))
+                      }}>安装</button>
+                  ) : null}
+                </div>
+              </li>
+            ))}
+          </ul>
+          {rows.length === 0 && <p className="channel-catalog-empty">{emptyText}</p>}
+        </div>
 
         {target && (
           <section className="channel-dialog" role="dialog" aria-label={`安装 ${target.name}`}>
             <div className="channel-dialog-head">
-              <ChannelMark definition={targetDefinition
-                ? channelMarkDefinition(targetDefinition)
-                : unknownChannelMark} size={20} />
-              <strong>安装「{target.name}」</strong>
+              <ChannelMark src={channelIconUrl(activeReport, target.id)} size={22} />
+              <div className="channel-dialog-title">
+                <strong>安装「{target.name}」</strong>
+                <span className="channel-dialog-version">v{target.version}</span>
+              </div>
             </div>
+            {targetDescription && <p className="channel-dialog-desc">{targetDescription}</p>}
             <dl className="channel-dialog-meta">
               <div><dt>来源</dt><dd>{channelSourceLabel(target.source)}</dd></div>
-              <div><dt>版本</dt><dd>v{target.version}</dd></div>
               {target.kind === 'local_usage_ledger' ? (
                 <div><dt>权限</dt><dd>仅读取本机 OpenCode 用量</dd></div>
               ) : permission && (
@@ -896,7 +877,7 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange, managing, onMa
         <div className="channels-viewbar">
           <button type="button" className="action-button channels-manage"
             onClick={() => { if (canLeaveForm()) showView('manage') }}>
-            管理渠道
+            插件市场
           </button>
         </div>
       )}
@@ -912,7 +893,7 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange, managing, onMa
         return (
           <section key={definition.id} className="channels-group" aria-labelledby={headingId}>
             <header className="channels-group-head">
-              <ChannelMark definition={channelMarkDefinition(definition)} size={26} />
+              <ChannelMark src={channelIconUrl(report, definition.id)} color={definition.color} size={26} />
               <div className="channels-group-ident">
                 <strong id={headingId}>{definition.name}</strong>
                 <span>{instances.length > 0 ? `${instances.length} 个账号 · ` : ''}{refreshLabel(definition.refreshIntervalSec)}</span>

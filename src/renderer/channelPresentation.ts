@@ -30,12 +30,27 @@ export function isLocalChannelDefinition(
   return isLocalUsageLedgerDefinition(definition)
 }
 
-/**
- * `ChannelMark` only reads `color` and `iconKey`, which every definition branch carries.
- * This keeps the shared mark component out of the remote/local split.
- */
-export function channelMarkDefinition(definition: AnyChannelDefinition): ChannelDefinition {
-  return { color: definition.color, iconKey: definition.iconKey } as ChannelDefinition
+/* --------------------------------------------------------------------------------------------
+ * SPEC 030 §2.4 — channel icons travel as verified `data:` URLs keyed by channel id.
+ *
+ * A report from an older preload carries no map at all, so every reader goes through this one
+ * projection instead of indexing the field directly.
+ * ------------------------------------------------------------------------------------------ */
+
+export type ChannelIconMap = Readonly<Record<string, string>>
+
+/** `ChannelsReport.channelIcons`; an older preload that sends none yields an empty map. */
+export function channelIconMap(report: ChannelsReport | null | undefined): ChannelIconMap {
+  return report?.channelIcons ?? {}
+}
+
+/** The one icon URL of a channel; `undefined` until a verified icon is on this machine. */
+export function channelIconUrl(
+  report: ChannelsReport | null | undefined, channelId: string | null | undefined
+): string | undefined {
+  if (!channelId) return undefined
+  const url = channelIconMap(report)[channelId]
+  return typeof url === 'string' && url.length > 0 ? url : undefined
 }
 
 
@@ -211,17 +226,21 @@ export function pinnedChannelGroups(report: ChannelsReport | null): ChannelGroup
 export interface ChannelFilterItem {
   channelId: string
   label: string
-  /** Mark-only projection: the filter only ever draws the brand glyph. */
-  definition: ChannelDefinition
+  /** SPEC 030 §2.4 — the channel's own verified icon; absent when the host has none. */
+  iconUrl?: string
 }
 
 /** One provider-filter entry per enabled external channel definition. */
 export function channelFilterItems(report: ChannelsReport | null): ChannelFilterItem[] {
-  return buildChannelGroups(report, state => state.enabled).map(group => ({
-    channelId: group.channelId,
-    label: group.definition.name,
-    definition: channelMarkDefinition(group.definition)
-  }))
+  const icons = channelIconMap(report)
+  return buildChannelGroups(report, state => state.enabled).map(group => {
+    const iconUrl = icons[group.channelId]
+    return {
+      channelId: group.channelId,
+      label: group.definition.name,
+      ...(iconUrl ? { iconUrl } : {})
+    }
+  })
 }
 
 export interface ChannelAccountRow {
@@ -524,7 +543,7 @@ export function channelGroupCaption(group: ChannelGroup): string {
 }
 
 /* --------------------------------------------------------------------------------------------
- * SPEC 026 §4 — the 管理渠道 surface: catalog, installed records and the registry status.
+ * SPEC 026 §4 — the 插件市场 surface: catalog, installed records and the registry status.
  *
  * All copy lives here so the panel only arranges it. Nothing in this section invents a state:
  * an absent field is rendered as absent, never as an optimistic default.
@@ -537,11 +556,11 @@ export type ChannelSourceKind = 'bundled' | 'registry' | 'local'
 
 const channelSourceLabels: Record<ChannelSourceKind, string> = {
   bundled: '内置',
-  registry: '规则库',
-  local: '本地导入'
+  registry: '市场',
+  local: '本地'
 }
 
-/** `内置` / `规则库` / `本地导入`; an unknown source stays blank rather than guessing. */
+/** `内置` / `市场` / `本地`; an unknown source stays blank rather than guessing. */
 export function channelSourceLabel(source: string): string {
   return (channelSourceLabels as Record<string, string>)[source] ?? ''
 }
@@ -585,6 +604,92 @@ export function installedStatusText(record: { status?: string } | null | undefin
   if (record?.status === 'revoked') return '该渠道已停用，账号信息已保留'
   if (record?.status === 'unavailable') return '规则文件暂时不可用，已保留原账号'
   return null
+}
+
+/* --------------------------------------------------------------------------------------------
+ * SPEC 030 §2.4 — the 插件市场 surface: one row model for both tabs plus the search filter.
+ *
+ * A row never invents copy: an entry without an introduction simply has none, and a row with
+ * nothing to explain carries no status line.
+ * ------------------------------------------------------------------------------------------ */
+
+/** The one-line introduction a signed entry ships; `null` when it carries none. */
+export function channelDescription(entry: ChannelCatalogEntry | null | undefined): string | null {
+  const value = entry?.description
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : null
+}
+
+export type ChannelMarketTab = 'market' | 'installed'
+
+export interface ChannelMarketRow {
+  id: string
+  name: string
+  version: string
+  /** `null` when the entry ships no introduction, so the row stays short. */
+  description: string | null
+  source: string
+  installed: boolean
+  /** The reason line under the name; `null` when there is nothing to explain. */
+  statusText: string | null
+  installable: boolean
+  /** The locked catalog row handed to the install dialog; `null` without a directory entry. */
+  entry: ChannelCatalogEntry | null
+  iconUrl: string | null
+}
+
+/** 插件市场: every catalog entry, with the installed ones marked instead of hidden. */
+export function channelMarketRows(report: ChannelsReport | null | undefined): ChannelMarketRow[] {
+  const icons = channelIconMap(report)
+  const installedIds = new Set([
+    ...(report?.installed ?? []).map(record => record.id),
+    ...(report?.installedChannelIds ?? [])
+  ])
+  return (report?.catalog ?? []).map(entry => {
+    const installed = installedIds.has(entry.id)
+    return {
+      id: entry.id,
+      name: entry.name,
+      version: entry.version,
+      description: channelDescription(entry),
+      source: entry.source,
+      installed,
+      statusText: catalogStatusText(entry),
+      installable: !installed && entry.status === 'available',
+      entry,
+      iconUrl: icons[entry.id] ?? null
+    }
+  })
+}
+
+/** 已安装: the local records, each keeping the source pill the panel shows next to it. */
+export function channelInstalledRows(report: ChannelsReport | null | undefined): ChannelMarketRow[] {
+  const icons = channelIconMap(report)
+  const catalogById = new Map((report?.catalog ?? []).map(entry => [entry.id, entry]))
+  return (report?.installed ?? []).map(record => {
+    const entry = catalogById.get(record.id) ?? null
+    return {
+      id: record.id,
+      name: record.name,
+      version: record.version,
+      description: channelDescription(entry),
+      source: record.source,
+      installed: true,
+      statusText: installedStatusText(record),
+      installable: false,
+      entry,
+      iconUrl: icons[record.id] ?? null
+    }
+  })
+}
+
+/** Case-insensitive `name` / `id` / `description` match; a blank query keeps every row. */
+export function filterChannelRows(
+  rows: readonly ChannelMarketRow[], query: string
+): ChannelMarketRow[] {
+  const needle = query.trim().toLocaleLowerCase()
+  if (!needle) return [...rows]
+  return rows.filter(row => [row.name, row.id, row.description ?? '']
+    .some(value => value.toLocaleLowerCase().includes(needle)))
 }
 
 export interface ChannelPermissionSummary {

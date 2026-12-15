@@ -7,8 +7,8 @@ import type { UsageProviderKind } from '../../shared/types'
 import { poolUsageLimits, type PooledLimitAccount, type PooledLimitWindow } from '../../shared/usageLimits'
 import {
   channelAccountName, channelAccountRow, channelAggregate, channelAggregateScopeHint,
-  channelAggregateStatusLabels, channelEmptyAmountText, channelIssueMessage, channelLocalDate,
-  channelMarkDefinition, channelMetricEstimated, channelRowCaption,
+  channelAggregateStatusLabels, channelEmptyAmountText, channelIconMap, channelIssueMessage,
+  channelLocalDate, channelMetricEstimated, channelRowCaption,
   channelUpdatedText, channelVoucherDetails, channelWalletAvailable, channelWalletDetails,
   formatChannelMoney, isSingleWalletGroup, visibleChannelGroups,
   type ChannelAccountRow, type ChannelGroup
@@ -84,6 +84,8 @@ export function LimitsView({ report, hiddenProviders, loading, refreshing, faile
   const accountViews = useMemo(() => new Map((accounts ?? []).map((account) => [account.id, account])), [accounts])
   const hiddenChannelSet = useMemo(() => new Set(hiddenChannels), [hiddenChannels])
   const channelGroups = useMemo(() => visibleChannelGroups(channels ?? null, hiddenChannelSet), [channels, hiddenChannelSet])
+  // SPEC 030 §2.4 — the verified icon of each channel; a report without icons yields an empty map.
+  const channelIcons = useMemo(() => channelIconMap(channels ?? null), [channels])
   // A preload without the channel API has nothing to wait for, so the local accounts render
   // their own empty state instead of holding the page in a loading skeleton forever.
   const channelsPending = channels === null && channelsApiAvailable()
@@ -391,7 +393,8 @@ export function LimitsView({ report, hiddenProviders, loading, refreshing, faile
         </section>
       ))}
       {channelGroups.map((group) => (
-        <ChannelSection key={group.channelId} group={group} interaction={interaction} />
+        <ChannelSection key={group.channelId} group={group} interaction={interaction}
+          iconUrl={channelIcons[group.channelId]} />
       ))}
       {!hiddenProviders.has('codex') && feedback && !sections.some(({ provider }) => provider === 'codex') &&
         <p role="status" className="limit-reset-feedback" data-error={feedback.error}>{feedback.message}</p>}
@@ -424,7 +427,7 @@ export function LimitsView({ report, hiddenProviders, loading, refreshing, faile
         )}
         {selection && channelDetail && (
           <ChannelDetails id={`${popoverId}-title`} definition={channelDetail.group.definition}
-            state={channelDetail.state} />
+            state={channelDetail.state} iconUrl={channelIcons[channelDetail.group.channelId]} />
         )}
         {selection && channelIssue && (
           <ChannelIssueGuide key={channelIssue.state.instanceId} id={`${popoverId}-title`}
@@ -499,9 +502,11 @@ function findChannelIssue(groups: readonly ChannelGroup[], key: string) {
   return null
 }
 
-function ChannelSection({ group, interaction }: {
+function ChannelSection({ group, interaction, iconUrl }: {
   group: ChannelGroup
   interaction: SegmentInteraction
+  /** SPEC 030 §2.4 — the channel's own verified icon; absent when the host has none. */
+  iconUrl?: string
 }) {
   const titleId = useId()
   const { definition, states } = group
@@ -517,7 +522,7 @@ function ChannelSection({ group, interaction }: {
       data-layout={single ? 'wallet-single' : undefined}>
       <div className="limits-provider-header">
         <h2 id={titleId} className="limits-provider-heading">
-          <ChannelMark definition={channelMarkDefinition(definition)} size={16} />
+          <ChannelMark src={iconUrl} size={16} />
           {definition.name}
         </h2>
         {singleState && accountName ? (
@@ -740,10 +745,12 @@ function ChannelAccountCell({ row, definition, interaction }: {
   )
 }
 
-export function ChannelDetails({ id, definition, state }: {
+export function ChannelDetails({ id, definition, state, iconUrl }: {
   id: string
   definition: AnyChannelDefinition
   state: ChannelInstanceState
+  /** SPEC 030 §2.4 — passed down from the report; the details header draws the same icon. */
+  iconUrl?: string
 }) {
   const metric = state.metric
   const wallet = channelWalletDetails(metric)
@@ -756,7 +763,7 @@ export function ChannelDetails({ id, definition, state }: {
   return (
     <>
       <h4 id={id}>
-        <ChannelMark definition={channelMarkDefinition(definition)} size={16} />
+        <ChannelMark src={iconUrl} size={16} />
         <span className="limit-account-name" title={state.displayName}>{state.displayName}</span>
       </h4>
       {metric?.kind === 'wallet_balance' && (

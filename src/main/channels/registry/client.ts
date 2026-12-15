@@ -5,6 +5,7 @@ import type {
   ChannelPermissionSummary,
   ChannelRegistryEntry,
   ChannelRegistryGrant,
+  ChannelRegistryIcon,
   ChannelRegistryIndex,
   ChannelsReport,
   InstallChannelInput,
@@ -15,7 +16,16 @@ import type {
 import { isLocalUsageLedgerDefinition, localUsageLedgerDefinitionSchema } from '../../../shared/channelTypes'
 import { bundledRegistry } from '../builtinDefinitions'
 import { PUBLIC_KEYS } from './publicKeys'
-import { compareVersions, grantFingerprint, verifyDefinition, verifyIndex } from './verify'
+import {
+  compareVersions,
+  grantFingerprint,
+  iconExtensionForMime,
+  iconToDataUrl,
+  MAX_REGISTRY_ICON_BYTES,
+  verifyDefinition,
+  verifyIcon,
+  verifyIndex
+} from './verify'
 import { RegistryVerifyError } from './verify'
 import {
   ChannelRegistryError,
@@ -85,6 +95,12 @@ export type ChannelRegistrySnapshot = Pick<
    * alone.
    */
   localDefinitions: LocalUsageLedgerDefinition[]
+  /**
+   * SPEC 030 §2.3 — verified plugin icons, keyed by channel id and encoded as
+   * `data:image/png;base64,…` / `data:image/svg+xml;base64,…` (renderer CSP allows `data:` images).
+   * A channel with no usable icon simply has no key, so the renderer falls back to its placeholder.
+   */
+  channelIcons: Record<string, string>
 }
 
 export interface ChannelRegistryClient {
@@ -238,6 +254,11 @@ function safeGrantFingerprint(grant: ChannelRegistryGrant): string | null {
   }
 }
 
+/** SPEC 030 §2.2 — the exact file name the store uses for one icon: `<sha256>.<png|svg>`. */
+function iconFileName(icon: ChannelRegistryIcon): string {
+  return `${icon.sha256}.${iconExtensionForMime(icon.mime)}`
+}
+
 /** SPEC 026 §3.1.2 — bounded reads: the cap is checked on the bytes actually received. */
 async function readBounded(response: Response, cap: number): Promise<Buffer> {
   const body = response.body
@@ -313,6 +334,11 @@ class ChannelRegistryClientImpl implements ChannelRegistryClient {
   #installed: InstalledChannelRecord[] = []
   #catalog: ChannelCatalogEntry[] = []
   #grants: Record<string, ChannelRegistryGrant> = {}
+  #channelIcons: Record<string, string> = {}
+  /** SPEC 030 §2.2 — `<sha256>.<ext>` names still referenced, handed to `store.prune()`. */
+  #iconFiles = new Set<string>()
+  /** Icons another sync is already fetching: a check and an install never download one twice. */
+  #iconInflight = new Set<string>()
   #index: ChannelRegistryIndex = bundledRegistry.index
   #indexSha: string | null = null
 
@@ -363,6 +389,9 @@ class ChannelRegistryClientImpl implements ChannelRegistryClient {
     await this.#refresh()
     this.#started = true
     this.#notify()
+    // SPEC 030 §2.3 — no icon is fetched here: the packaged snapshot already serves the shipped
+    // channels offline, and anything missing is topped up by the first scheduled `check()` (and by
+    // `install()` for the row the user just confirmed), so startup never waits on the CDN.
   }
 
   snapshot(): ChannelRegistrySnapshot {
@@ -373,7 +402,8 @@ class ChannelRegistryClientImpl implements ChannelRegistryClient {
       installed: this.#installed.map((record) => ({ ...record })),
       registry: { ...this.#state.check },
       grants: { ...this.#grants },
-      localDefinitions: [...this.#localDefinitions]
+      localDefinitions: [...this.#localDefinitions],
+      channelIcons: { ...this.#channelIcons }
     }
   }
 
@@ -526,6 +556,16 @@ class ChannelRegistryClientImpl implements ChannelRegistryClient {
       // The pointer and revocations are already committed; only the rule swap failed.
       await this.#failCheck(startedAt, 'registry_write_failed')
     }
+
+    // SPEC 030 §2.3 — icons are pulled only after the state swap, so a slow CDN or one rejected
+    // image can neither delay nor fail a check, and never touches `lastError`. A newly written icon
+    // is published with one extra derived-view refresh instead of a second state write.
+    if (await this.#syncIcons(index.entries)) {
+      await this.#withCommit(async () => {
+        await this.#refresh()
+        this.#notify()
+      }).catch(() => undefined)
+    }
   }
 
   async #failCheck(startedAt: string, code: string): Promise<void> {
@@ -659,6 +699,10 @@ class ChannelRegistryClientImpl implements ChannelRegistryClient {
           draft.uninstalledIds = draft.uninstalledIds.filter((id) => id !== channelId)
         })
       })
+      // SPEC 030 §2.3 — the packaged icon is already verified in memory, so this is a no-op unless
+      // the snapshot is missing it; it runs in the background and never delays or fails the install.
+      const bundledEntry = this.#bundledById.get(channelId)
+      if (bundledEntry !== undefined) void this.#syncIcons([bundledEntry]).catch(() => undefined)
       return
     }
 
@@ -716,6 +760,15 @@ class ChannelRegistryClientImpl implements ChannelRegistryClient {
         draft.uninstalledIds = draft.uninstalledIds.filter((id) => id !== channelId)
       })
     })
+
+    // SPEC 030 §2.3 — the row the user just confirmed now runs; fetch its icon once (best effort:
+    // the install itself already succeeded, so a failed icon is silently retried by the next check).
+    if (await this.#syncIcons([entry])) {
+      await this.#withCommit(async () => {
+        await this.#refresh()
+        this.#notify()
+      }).catch(() => undefined)
+    }
   }
 
   /**
@@ -826,14 +879,129 @@ class ChannelRegistryClientImpl implements ChannelRegistryClient {
     this.#installed = installed
     this.#grants = grants
     this.#catalog = this.#buildCatalog(this.#index, revoked)
+    // SPEC 030 §2.3 — every catalog row and every installed record resolves its icon here, and the
+    // file names this view still needs are the prune keep-set.
+    await this.#resolveIcons(state.installed)
+  }
+
+  /**
+   * SPEC 030 §2.3 — the renderer's `channelIcons` map plus the icon files this view still needs.
+   *
+   * A catalog row is the icon this machine should show, so it wins; an installed record the catalog
+   * can no longer describe (delisted row, or a record whose signed directory moved on) keeps the
+   * icon of the entry its own evidence index lists. The name of every referenced icon — resolved or
+   * merely declared — is what `prune()` is allowed to leave on disk, and nothing else.
+   *
+   * The bytes themselves come from the on-disk copy first (`store.readIcon` re-verifies the digest
+   * and the image on every read, so a tampered `icons/` entry is simply absent) and then from the
+   * packaged snapshot, which is what keeps the shipped channels correct offline. Both paths end in
+   * `iconToDataUrl`, the only shape the renderer accepts.
+   */
+  async #resolveIcons(installed: readonly RegistryInstalledRecord[]): Promise<void> {
+    const channelIcons: Record<string, string> = {}
+    const iconFiles = new Set<string>()
+    const unresolved = new Map<string, ChannelRegistryIcon>()
+
+    // 1. The catalog: the directory's own artwork for this channel id.
+    for (const row of this.#catalog) {
+      const icon = row.icon
+      if (icon === undefined) continue
+      // A declared icon is referenced even while its file is still absent (a pending download is
+      // not an orphan), so its name is kept either way.
+      iconFiles.add(iconFileName(icon))
+      const url = await this.#iconDataUrl(icon)
+      if (url !== null) channelIcons[row.id] = url
+      else unresolved.set(row.id, icon)
+    }
+
+    // 2. Every installed record the catalog cannot serve: a delisted row, a row the directory
+    //    re-versioned, or a catalog icon this machine cannot read right now. Its own signed entry
+    //    still names artwork that is already on disk.
+    for (const record of installed) {
+      const installedIcon = await this.#installedIcon(record)
+      if (installedIcon === undefined) continue
+      iconFiles.add(iconFileName(installedIcon))
+      if (channelIcons[record.id] !== undefined) continue
+      if (unresolved.get(record.id)?.sha256 === installedIcon.sha256) continue
+      const url = await this.#iconDataUrl(installedIcon)
+      if (url === null) continue
+      channelIcons[record.id] = url
+    }
+
+    this.#channelIcons = channelIcons
+    this.#iconFiles = iconFiles
+  }
+
+  /**
+   * SPEC 030 §2.3 — the icon an installed record itself points at, for a channel no catalog row
+   * describes any more (or one whose directory moved on).
+   *
+   * The evidence index is the signed directory that authorized the installed body, so a delisted
+   * row keeps exactly the artwork the user installed; the current trusted directory is the fallback
+   * when that evidence is gone (the SPEC 026 §3.1.4 key-removal reset clears it), and a bundled
+   * record reads its packaged entry. A local rule carries no signed icon metadata at all.
+   */
+  async #installedIcon(record: RegistryInstalledRecord): Promise<ChannelRegistryIcon | undefined> {
+    if (record.source === 'local') return undefined
+    try {
+      if (record.source === 'registry' && record.evidenceIndexSha256 !== null) {
+        const evidence = await this.#resolveIndex(record.evidenceIndexSha256)
+        const entry = evidence?.entries.find((item) => item.id === record.id)
+        // A directory that lists another body at this id does not describe this record.
+        if (entry !== undefined && (record.sha256 === null || entry.sha256 === record.sha256) &&
+            entry.icon !== undefined) {
+          return entry.icon
+        }
+      }
+      const current = this.#index.entries.find((item) => item.id === record.id)
+      if (current?.icon !== undefined) return current.icon
+      return this.#bundledById.get(record.id)?.icon
+    } catch {
+      // An unreadable evidence directory is not an icon failure worth surfacing.
+      return undefined
+    }
+  }
+
+  async #iconDataUrl(icon: ChannelRegistryIcon): Promise<string | null> {
+    let stored: Buffer | null = null
+    try {
+      stored = await this.#store.readIcon(icon)
+    } catch {
+      stored = null
+    }
+    if (stored !== null) return iconToDataUrl(stored, icon.mime)
+    const bundled = this.#bundled.icons[icon.sha256]
+    // A MIME disagreement means the snapshot and the signed entry describe different bytes.
+    if (bundled === undefined || bundled.mime !== icon.mime) return null
+    try {
+      // SPEC 030 §2.2 — re-verified against the signed `sha256`/`size`, never trusted as shipped.
+      return iconToDataUrl(verifyIcon(bundled.bytes, icon), icon.mime)
+    } catch {
+      return null
+    }
   }
 
   #buildCatalog(index: ChannelRegistryIndex, revoked: ReadonlySet<string>): ChannelCatalogEntry[] {
     const chosen = new Map<string, { entry: ChannelRegistryEntry; source: 'bundled' | 'registry' }>()
-    for (const entry of this.#bundled.index.entries) chosen.set(entry.id, { entry, source: 'bundled' })
+    for (const entry of this.#bundled.index.entries) {
+      // SPEC 030 §2.3 — only a channel whose rule body actually ships with the app is `bundled`:
+      // a packaged directory entry without a body (`opencsg`) still has to be downloaded, so its
+      // row is a registry row and can never be "installed offline".
+      const source = this.#bundled.objects[entry.sha256] === undefined ? 'registry' : 'bundled'
+      chosen.set(entry.id, { entry, source })
+    }
     for (const entry of index.entries) {
       const existing = chosen.get(entry.id)
-      if (existing === undefined || compareVersions(entry.version, existing.entry.version) > 0) {
+      if (existing === undefined) {
+        chosen.set(entry.id, { entry, source: 'registry' })
+        continue
+      }
+      const ordering = compareVersions(entry.version, existing.entry.version)
+      // SPEC 030 §2.3 — the directory's own copy at the same version replaces a row that is only a
+      // catalog stub (a packaged entry without its body, i.e. source `registry`): those bytes are
+      // the only ones this machine can actually download and run. A packaged rule wins the tie, so
+      // a different body at the same version still needs a fresh confirmation (SPEC 026 §3.2).
+      if (ordering > 0 || (ordering === 0 && existing.source === 'registry')) {
         chosen.set(entry.id, { entry, source: 'registry' })
       }
     }
@@ -1017,7 +1185,7 @@ class ChannelRegistryClientImpl implements ChannelRegistryClient {
   /* Network                                                                                  */
   /* ---------------------------------------------------------------------------------------- */
 
-  async #download(relativePath: string, cap: number): Promise<Buffer> {
+  async #download(relativePath: string, cap: number, accept = 'application/json'): Promise<Buffer> {
     const url = new URL(relativePath, this.#baseUrl).toString()
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
@@ -1025,10 +1193,13 @@ class ChannelRegistryClientImpl implements ChannelRegistryClient {
       const response = await this.#deps.fetch(url, {
         method: 'GET',
         // SPEC 026 §3.1.2 — no credentials, no cookies, no redirects, no instance data.
+        // Bypass Chromium's HTTP disk cache so GitHub Pages `max-age=600` never hides a newer
+        // sequence or tears `index.json` against `index.sig`.
+        cache: 'no-store',
         credentials: 'omit',
         redirect: 'error',
         signal: controller.signal,
-        headers: { accept: 'application/json' }
+        headers: { accept, 'cache-control': 'no-cache' }
       })
       if (!response.ok) throw registryError('registry_unavailable')
       return await readBounded(response, cap)
@@ -1049,6 +1220,61 @@ class ChannelRegistryClientImpl implements ChannelRegistryClient {
       throw registryError('registry_invalid_definition')
     }
     return bytes
+  }
+
+  /**
+   * SPEC 030 §2.3 — pulls the icons the given entries declare and this machine cannot already serve.
+   *
+   * Happens strictly after the signed state is committed, and nothing here may fail the caller: an
+   * icon is decoration, so a download, digest or image-format failure is swallowed per icon (the
+   * next `check()` retries it), never recorded as `lastError` and never counted in `failureCount`.
+   * The packaged snapshot wins over the network, so the shipped channels stay correct offline.
+   *
+   * Returns true when at least one icon was written, so the caller can publish the new data URL.
+   */
+  async #syncIcons(entries: Iterable<ChannelRegistryEntry>): Promise<boolean> {
+    const candidates = new Map<string, ChannelRegistryIcon>()
+    for (const entry of entries) {
+      const icon = entry.icon
+      if (icon === undefined) continue
+      // Defence in depth: an oversized claim is refused before any byte is requested.
+      if (icon.size > MAX_REGISTRY_ICON_BYTES) continue
+      if (this.#iconInflight.has(icon.sha256)) continue
+      if (this.#bundled.icons[icon.sha256]?.mime === icon.mime) continue
+      candidates.set(icon.sha256, icon)
+    }
+
+    const missing: ChannelRegistryIcon[] = []
+    for (const icon of candidates.values()) {
+      let stored: Buffer | null = null
+      try {
+        stored = await this.#store.readIcon(icon)
+      } catch {
+        stored = null
+      }
+      if (stored === null) missing.push(icon)
+    }
+    if (missing.length === 0) return false
+
+    for (const icon of missing) this.#iconInflight.add(icon.sha256)
+    try {
+      const results = await mapWithConcurrency(missing, MAX_CONCURRENT_DOWNLOADS, async (icon) => {
+        try {
+          const name = iconFileName(icon)
+          // An image, not JSON: `*/*` keeps the CDN from answering with an unexpected body.
+          const bytes = await this.#download(`icons/${name}`, MAX_REGISTRY_ICON_BYTES, '*/*')
+          // Size, digest and the image format itself are all re-checked before it is persisted.
+          await this.#store.writeIcon(verifyIcon(bytes, icon), icon)
+          return true
+        } catch {
+          // Isolated per icon: one dead PNG never blocks the sibling icons or the check.
+          return false
+        }
+      })
+      return results.some((written) => written)
+    } finally {
+      for (const icon of missing) this.#iconInflight.delete(icon.sha256)
+    }
   }
 
   /* ---------------------------------------------------------------------------------------- */
@@ -1088,7 +1314,7 @@ class ChannelRegistryClientImpl implements ChannelRegistryClient {
       }
       if (record.evidenceIndexSha256 !== null) indexShas.add(record.evidenceIndexSha256)
     }
-    await this.#store.prune({ objectShas, indexShas, localIds })
+    await this.#store.prune({ objectShas, indexShas, localIds, iconFiles: this.#iconFiles })
   }
 
   #notify(): void {

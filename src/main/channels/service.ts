@@ -294,6 +294,8 @@ class ChannelsServiceImpl implements ChannelsService {
   #installedRecords: InstalledChannelRecord[] = []
   #registryStatus: RegistryStatus = { ...EMPTY_REGISTRY_STATUS }
   #grants: Record<string, ChannelRegistryGrant> = {}
+  /** SPEC 030 §2.3 — verified plugin icons (`data:` URLs) the registry resolved for the catalog. */
+  #channelIcons: Record<string, string> = {}
   #installedChannelIds: string[] = []
   #hiddenChannels: string[] = []
   #envOverrides: Record<string, ChannelEnvOverride> = {}
@@ -455,7 +457,10 @@ class ChannelsServiceImpl implements ChannelsService {
       refreshing: states.some((state) => state.refreshing),
       catalog: this.#catalog.map((entry) => ({ ...entry })),
       installed: this.#installedRecords.map((record) => ({ ...record })),
-      registry: { ...this.#registryStatus }
+      registry: { ...this.#registryStatus },
+      // SPEC 030 §2.3 — plugin icons travel with the report so the renderer needs no IPC channel
+      // and no `app://` protocol: only `data:` images, which the production CSP already allows.
+      channelIcons: { ...this.#channelIcons }
     }
   }
 
@@ -741,6 +746,8 @@ class ChannelsServiceImpl implements ChannelsService {
     this.#installedRecords = [...snapshot.installed]
     this.#registryStatus = { ...snapshot.registry }
     this.#grants = { ...snapshot.grants }
+    // SPEC 030 §2.3 — passed straight through from the verified registry snapshot.
+    this.#channelIcons = { ...snapshot.channelIcons }
   }
 
   async #applyRegistrySnapshotOnce(): Promise<void> {

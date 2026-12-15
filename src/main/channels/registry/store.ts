@@ -2,10 +2,16 @@ import { createHash } from 'node:crypto'
 import { readdir, readFile, rm } from 'node:fs/promises'
 import { basename, extname, join } from 'node:path'
 import { installedChannelRecordSchema, registryStatusSchema } from '../../../shared/channelTypes'
-import type { InstalledChannelRecord, RegistryStatus } from '../../../shared/channelTypes'
+import type {
+  ChannelIconMime,
+  ChannelRegistryIcon,
+  ChannelRegistryIndex,
+  InstalledChannelRecord,
+  RegistryStatus
+} from '../../../shared/channelTypes'
 import { writeFileAtomic, writeJsonAtomic } from '../../jsonFile'
 import { bundledRegistry } from '../builtinDefinitions'
-import { verifyIndex } from './verify'
+import { iconExtensionForMime, verifyIcon, verifyIndex } from './verify'
 
 /**
  * SPEC 026 §3.1.3 — the single atomic pointer and the immutable snapshots it references.
@@ -18,6 +24,7 @@ import { verifyIndex } from './verify'
  *   indexes/<indexSha256>.json # immutable signed directory bytes
  *   indexes/<indexSha256>.sig  # detached Ed25519 signature
  *   objects/<sha256>.json      # immutable rule bodies (remote + local recovery copies)
+ *   icons/<sha256>.<png|svg>   # SPEC 030 §2.2 verified plugin icons
  *   local/<id>.json            # local no-network rules
  * ```
  *
@@ -62,7 +69,18 @@ const CHANNEL_ID = /^(?!local-)[a-z0-9-]{1,64}$/
 const ANY_CHANNEL_ID = /^[a-z0-9-]{1,64}$/
 const KEY_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 
-export type BundledRegistry = typeof bundledRegistry
+export type BundledRegistry = {
+  index: ChannelRegistryIndex
+  indexBytes: Buffer
+  signature: string
+  objects: Record<string, Buffer>
+  /**
+   * SPEC 030 §2.2 — the icons shipped with the build, keyed by icon `sha256` (never by channel
+   * id: two plugins may share one artwork). They are already verified by `verifyIcon` at module
+   * load of `builtinDefinitions.ts`, so the client can encode them without a disk round-trip.
+   */
+  icons: Record<string, { mime: ChannelIconMime; bytes: Buffer }>
+}
 
 /** Safe failure for the whole registry stack: `message` is the code and nothing else. */
 export class ChannelRegistryError extends Error {
@@ -111,6 +129,8 @@ export interface ChannelRegistryPaths {
   indexes: string
   objects: string
   local: string
+  /** SPEC 030 §2.2 — verified plugin icons, one `<sha256>.<png|svg>` file per artwork. */
+  iconsDir: string
 }
 
 export function channelRegistryPaths(userData: string): ChannelRegistryPaths {
@@ -120,7 +140,8 @@ export function channelRegistryPaths(userData: string): ChannelRegistryPaths {
     state: join(root, 'state.json'),
     indexes: join(root, 'indexes'),
     objects: join(root, 'objects'),
-    local: join(root, 'local')
+    local: join(root, 'local'),
+    iconsDir: join(root, 'icons')
   }
 }
 
@@ -179,6 +200,11 @@ export interface RegistryPruneKeep {
   indexShas: Iterable<string>
   /** Local rule ids still installed. */
   localIds: Iterable<string>
+  /**
+   * SPEC 030 §2.2 — icon files (`<sha256>.<ext>`) still referenced by any catalog or installed
+   * channel; every other file in `iconsDir` is orphaned and removed.
+   */
+  iconFiles: Set<string>
 }
 
 export interface ChannelRegistryStore {
@@ -193,6 +219,13 @@ export interface ChannelRegistryStore {
   readIndex: (sha256: string) => Promise<{ bytes: Buffer; signature: string } | null>
   writeObject: (sha256: string, bytes: Buffer) => Promise<void>
   readObject: (sha256: string) => Promise<Buffer | null>
+  /**
+   * SPEC 030 §2.2 — verifies the bytes against `meta` (`verifyIcon`) and atomically stores them as
+   * `icons/<sha256>.<png|svg>`; a mismatching digest, size or format is rejected before any write.
+   */
+  writeIcon: (bytes: Buffer, meta: ChannelRegistryIcon) => Promise<void>
+  /** Reads and re-verifies one stored icon; absent, truncated or tampered bytes yield `null`. */
+  readIcon: (meta: ChannelRegistryIcon) => Promise<Buffer | null>
   writeLocal: (id: string, bytes: Buffer) => Promise<void>
   readLocal: (id: string) => Promise<Buffer | null>
   removeLocal: (id: string) => Promise<void>
@@ -446,6 +479,9 @@ function seedBundledDefaults(
   const optedOut = new Set(state.uninstalledIds)
   let changed = false
   for (const entry of bundled.index.entries) {
+    // SPEC 030 §2.2 — only a channel whose rule body is actually packaged may be installed by
+    // default; a catalog-only row such as `opencsg` stays a remote offer the user installs himself.
+    if (bundled.objects[entry.sha256] === undefined) continue
     const existing = state.installed.find((record) => record.id === entry.id)
     if (existing !== undefined) {
       // A hot-updated registry version (source 'registry') is left alone; only the shipped copy
@@ -727,6 +763,37 @@ export function createChannelRegistryStore(deps: ChannelRegistryStoreDeps): Chan
     }
   }
 
+  /** SPEC 030 §2.2 — `icons/<sha256>.<png|svg>`; the digest and mime come from the signed index. */
+  function iconPath(meta: ChannelRegistryIcon): string | null {
+    if (!SHA256_HEX.test(meta.sha256)) return null
+    return join(paths.iconsDir, `${meta.sha256}.${iconExtensionForMime(meta.mime)}`)
+  }
+
+  async function writeIcon(bytes: Buffer, meta: ChannelRegistryIcon): Promise<void> {
+    // Verification happens before the write, so a bad download never lands on disk.
+    const verified = verifyIcon(bytes, meta)
+    const file = iconPath(meta)
+    if (file === null) throw registryError('registry_object_invalid')
+    await writeBytes(file, verified)
+  }
+
+  async function readIcon(meta: ChannelRegistryIcon): Promise<Buffer | null> {
+    const file = iconPath(meta)
+    if (file === null) return null
+    let bytes: Buffer
+    try {
+      bytes = await readFile(file)
+    } catch {
+      return null
+    }
+    try {
+      // A persisted file is never trusted on its own: a truncated or swapped icon is "missing".
+      return verifyIcon(bytes, meta)
+    } catch {
+      return null
+    }
+  }
+
   async function writeLocal(id: string, bytes: Buffer): Promise<void> {
     if (!ANY_CHANNEL_ID.test(id) || !id.startsWith('local-')) throw registryError('registry_object_invalid')
     if (bytes.length === 0 || bytes.length > MAX_REGISTRY_OBJECT_BYTES) throw registryError('registry_object_invalid')
@@ -751,6 +818,7 @@ export function createChannelRegistryStore(deps: ChannelRegistryStoreDeps): Chan
     const objectShas = new Set(keep.objectShas)
     const indexShas = new Set(keep.indexShas)
     const localIds = new Set(keep.localIds)
+    const iconFiles = new Set(keep.iconFiles)
     // The packaged snapshot is always retained: it is both the floor and the fallback body source.
     indexShas.add(bundledIndexSha256)
 
@@ -769,6 +837,14 @@ export function createChannelRegistryStore(deps: ChannelRegistryStoreDeps): Chan
       if (extname(name) !== '.json') return false
       return !localIds.has(basename(name, '.json'))
     })
+    // SPEC 030 §2.2 — keep an icon only while a catalog or installed channel still names its exact
+    // `<sha256>.<ext>` file; every other managed icon file is orphaned cache and is removed.
+    await pruneDirectory(paths.iconsDir, (name) => {
+      const extension = extname(name)
+      if (extension !== '.png' && extension !== '.svg') return false
+      const digest = basename(name, extension)
+      return SHA256_HEX.test(digest) && !iconFiles.has(`${digest}${extension}`)
+    })
   }
 
   return {
@@ -780,6 +856,8 @@ export function createChannelRegistryStore(deps: ChannelRegistryStoreDeps): Chan
     readIndex: readIndexSnapshot,
     writeObject,
     readObject,
+    writeIcon,
+    readIcon,
     writeLocal,
     readLocal,
     removeLocal,

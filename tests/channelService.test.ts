@@ -85,6 +85,8 @@ interface RegistryStubState {
   installed: InstalledChannelRecord[]
   registry: RegistryStatus
   grants: Record<string, ChannelRegistryGrant>
+  /** SPEC 030 §2.3 — verified plugin icons, keyed by channel id, as `data:` URLs. */
+  channelIcons: Record<string, string>
 }
 
 interface RegistryStub {
@@ -106,6 +108,7 @@ interface RegistryStub {
   setDefinitions: (definitions: AnyChannelDefinition[]) => void
   setInstalled: (installed: InstalledChannelRecord[]) => void
   setRegistry: (patch: Partial<RegistryStatus>) => void
+  setChannelIcons: (channelIcons: Record<string, string>) => void
 }
 
 function createRegistryStub(options: {
@@ -114,6 +117,7 @@ function createRegistryStub(options: {
   catalog?: ChannelCatalogEntry[]
   registry?: Partial<RegistryStatus>
   grants?: Record<string, ChannelRegistryGrant>
+  channelIcons?: Record<string, string>
 } = {}): RegistryStub {
   const definitions = [...(options.definitions ?? bundled)]
   const state: RegistryStubState = {
@@ -129,7 +133,8 @@ function createRegistryStub(options: {
       failureCount: 0,
       ...options.registry
     },
-    grants: { ...(options.grants ?? {}) }
+    grants: { ...(options.grants ?? {}) },
+    channelIcons: { ...(options.channelIcons ?? {}) }
   }
   const calls: RegistryStub['calls'] = {
     start: 0,
@@ -161,6 +166,10 @@ function createRegistryStub(options: {
       state.registry = { ...state.registry, ...patch }
       stub.publish()
     },
+    setChannelIcons: (next) => {
+      state.channelIcons = { ...next }
+      stub.publish()
+    },
     registryFactory: (onChange) => {
       notify = onChange
       const client: RegistryClient = {
@@ -173,7 +182,8 @@ function createRegistryStub(options: {
           catalog: [...state.catalog],
           installed: [...state.installed],
           registry: { ...state.registry },
-          grants: { ...state.grants }
+          grants: { ...state.grants },
+          channelIcons: { ...state.channelIcons }
         }) as unknown as RegistrySnapshot,
         async check() {
           calls.check += 1
@@ -1982,4 +1992,43 @@ test('recalibrating a local instance invalidates the reading and recomputes the 
   expect((await readCache(h.userData)).entries[instanceId]?.metric).toMatchObject({
     balances: [{ currency: 'CNY', totalCents: '19360' }]
   })
+})
+
+/* --------------------------------------------------------------------------------------------
+ * SPEC 030 §2.3 / §4 — the report is the only icon transport: verified `data:` URLs pass through
+ * for preinstalled and installed channels alike, with no network request of their own.
+ * ------------------------------------------------------------------------------------------ */
+
+const DEEPSEEK_ICON =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+const ALIYUN_ICON =
+  'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciPjwvc3ZnPg=='
+const INSTALLED_ICON = 'data:image/png;base64,AAAA'
+
+test('report carries verified plugin icons for preinstalled and installed channels', async () => {
+  const stub = createRegistryStub({
+    channelIcons: { deepseek: DEEPSEEK_ICON, 'aliyun-coupons': ALIYUN_ICON }
+  })
+  const h = await createHarness({}, stub)
+  await h.start()
+
+  // Both preinstalled channels keep the exact data URL the registry verified.
+  expect(h.service.getReport().channelIcons).toEqual({
+    deepseek: DEEPSEEK_ICON,
+    'aliyun-coupons': ALIYUN_ICON
+  })
+  expect(h.updates.at(-1)?.channelIcons.deepseek).toBe(DEEPSEEK_ICON)
+
+  // An installed registry channel contributes its own icon to the next report and broadcast.
+  stub.setChannelIcons({
+    deepseek: DEEPSEEK_ICON,
+    'aliyun-coupons': ALIYUN_ICON,
+    opencsg: INSTALLED_ICON
+  })
+  await flush()
+  expect(h.service.getReport().channelIcons['opencsg']).toBe(INSTALLED_ICON)
+  expect(h.updates.at(-1)?.channelIcons['opencsg']).toBe(INSTALLED_ICON)
+
+  // Icons travel inside the report; the service itself never fetches them.
+  expect(h.fetch.calls).toHaveLength(0)
 })

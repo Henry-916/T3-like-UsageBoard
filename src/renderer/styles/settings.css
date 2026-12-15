@@ -149,7 +149,8 @@
   min-width: 0;
 }
 
-/* SPEC 028 §2.1 — 管理渠道 keeps one title row: a bare arrow, then the page name. */
+/* SPEC 028 §2.1 / SPEC 030 §2.4 — the market view keeps one title row: a bare arrow, then
+   the page name. */
 .settings-heading-back {
   display: flex;
   align-items: center;
@@ -933,7 +934,7 @@
   to { opacity: 1; transform: none; }
 }
 
-/* SPEC 026 §4 — 管理渠道: a quiet right-aligned entry on the channels page, then a
+/* SPEC 026 §4 — 插件市场: a quiet right-aligned entry on the channels page, then a
    catalog list with installed rows first and a bordered confirmation card. */
 .channels-viewbar {
   display: flex;
@@ -947,10 +948,6 @@
   display: grid;
   gap: 10px;
   min-width: 0;
-}
-
-.channels-manage .channels-manage-status {
-  margin-block-start: -4px;
 }
 
 .channels-manage .channels-manage-note {
@@ -974,12 +971,9 @@
   border-bottom: 1px solid var(--color-divider);
 }
 
-/* SPEC 028 §2.1 — with the title moved into the settings header the status line
-   takes the left column of the same single row. */
+/* SPEC 030 §2.4 — the last check time sits in the right-hand tool group, next to 检查更新. */
 .channels-manage-head .channels-manage-status {
-  flex: 1 1 8rem;
   min-width: 0;
-  margin-block-start: 0;
 }
 
 .channels-manage-head .channels-manage-actions {
@@ -1010,6 +1004,7 @@
 .channels-manage-actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   flex: none;
   gap: 6px;
 }
@@ -1034,6 +1029,11 @@
 }
 
 .channel-catalog {
+  display: grid;
+  min-width: 0;
+}
+
+.channel-catalog-panel {
   display: grid;
   min-width: 0;
 }
@@ -1131,6 +1131,88 @@
   opacity: 0.42;
 }
 
+/* SPEC 030 §2.4 — the tab pair wears the app's segmented control (`.segmented`); only the
+   selected state differs, because a tab reports `aria-selected`, not a pressed toggle. */
+.channel-tabs {
+  flex: none;
+}
+
+.channel-tabs .channel-tab[aria-selected="true"],
+.channel-tabs .channel-tab[aria-selected="true"]:hover {
+  color: var(--color-ink);
+  background: var(--segmented-thumb);
+}
+
+.channel-tab:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.channels-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding-inline: 9px;
+  border: 1px solid #232323;
+  border-radius: 6px;
+  background: #0a0a0a;
+  color: var(--color-subtle);
+}
+
+.channels-search:focus-within {
+  border-color: #3a3a3a;
+}
+
+.channels-search-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+  border: 0;
+  background: transparent;
+  color: var(--color-ink);
+  font-size: 12px;
+  user-select: text;
+}
+
+.channels-search-input::placeholder {
+  color: var(--color-subtle);
+}
+
+.channels-search-input:focus-visible {
+  outline: none;
+}
+
+.channel-catalog-desc {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  color: var(--color-subtle);
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow: hidden;
+}
+
+.channel-catalog-installed {
+  flex: none;
+  padding-inline-end: 2px;
+  color: var(--color-subtle);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.channel-catalog-empty {
+  padding-block: 16px;
+  color: var(--color-subtle);
+  font-size: 12px;
+  text-align: center;
+}
+
+.settings-dialog .channel-mark {
+  flex: none;
+}
+
 .channel-estimated {
   margin-inline-start: 6px;
   padding: 1px 5px;
@@ -1172,6 +1254,26 @@
   color: var(--color-ink);
   font-size: 13px;
   font-weight: 600;
+}
+
+.channel-dialog-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  min-width: 0;
+}
+
+.channel-dialog-version {
+  color: var(--color-subtle);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.channel-dialog-desc {
+  color: var(--color-subtle);
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .channel-dialog-meta {
@@ -1228,6 +1330,9 @@
     margin-block-start: 0;
   }
   .channels-manage-actions {
+    width: 100%;
+  }
+  .channels-search {
     width: 100%;
   }
   .channel-catalog-row {

@@ -1,18 +1,22 @@
 import { createHash, generateKeyPairSync, sign } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { ChannelDefinition } from '../src/shared/channelTypes'
+import type { ChannelDefinition, ChannelRegistryIcon } from '../src/shared/channelTypes'
 import { isLocalUsageLedgerDefinition } from '../src/shared/channelTypes'
-import { bundledRegistry } from '../src/main/channels/builtinDefinitions'
+import { bundledRegistry, PREINSTALLED_CHANNEL_IDS } from '../src/main/channels/builtinDefinitions'
 import { createChannelRegistry } from '../src/main/channels/registry/client'
 import { PUBLIC_KEYS } from '../src/main/channels/registry/publicKeys'
-import { channelRegistryPointerChecksum } from '../src/main/channels/registry/store'
+import { channelRegistryPaths, channelRegistryPointerChecksum } from '../src/main/channels/registry/store'
 import {
+  MAX_REGISTRY_ICON_BYTES,
+  RegistryVerifyError,
   compareVersions,
   grantFingerprint,
+  iconToDataUrl,
   verifyDefinition,
+  verifyIcon,
   verifyIndex
 } from '../src/main/channels/registry/verify'
 
@@ -77,6 +81,9 @@ interface IndexEntry {
   /** SPEC 029 §2.1 — a signed, network-free usage-ledger body. */
   kind?: 'local_usage_ledger'
   grant?: Grant
+  /** SPEC 030 §2.1 — one-line marketplace summary and the plugin's own icon metadata. */
+  description?: string
+  icon?: ChannelRegistryIcon
 }
 
 interface IndexDoc {
@@ -111,7 +118,11 @@ interface PublishedEntry {
   grant?: Grant
 }
 
-function buildEntry(definition: ChannelDefinition, grant?: Grant): PublishedEntry {
+function buildEntry(
+  definition: ChannelDefinition,
+  grant?: Grant,
+  extras: { description?: string; icon?: ChannelRegistryIcon } = {}
+): PublishedEntry {
   const bytes = Buffer.from(JSON.stringify(definition), 'utf8')
   return {
     entry: {
@@ -122,6 +133,7 @@ function buildEntry(definition: ChannelDefinition, grant?: Grant): PublishedEntr
       minAppVersion: '0.8.0',
       sha256: sha256(bytes),
       size: bytes.length,
+      ...extras,
       ...(grant ? { grant } : {})
     },
     bytes,
@@ -160,8 +172,12 @@ interface Remote {
   index: Buffer | null
   signature: string | null
   objects: Map<string, Buffer>
+  /** SPEC 030 §2.3 — plugin icons keyed by their signed sha256. */
+  icons: Map<string, Buffer>
   /** Entry checksums whose rule download must fail (SPEC 026 §3.1 rule 3). */
   failObjects: Set<string>
+  /** Icon checksums whose download must fail (SPEC 030 §2.3: never blocks the check). */
+  failIcons: Set<string>
   indexFailure: 'network' | 'http' | null
   requests: string[]
 }
@@ -171,7 +187,9 @@ function createRemote(): Remote {
     index: null,
     signature: null,
     objects: new Map(),
+    icons: new Map(),
     failObjects: new Set(),
+    failIcons: new Set(),
     indexFailure: null,
     requests: []
   }
@@ -210,6 +228,14 @@ function createFetch(remote: Remote): typeof globalThis.fetch {
       const checksum = objectMatch[1]!
       if (remote.failObjects.has(checksum)) return new Response(null, { status: 500 })
       const bytes = remote.objects.get(checksum)
+      return bytes ? new Response(new Uint8Array(bytes), { status: 200 }) : new Response(null, { status: 404 })
+    }
+    // SPEC 030 §2.3 — `v1/icons/<iconSha>.<ext>` static files.
+    const iconMatch = /\/icons\/([a-f0-9]{64})\.(png|svg)$/.exec(path)
+    if (iconMatch) {
+      const checksum = iconMatch[1]!
+      if (remote.failIcons.has(checksum)) return new Response(null, { status: 500 })
+      const bytes = remote.icons.get(checksum)
       return bytes ? new Response(new Uint8Array(bytes), { status: 200 }) : new Response(null, { status: 404 })
     }
     return new Response(null, { status: 404 })
@@ -302,6 +328,42 @@ function localDefinition(options: {
       }
     }
   }
+}
+
+/* --------------------------------------------------------------------------------------------
+ * SPEC 030 §2.2 — plugin icon fixtures (a valid 1x1 PNG and a filter-safe SVG)
+ * ------------------------------------------------------------------------------------------ */
+
+const PNG_ICON = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64'
+)
+const SVG_ICON = Buffer.from(
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="#4D6BFE"/></svg>',
+  'utf8'
+)
+
+function iconMeta(bytes: Buffer, mime: ChannelRegistryIcon['mime']): ChannelRegistryIcon {
+  return { sha256: sha256(bytes), mime, size: bytes.length }
+}
+
+/** Publishes icon bytes at the static path the client must fetch and returns their signed metadata. */
+function publishIcon(remote: Remote, bytes: Buffer, mime: ChannelRegistryIcon['mime']): ChannelRegistryIcon {
+  const meta = iconMeta(bytes, mime)
+  remote.icons.set(meta.sha256, bytes)
+  return meta
+}
+
+/** The verifier only ever rejects icons as `invalid_icon`, never with a parser/IO error. */
+function expectInvalidIcon(bytes: Buffer, meta: ChannelRegistryIcon): void {
+  let caught: unknown
+  try {
+    verifyIcon(bytes, meta)
+  } catch (error) {
+    caught = error
+  }
+  expect(caught).toBeInstanceOf(RegistryVerifyError)
+  expect((caught as RegistryVerifyError).code).toBe('invalid_icon')
 }
 
 /* --------------------------------------------------------------------------------------------
@@ -1137,6 +1199,7 @@ describe('bundled snapshot and corruption fallback', () => {
     await expect(harness.registry.start()).resolves.toBeUndefined()
     const offline = harness.registry.snapshot()
     for (const entry of bundledRegistry.index.entries) {
+      if (bundledRegistry.objects[entry.sha256] === undefined) continue
       expect(definitionIds(offline)).toContain(entry.id)
       expect(versionOf(offline, entry.id)).toBe(entry.version)
     }
@@ -1145,7 +1208,9 @@ describe('bundled snapshot and corruption fallback', () => {
     // corrupt the stored body. Bumping the shipped definition keeps the DeepSeek policy intact.
     const target = bundledRegistry.index.entries.find(entry => entry.id === 'deepseek') ??
       bundledRegistry.index.entries[0]!
-    const revokedBundled = bundledRegistry.index.entries.find(entry => entry.id !== target.id)!
+    const revokedBundled = bundledRegistry.index.entries.find(
+      entry => entry.id !== target.id && bundledRegistry.objects[entry.sha256] !== undefined
+    )!
     const targetDefinition = JSON.parse(
       bundledRegistry.objects[target.sha256]!.toString('utf8')
     ) as ChannelDefinition
@@ -1217,7 +1282,9 @@ describe('registry-distributed local ledger', () => {
     const remote = createRemote()
     const harness = openClient(dir, remote)
 
-    const v1 = buildLocalEntry(localDefinition({ version: '1.0.0' }))
+    // SPEC 030 §2.2 — sequence 4 already lists `opencsg` 1.0.0 as a catalog-only row, so the
+    // fixture publishes above it; the signed directory must win the same-version catalog slot.
+    const v1 = buildLocalEntry(localDefinition({ version: '1.1.0' }))
     const definition = verifyDefinition(v1.bytes, v1.entry)
     expect(isLocalUsageLedgerDefinition(definition)).toBe(true)
     expect(definition.id).toBe('opencsg')
@@ -1237,19 +1304,19 @@ describe('registry-distributed local ledger', () => {
     expect(installedRecordOf(installed, 'opencsg')).toMatchObject({
       source: 'registry',
       status: 'active',
-      version: '1.0.0',
+      version: '1.1.0',
       grantFingerprint: null
     })
     // A network-free ledger never surfaces a dynamic grant.
     expect(installed.grants['opencsg']).toBeUndefined()
 
     // A newer signed price table replaces the installed body on the next check.
-    const v2 = buildLocalEntry(localDefinition({ version: '1.1.0', name: 'OpenCSG 估算 v1.1' }))
+    const v2 = buildLocalEntry(localDefinition({ version: '1.2.0', name: 'OpenCSG 估算 v1.2' }))
     publishSequence(remote, BASELINE + 2, [v2])
     await harness.registry.check()
     const updated = harness.registry.snapshot()
-    expect(installedVersionOf(updated, 'opencsg')).toBe('1.1.0')
-    expect(versionOf(updated, 'opencsg')).toBe('1.1.0')
+    expect(installedVersionOf(updated, 'opencsg')).toBe('1.2.0')
+    expect(versionOf(updated, 'opencsg')).toBe('1.2.0')
     expect(installedRecordOf(updated, 'opencsg')?.['grantFingerprint']).toBeNull()
 
     // Revocation is the same path as any other signed channel.
@@ -1292,7 +1359,12 @@ describe('registry-distributed local ledger', () => {
  * ------------------------------------------------------------------------------------------ */
 
 function bundledIds(): string[] {
-  return bundledRegistry.index.entries.map(entry => entry.id).sort()
+  // SPEC 030 §2.2 — only channels whose body ships in the snapshot are preinstalled; a
+  // directory-only entry such as `opencsg` is catalogued, never seeded.
+  return bundledRegistry.index.entries
+    .filter((entry) => bundledRegistry.objects[entry.sha256] !== undefined)
+    .map((entry) => entry.id)
+    .sort()
 }
 
 function catalogRecordOf(snapshot: Snapshot, id: string): Record<string, unknown> | undefined {
@@ -1330,6 +1402,7 @@ describe('packaged baseline on first start', () => {
     const snapshot = harness.registry.snapshot()
     expect(installedIds(snapshot).sort()).toEqual(bundledIds())
     for (const entry of bundledRegistry.index.entries) {
+      if (bundledRegistry.objects[entry.sha256] === undefined) continue
       const record = installedRecordOf(snapshot, entry.id)!
       expect(record['source']).toBe('bundled')
       expect(record['status']).toBe('active')
@@ -1697,5 +1770,266 @@ describe('corrupted registry object repair', () => {
     expect(repaired.grants['wallet-repair']).toEqual(expect.objectContaining({ url }))
     expect(await readFile(objectFile)).toEqual(rule.bytes)
     expect((await readState(dir)).acceptedSequence).toBe(acceptedSequence)
+  })
+
+  it('bypasses Chromium HTTP cache when checking the registry index and signature', async () => {
+    const dir = await makeDir()
+    const remote = createRemote()
+    publishSequence(remote, BASELINE + 1, [])
+    const baseFetch = createFetch(remote)
+    const calls: Array<{ url: string; init: RequestInit | undefined }> = []
+    const spyFetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      calls.push({ url, init })
+      return baseFetch(input, init)
+    }) as typeof globalThis.fetch
+
+    const registry = createChannelRegistry({
+      userData: dir,
+      fetch: spyFetch,
+      keys: KEYS,
+      appVersion: '0.8.1',
+      allowDevRegistry: true,
+      now: () => clock,
+      onChange: () => {}
+    })
+    await registry.start()
+    await registry.check()
+
+    expect(calls.length).toBeGreaterThanOrEqual(2)
+    for (const call of calls) {
+      expect(call.init?.cache).toBe('no-store')
+      expect(new Headers(call.init?.headers).get('cache-control')).toBe('no-cache')
+    }
+  })
+})
+
+/* --------------------------------------------------------------------------------------------
+ * SPEC 030 §2.2 / §4 — plugin icons are verified bytes, never trusted markup: the verifier
+ * accepts only a real PNG magic or a passive SVG, and every rejection is the same safe code.
+ * ------------------------------------------------------------------------------------------ */
+
+describe('plugin icon verification', () => {
+  it('accepts a valid PNG and SVG and rejects oversize, tampered, forged and active payloads', () => {
+    const pngMeta = iconMeta(PNG_ICON, 'image/png')
+    expect(verifyIcon(PNG_ICON, pngMeta).equals(PNG_ICON)).toBe(true)
+    expect(iconToDataUrl(PNG_ICON, 'image/png'))
+      .toBe(`data:image/png;base64,${PNG_ICON.toString('base64')}`)
+
+    const svgMeta = iconMeta(SVG_ICON, 'image/svg+xml')
+    expect(verifyIcon(SVG_ICON, svgMeta).equals(SVG_ICON)).toBe(true)
+    expect(iconToDataUrl(SVG_ICON, 'image/svg+xml'))
+      .toBe(`data:image/svg+xml;base64,${SVG_ICON.toString('base64')}`)
+
+    // 1) The hard 32 KiB cap holds even when size and digest are internally consistent.
+    const oversized = Buffer.concat([PNG_ICON, Buffer.alloc(MAX_REGISTRY_ICON_BYTES, 0)])
+    expect(oversized.length).toBeGreaterThan(MAX_REGISTRY_ICON_BYTES)
+    expectInvalidIcon(oversized, iconMeta(oversized, 'image/png'))
+
+    // 2) The advertised size must match the bytes actually verified.
+    expectInvalidIcon(PNG_ICON, { ...pngMeta, size: PNG_ICON.length + 1 })
+
+    // 3) A tampered digest (any single swapped byte) is refused.
+    expectInvalidIcon(PNG_ICON, { ...pngMeta, sha256: '0'.repeat(64) })
+
+    // 4) A PNG declaration must carry the 8-byte PNG magic, not some other image.
+    const fakePng = Buffer.concat([Buffer.from('GIF89a', 'ascii'), PNG_ICON.subarray(8)])
+    expectInvalidIcon(fakePng, iconMeta(fakePng, 'image/png'))
+
+    // 5) Active SVG content is refused: no script, no event handler, no remote URL.
+    const activeSvgs = [
+      '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg"><desc>see https://evil.example/icon</desc></svg>',
+      '<!doctype svg><svg xmlns="http://www.w3.org/2000/svg"></svg>'
+    ]
+    for (const markup of activeSvgs) {
+      const bytes = Buffer.from(markup, 'utf8')
+      expectInvalidIcon(bytes, iconMeta(bytes, 'image/svg+xml'))
+    }
+  })
+})
+
+/* --------------------------------------------------------------------------------------------
+ * SPEC 030 §2.3 / §4 — a check also mirrors the directory's icons into `icons/`, exposes them
+ * as sandbox-safe `data:` URLs and prunes files nothing references any more.
+ * ------------------------------------------------------------------------------------------ */
+
+function iconRequests(remote: Remote): number {
+  return remote.requests.filter((url) => url.includes('/icons/')).length
+}
+
+describe('registry icon sync', () => {
+  it('downloads each icon once, caches it under icons/, exposes data URLs and prunes orphans', async () => {
+    const dir = await makeDir()
+    const remote = createRemote()
+    const harness = openClient(dir, remote)
+
+    const pngEntry = buildEntry(
+      walletDefinition('wallet-icon-png', '1.0.0', 'https://api.wallet-png.example.com/v1/balance'),
+      undefined,
+      { description: '自带 PNG 图标的钱包', icon: publishIcon(remote, PNG_ICON, 'image/png') }
+    )
+    const svgEntry = buildEntry(
+      walletDefinition('wallet-icon-svg', '1.0.0', 'https://api.wallet-svg.example.com/v1/balance'),
+      undefined,
+      { description: '自带 SVG 图标的钱包', icon: publishIcon(remote, SVG_ICON, 'image/svg+xml') }
+    )
+    publishSequence(remote, BASELINE + 1, [pngEntry, svgEntry])
+
+    // A leftover icon from an older directory must be swept once nothing references it.
+    const { iconsDir } = channelRegistryPaths(dir)
+    await mkdir(iconsDir, { recursive: true })
+    const orphan = join(iconsDir, `${'a'.repeat(64)}.png`)
+    await writeFile(orphan, PNG_ICON)
+
+    await harness.registry.check()
+
+    const pngMeta = pngEntry.entry.icon!
+    const svgMeta = svgEntry.entry.icon!
+    expect(await readFile(join(iconsDir, `${pngMeta.sha256}.png`))).toEqual(PNG_ICON)
+    expect(await readFile(join(iconsDir, `${svgMeta.sha256}.svg`))).toEqual(SVG_ICON)
+    expect(await readdir(iconsDir)).not.toContain(`${'a'.repeat(64)}.png`)
+    expect(await readFile(orphan).catch(() => null)).toBeNull()
+
+    const snapshot = harness.registry.snapshot()
+    expect(snapshot.channelIcons['wallet-icon-png']).toBe(iconToDataUrl(PNG_ICON, 'image/png'))
+    expect(snapshot.channelIcons['wallet-icon-svg']).toBe(iconToDataUrl(SVG_ICON, 'image/svg+xml'))
+    expect(catalogRecordOf(snapshot, 'wallet-icon-png')?.['description']).toBe('自带 PNG 图标的钱包')
+    expect(catalogRecordOf(snapshot, 'wallet-icon-png')?.['status']).toBe('available')
+    expect(snapshot.registry.status).toBe('ok')
+    expect(iconRequests(remote)).toBe(2)
+
+    // A later check whose icons are already on disk must not hit the network again.
+    publishSequence(remote, BASELINE + 2, [pngEntry, svgEntry])
+    await harness.registry.check()
+    expect(iconRequests(remote)).toBe(2)
+    expect(harness.registry.snapshot().channelIcons['wallet-icon-svg'])
+      .toBe(iconToDataUrl(SVG_ICON, 'image/svg+xml'))
+  })
+
+  it('keeps the check healthy and leaves the row usable when one icon download fails', async () => {
+    const dir = await makeDir()
+    const remote = createRemote()
+    const harness = openClient(dir, remote)
+
+    const good = buildEntry(
+      walletDefinition('wallet-icon-good', '1.0.0', 'https://api.wallet-good.example.com/v1/balance'),
+      undefined,
+      { icon: publishIcon(remote, PNG_ICON, 'image/png') }
+    )
+    const badIcon = publishIcon(remote, SVG_ICON, 'image/svg+xml')
+    remote.failIcons.add(badIcon.sha256)
+    const bad = buildEntry(
+      walletDefinition('wallet-icon-bad', '1.0.0', 'https://api.wallet-bad.example.com/v1/balance'),
+      undefined,
+      { icon: badIcon }
+    )
+    publishSequence(remote, BASELINE + 1, [good, bad])
+
+    await expect(harness.registry.check()).resolves.toBeUndefined()
+
+    const snapshot = harness.registry.snapshot()
+    // One unreadable icon is cosmetic: it never sets `lastError` nor hides the channel.
+    expect(snapshot.registry.status).toBe('ok')
+    expect(snapshot.registry.lastError).toBeNull()
+    expect(snapshot.channelIcons['wallet-icon-good']).toBe(iconToDataUrl(PNG_ICON, 'image/png'))
+    expect(snapshot.channelIcons['wallet-icon-bad']).toBeUndefined()
+    expect(catalogIds(snapshot)).toEqual(expect.arrayContaining(['wallet-icon-good', 'wallet-icon-bad']))
+  })
+
+  it('keeps an installed plugin icon after a later signed index stops listing the channel', async () => {
+    const dir = await makeDir()
+    const remote = createRemote()
+    const harness = openClient(dir, remote)
+
+    // A non-preinstalled plugin the user installed on purpose, icon included.
+    const url = 'https://api.wallet-icon-durable.example.com/v1/balance'
+    const grant = grantFor('wallet-icon-durable', url)
+    const icon = publishIcon(remote, PNG_ICON, 'image/png')
+    const published = buildEntry(
+      walletDefinition('wallet-icon-durable', '1.0.0', url),
+      grant,
+      { description: '下架后仍保持安装的测试插件', icon }
+    )
+    publishSequence(remote, BASELINE + 1, [published])
+    await harness.registry.check()
+    await harness.registry.install(installInput(published, grantFingerprint(grant)))
+
+    const iconsDir = channelRegistryPaths(dir).iconsDir
+    const iconFile = join(iconsDir, `${icon.sha256}.png`)
+    expect(await readFile(iconFile)).toEqual(PNG_ICON)
+    expect(harness.registry.snapshot().channelIcons['wallet-icon-durable'])
+      .toBe(iconToDataUrl(PNG_ICON, 'image/png'))
+
+    // The next signed directory simply drops the row: no revocation, no replacement body.
+    publishSequence(remote, BASELINE + 2, [])
+    await harness.registry.check()
+
+    // SPEC 030 §2.3 — the installed record still resolves its icon from `icons/`, so prune must
+    // keep that file even though no catalog row names it any more.
+    let snapshot = harness.registry.snapshot()
+    expect(installedIds(snapshot)).toContain('wallet-icon-durable')
+    expect(definitionIds(snapshot)).toContain('wallet-icon-durable')
+    expect(installedRecordOf(snapshot, 'wallet-icon-durable')?.['status']).toBe('active')
+    // Prune must keep the file the installed record still uses, not only catalog-referenced ones.
+    expect(await readFile(iconFile)).toEqual(PNG_ICON)
+    expect(snapshot.channelIcons['wallet-icon-durable']).toBe(iconToDataUrl(PNG_ICON, 'image/png'))
+
+    // The same guarantee holds across an offline restart: its evidence index still authorizes the
+    // rule, and the icon stays readable from disk without the directory listing it.
+    remote.indexFailure = 'network'
+    const restarted = openClient(dir, remote)
+    await restarted.registry.start()
+    snapshot = restarted.registry.snapshot()
+    expect(installedIds(snapshot)).toContain('wallet-icon-durable')
+    expect(definitionIds(snapshot)).toContain('wallet-icon-durable')
+    expect(snapshot.channelIcons['wallet-icon-durable']).toBe(iconToDataUrl(PNG_ICON, 'image/png'))
+    expect(await readFile(iconFile)).toEqual(PNG_ICON)
+  })
+})
+
+/* --------------------------------------------------------------------------------------------
+ * SPEC 030 §2.2 / §4 — the packaged snapshot preinstalls exactly the bundled bodies (never a
+ * catalog-only entry such as `opencsg`) and its icons work with no network at all.
+ * ------------------------------------------------------------------------------------------ */
+
+describe('packaged plugin icons', () => {
+  it('preinstalls only deepseek and aliyun-coupons and serves their icons offline', async () => {
+    const dir = await makeDir()
+    const remote = createRemote()
+    remote.indexFailure = 'network'
+
+    const harness = openClient(dir, remote, { keys: PUBLIC_KEYS })
+    await harness.registry.start()
+
+    // SPEC 030 §2.2 pins FIXED_SEQUENCE = 4, so the directory is newer than the v0.8.0 snapshot.
+    expect(bundledRegistry.index.sequence).toBeGreaterThanOrEqual(4)
+    expect([...PREINSTALLED_CHANNEL_IDS].sort()).toEqual(['aliyun-coupons', 'deepseek'])
+
+    const snapshot = harness.registry.snapshot()
+    expect(installedIds(snapshot).sort()).toEqual([...PREINSTALLED_CHANNEL_IDS].sort())
+    expect(definitionIds(snapshot).sort()).toEqual([...PREINSTALLED_CHANNEL_IDS].sort())
+
+    // `opencsg` is advertised by the signed directory but its body is not packaged: it must be a
+    // marketplace row, never a seeded install.
+    expect(bundledRegistry.index.entries.map((entry) => entry.id)).toContain('opencsg')
+    expect(installedIds(snapshot)).not.toContain('opencsg')
+    expect(definitionIds(snapshot)).not.toContain('opencsg')
+    expect(catalogIds(snapshot)).toContain('opencsg')
+
+    for (const id of PREINSTALLED_CHANNEL_IDS) {
+      expect(snapshot.channelIcons[id]).toMatch(/^data:image\/(png|svg\+xml);base64,[A-Za-z0-9+/=]+$/)
+      const entry = bundledRegistry.index.entries.find((item) => item.id === id)!
+      const icon = entry.icon
+      expect(icon).toBeDefined()
+      const bundledIcon = bundledRegistry.icons[icon!.sha256]
+      expect(bundledIcon).toBeDefined()
+      expect(bundledIcon!.mime).toBe(icon!.mime)
+      expect(sha256(bundledIcon!.bytes)).toBe(icon!.sha256)
+    }
+
+    // The offline start performed no icon request; its icons came from the package.
+    expect(iconRequests(remote)).toBe(0)
   })
 })

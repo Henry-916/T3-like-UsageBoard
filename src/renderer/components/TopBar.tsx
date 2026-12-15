@@ -218,7 +218,7 @@ export function TopBar({ hiddenProviders, range, view, refreshing, maximized, up
                 className="provider-channel" tabIndex={activeItem === itemIndex ? 0 : -1}
                 onFocus={() => setActiveItem(itemIndex)} onClick={() => toggleChannel(item.channelId)}>
                 <span className="provider-check" aria-hidden="true">{checked && <Check size={14} />}</span>
-                <ChannelMark definition={item.definition} size={14} />
+                <ChannelMark src={item.iconUrl} size={14} />
                 {item.label}
               </button>
             )

@@ -119,7 +119,7 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
   const [pendingLeave, setPendingLeave] = useState<SettingsSection | null | undefined>(undefined)
   const [footerTarget, setFooterTarget] = useState<HTMLDivElement | null>(null)
   const [showNotes, setShowNotes] = useState(false)
-  // SPEC 028 §2.1 — 管理渠道 takes over the settings header, so this page needs no second title.
+  // SPEC 030 §2.4 — 插件市场 takes over the settings header, so this page needs no second title.
   const [channelsManage, setChannelsManage] = useState(false)
   // A preload without the channel API never offers a page it cannot fill; an older caller
   // that still asks for 外部渠道 lands on 账号 instead of an inert loading page.
@@ -155,7 +155,7 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
     if (content.current) content.current.scrollTop = 0
   }, [activeSection])
 
-  // Switching pages always leaves 管理渠道, so its header never outlives the page.
+  // Switching pages always leaves 插件市场, so its header never outlives the page.
   useLayoutEffect(() => {
     setChannelsManage(false)
   }, [activeSection])
@@ -259,7 +259,7 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
                   title="返回" disabled={channelsLocked} onClick={() => setChannelsManage(false)}>
                   <ArrowLeft size={15} aria-hidden="true" />
                 </button>
-                <h3>管理渠道</h3>
+                <h3>插件市场</h3>
               </div>
             ) : (
               <div className="settings-heading">

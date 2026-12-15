@@ -51,8 +51,17 @@ export const channelIssueSchema = z.strictObject({
 })
 export type ChannelIssue = z.infer<typeof channelIssueSchema>
 
-export const channelIconKeySchema = z.enum(['deepseek', 'aliyun', 'opencsg', 'generic'])
+/**
+ * SPEC 030 §2.1 — the brand-icon enumeration is gone: an icon key is now an opaque, free-form
+ * label kept only for legacy rules, and the artwork itself ships as plugin bytes in the signed
+ * registry (`channelRegistryIconSchema`).
+ */
+export const channelIconKeySchema = z.string().trim().min(1).max(32)
 export type ChannelIconKey = z.infer<typeof channelIconKeySchema>
+
+/** SPEC 030 §2.1 — the only two icon formats a plugin may ship. */
+export const channelIconMimeSchema = z.enum(['image/png', 'image/svg+xml'])
+export type ChannelIconMime = z.infer<typeof channelIconMimeSchema>
 
 /** `^ch-[a-f0-9-]{36}$` — manual instance id; also the credential directory name. */
 export const manualChannelInstanceIdSchema = z.string().regex(/^ch-[a-f0-9-]{36}$/)
@@ -87,6 +96,17 @@ const isoDateTimeSchema = z.string().refine(value => Number.isFinite(Date.parse(
 
 /** 64 lowercase hex chars: rule bodies, catalog digests and grant fingerprints. */
 const sha256HexSchema = z.string().regex(/^[a-f0-9]{64}$/)
+
+/**
+ * SPEC 030 §2.1 — a plugin icon as declared by the signed index: the digest and size pin the
+ * exact bytes the client downloads (`icons/<sha256>.<ext>`) and `verifyIcon` re-checks on read.
+ */
+export const channelRegistryIconSchema = z.strictObject({
+  sha256: sha256HexSchema,
+  mime: channelIconMimeSchema,
+  size: z.number().int().min(1).max(32_768)
+})
+export type ChannelRegistryIcon = z.infer<typeof channelRegistryIconSchema>
 
 const FORBIDDEN_PATH_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype'])
 
@@ -238,7 +258,8 @@ export const channelDefinitionSchema = z.strictObject({
   version: semverSchema,
   name: z.string().trim().min(1).max(120),
   color: colorSchema,
-  iconKey: channelIconKeySchema,
+  /** SPEC 030 §2.1 — optional now; the plugin's art comes from the signed registry icon. */
+  iconKey: channelIconKeySchema.optional(),
   refreshIntervalSec: z.number().int().min(60).max(86_400),
   credentials: z.array(channelCredentialFieldSchema).min(1).max(16),
   setupGuide: channelSetupGuideSchema.optional(),
@@ -380,7 +401,8 @@ export const localUsageLedgerDefinitionSchema = z.strictObject({
   version: semverSchema,
   name: channelDisplayNameSchema,
   color: colorSchema,
-  iconKey: channelIconKeySchema,
+  /** SPEC 030 §2.1 — optional now; the plugin's art comes from the signed registry icon. */
+  iconKey: channelIconKeySchema.optional(),
   refreshIntervalSec: z.number().int().min(60).max(86_400),
   currency: channelCurrencySchema,
   setupGuide: channelSetupGuideSchema.optional(),
@@ -533,6 +555,10 @@ const channelRegistryEntryShape = z.strictObject({
   size: z.number().int().min(1).max(65_536),
   /** SPEC 029 §2.1 — marks a network-free usage-ledger body distributed by the registry. */
   kind: z.literal('local_usage_ledger').optional(),
+  /** SPEC 030 §2.1 — one-line marketplace blurb shown in the plugin list and dialog. */
+  description: z.string().trim().min(1).max(120).optional(),
+  /** SPEC 030 §2.1 — plugin artwork metadata; the bytes live in the registry `icons/` store. */
+  icon: channelRegistryIconSchema.optional(),
   grant: channelRegistryGrantSchema.optional()
 })
 
@@ -754,6 +780,11 @@ export interface ChannelsReport {
   installed: InstalledChannelRecord[]
   /** SPEC 026 §3.4.1/§3.4.4 — last check, failure count and the safe error code. */
   registry: RegistryStatus
+  /**
+   * SPEC 030 §2.1 — validated plugin icons as `data:image/png;base64,...` /
+   * `data:image/svg+xml;base64,...`, keyed by channel id. A channel without an icon has no key.
+   */
+  channelIcons: Record<string, string>
 }
 
 /* --------------------------------------------------------------------------------------------

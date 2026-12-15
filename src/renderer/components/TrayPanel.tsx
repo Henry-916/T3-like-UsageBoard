@@ -4,7 +4,7 @@ import type { AnyChannelDefinition, ChannelInstanceState } from '../../shared/ch
 import type { UsageProviderKind } from '../../shared/types'
 import { accountSwitchErrorMessage } from '../accountSwitchErrors'
 import {
-  channelAccountName, channelAccountRow, channelIssueMessage, channelMarkDefinition, channelRowCaption,
+  channelAccountName, channelAccountRow, channelIconUrl, channelIssueMessage, channelRowCaption,
   pinnedChannelGroups, trayChannelAmountText, trayChannelDateText, trayChannelNameTooltip, type ChannelGroup
 } from '../channelPresentation'
 import { useChannelsData } from '../hooks/useChannelsData'
@@ -306,6 +306,7 @@ export function TrayPanel() {
           ))}
           {channelGroups.map((group) => (
             <TrayChannelSection key={group.channelId} group={group}
+              iconUrl={channelIconUrl(channelsReport, group.channelId)}
               showTooltip={showTooltip} hideTooltip={hideTooltip} />
           ))}
         </div>
@@ -342,15 +343,17 @@ export function TrayPanel() {
 
 type ShowTooltip = (key: string, text: string | null, event: PointerEvent<HTMLElement>, onlyIfTruncated?: boolean) => void
 
-function TrayChannelSection({ group, showTooltip, hideTooltip }: {
+function TrayChannelSection({ group, iconUrl, showTooltip, hideTooltip }: {
   group: ChannelGroup
+  /** SPEC 030 §2.4 — the channel's own verified icon; absent when the host has none. */
+  iconUrl?: string
   showTooltip: ShowTooltip
   hideTooltip: (key: string) => void
 }) {
   const headingId = `tray-channel-${group.channelId}`
   return (
     <section className="tray-provider tray-channel" aria-labelledby={headingId}>
-      <h2 id={headingId}><ChannelMark definition={channelMarkDefinition(group.definition)} size={16} />{group.definition.name}</h2>
+      <h2 id={headingId}><ChannelMark src={iconUrl} size={16} />{group.definition.name}</h2>
       {group.states.map((state) => (
         <TrayChannelRow key={state.instanceId} state={state} definition={group.definition}
           showTooltip={showTooltip} hideTooltip={hideTooltip} />
