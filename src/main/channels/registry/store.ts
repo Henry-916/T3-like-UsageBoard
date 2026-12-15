@@ -475,9 +475,22 @@ function seedBundledDefaults(
   bundled: BundledRegistry,
   bundledIndexSha256: string
 ): boolean {
+  let changed = false
+
+  // SPEC 032 §2.2 — a `bundled` record pinned to a body the snapshot no longer carries (the channel
+  // left `PREINSTALLED_IDS`) can never resolve again, so it is dropped instead of lingering as an
+  // unavailable install. Registry and local records, the opt-out list and every account stay as
+  // they are: only the app's own packaged promise is withdrawn.
+  const live = state.installed.filter((record) => {
+    if (record.source !== 'bundled') return true
+    if (record.sha256 !== null && bundled.objects[record.sha256] !== undefined) return true
+    changed = true
+    return false
+  })
+  if (changed) state.installed = live
+
   const installedIds = new Set(state.installed.map((record) => record.id))
   const optedOut = new Set(state.uninstalledIds)
-  let changed = false
   for (const entry of bundled.index.entries) {
     // SPEC 030 §2.2 — only a channel whose rule body is actually packaged may be installed by
     // default; a catalog-only row such as `opencsg` stays a remote offer the user installs himself.

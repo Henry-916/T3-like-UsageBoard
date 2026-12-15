@@ -17,6 +17,8 @@ import { verifyDefinition, verifyIcon, verifyIndex } from './registry/verify'
  * and icon keyed by their sha256. Nothing here is handwritten: the shipped
  * definitions and icons are the verified registry payloads. Every other signed
  * catalog entry stays catalog-only and is installed by the user on demand.
+ * SPEC 032 §2.2 sets that preinstalled set to empty, so the payload is a
+ * catalog-only baseline and `builtinDefinitions` is an empty list.
  *
  * Runtime modules must keep using `registry/verify.ts` for all checks; this
  * module only supplies the bytes, so `verify.ts` never has to import it back
@@ -27,7 +29,10 @@ const signature = snapshot.signature
 
 /** Rule bodies keyed by the sha256 recorded in the signed index. */
 const objects: Record<string, Buffer> = {}
-for (const [sha256, object] of Object.entries(snapshot.objects)) {
+// SPEC 032 §2.2 — the snapshot carries no bodies any more, so the record type is stated explicitly
+// instead of being inferred from an empty JSON object literal.
+const objectRecords = snapshot.objects as Record<string, { bytesBase64: string }>
+for (const [sha256, object] of Object.entries(objectRecords)) {
   objects[sha256] = Buffer.from(object.bytesBase64, 'base64')
 }
 
@@ -54,11 +59,12 @@ export const bundledRegistry: {
 }
 
 /**
- * SPEC 030 §2.2 — the only channels whose rule body and icon ship in the app,
- * in their historic first-party order (DeepSeek, then Aliyun). The catalog itself
- * still lists every signed entry, including remote-only ones such as `opencsg`.
+ * SPEC 032 §2.2 — zero preinstall: the app no longer ships any rule body or icon, so a fresh
+ * profile installs nothing and every channel (including `deepseek` and `aliyun-coupons`) comes from
+ * the signed marketplace. The complete signed index still ships, so the catalog — names,
+ * introductions, authors, types and icons — works offline before the first check.
  */
-export const PREINSTALLED_CHANNEL_IDS = ['deepseek', 'aliyun-coupons'] as const
+export const PREINSTALLED_CHANNEL_IDS = [] as const
 
 /**
  * 随包内置的渠道定义（SPEC 025 §2.2.3-4）。

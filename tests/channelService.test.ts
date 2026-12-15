@@ -3,7 +3,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { writeJsonAtomic } from '../src/main/jsonFile'
-import { builtinDefinitions } from '../src/main/channels/builtinDefinitions'
+import {
+  aliyunCouponsFixture, deepseekFixture
+} from './helpers/channelFixtures'
 import { createChannelCredentialsStore } from '../src/main/channels/credentials'
 import { createChannelsService } from '../src/main/channels/service'
 import type { ChannelsService, ChannelsServiceDeps } from '../src/main/channels/service'
@@ -45,13 +47,10 @@ const decrypt = async (bytes: Buffer): Promise<string> => {
   return text.slice(4)
 }
 
-/** The shipped first-party rules, filtered so extra bundled channels never shift expectations. */
-const bundled: ChannelDefinition[] = builtinDefinitions.filter(
-  (definition): definition is ChannelDefinition =>
-    definition.id === 'deepseek' || definition.id === 'aliyun-coupons'
-)
-const deepseekDefinition = bundled.find((definition) => definition.id === 'deepseek')!
-const aliyunDefinition = bundled.find((definition) => definition.id === 'aliyun-coupons')!
+/** SPEC 032 §2.4 — the shipped first-party rules as fixtures; nothing is preinstalled any more. */
+const bundled: ChannelDefinition[] = [deepseekFixture, aliyunCouponsFixture]
+const deepseekDefinition = deepseekFixture
+const aliyunDefinition = aliyunCouponsFixture
 
 function installedRecords(definitions: readonly AnyChannelDefinition[]): InstalledChannelRecord[] {
   return definitions

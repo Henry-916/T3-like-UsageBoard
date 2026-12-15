@@ -2,6 +2,7 @@ import { normalizeGrantUrl } from '../../shared/channelTypes'
 import type {
   ChannelDefinition,
   ChannelErrorCode,
+  ChannelPermissionSummary,
   ChannelRegistryGrant,
   ChannelRequest
 } from '../../shared/channelTypes'
@@ -82,6 +83,43 @@ export function isEnvInstanceId(instanceId: string): boolean {
 export function getHostEnvCredentialPolicy(channelId: string): HostEnvCredentialPolicy | null {
   if (!Object.prototype.hasOwnProperty.call(hostChannelPolicies, channelId)) return null
   return hostChannelPolicies[channelId]?.envCredentials ?? null
+}
+
+/** The summaries of the host's own built-in channels; the table `hostPolicyPermissionSummary` serves. */
+const hostPolicyPermissionSummaries: Record<string, ChannelPermissionSummary> = {
+  deepseek: {
+    url: 'https://api.deepseek.com/user/balance',
+    method: 'GET',
+    authType: 'bearer',
+    credentialKeys: ['apiKey'],
+    mappingKind: 'wallet_balance'
+  },
+  'aliyun-coupons': {
+    url: 'https://business.aliyuncs.com/',
+    method: 'POST',
+    authType: 'aliyun-acs3',
+    credentialKeys: ['accessKeyId', 'accessKeySecret'],
+    mappingKind: 'aliyun_cash_coupons'
+  }
+}
+
+/**
+ * SPEC 032 §2.2 — the install dialog's permission summary for a channel whose permission is decided
+ * by the host policy itself (the built-in ids), so a user-installed `deepseek` or `aliyun-coupons`
+ * still shows its exact request address and credential fields after the app stopped shipping it.
+ *
+ * The values restate `hostChannelPolicies` — the endpoint, the method and the auth type have to
+ * match the same table the runtime request gate reads — plus the mapping kind and the credential
+ * keys the dialog names. Any other id (a registry-only rule, a local ledger) has no host policy, so
+ * it gets no summary: its permissions come from its signed grant or from nothing at all.
+ */
+export function hostPolicyPermissionSummary(
+  channelId: string
+): ChannelPermissionSummary | undefined {
+  if (!Object.prototype.hasOwnProperty.call(hostChannelPolicies, channelId)) return undefined
+  const summary = hostPolicyPermissionSummaries[channelId]
+  if (summary === undefined) return undefined
+  return { ...summary, credentialKeys: [...summary.credentialKeys] }
 }
 
 /* --------------------------------------------------------------------------------------------

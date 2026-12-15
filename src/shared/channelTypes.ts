@@ -63,6 +63,14 @@ export type ChannelIconKey = z.infer<typeof channelIconKeySchema>
 export const channelIconMimeSchema = z.enum(['image/png', 'image/svg+xml'])
 export type ChannelIconMime = z.infer<typeof channelIconMimeSchema>
 
+/**
+ * SPEC 032 §2.1 — the plugin kind a signed entry may declare. v0.8.1 has exactly one, rendered as a
+ * quiet pill next to the plugin name in the marketplace; it stays optional so every older fixture,
+ * snapshot and third-party rule keeps parsing without it (no runtime branch depends on the value).
+ */
+export const channelPluginCategorySchema = z.enum(['external-channel'])
+export type ChannelPluginCategory = z.infer<typeof channelPluginCategorySchema>
+
 /** `^ch-[a-f0-9-]{36}$` — manual instance id; also the credential directory name. */
 export const manualChannelInstanceIdSchema = z.string().regex(/^ch-[a-f0-9-]{36}$/)
 
@@ -557,6 +565,12 @@ const channelRegistryEntryShape = z.strictObject({
   kind: z.literal('local_usage_ledger').optional(),
   /** SPEC 030 §2.1 — one-line marketplace blurb shown in the plugin list and dialog. */
   description: z.string().trim().min(1).max(120).optional(),
+  /** SPEC 032 §2.1 — plugin author shown in the row metadata and the install dialog. */
+  author: z.string().trim().min(1).max(64)
+    .refine((v) => !/[\u0000-\u001f\u007f]/.test(v), { message: '作者名不能包含控制字符' })
+    .optional(),
+  /** SPEC 032 §2.1 — the plugin kind pill; optional so older entries keep parsing. */
+  category: channelPluginCategorySchema.optional(),
   /** SPEC 030 §2.1 — plugin artwork metadata; the bytes live in the registry `icons/` store. */
   icon: channelRegistryIconSchema.optional(),
   grant: channelRegistryGrantSchema.optional()

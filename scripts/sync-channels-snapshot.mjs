@@ -18,6 +18,10 @@
  * locked commit. Every other catalog entry stays catalog-only: the client decides
  * what to install, so packaging an unreviewed body would bypass that choice.
  *
+ * SPEC 032 §2.2 — `PREINSTALLED_IDS` is now empty, so `objects` and `icons` are both
+ * `{}` and the snapshot is a catalog-only baseline: the signed index still proves the
+ * sequence/commit provenance, while nothing runs until the user installs it.
+ *
  * Verification is delegated to the real runtime modules — `registry/verify.ts`
  * (which loads `registry/publicKeys.ts`) — through a one-off Vite SSR module
  * load (`configFile: false`, middleware mode, no watcher, dependency discovery
@@ -36,15 +40,16 @@ const SNAPSHOT_FILE = resolve(ROOT, 'src/main/channels/bundledSnapshot.json')
 /** SPEC 026 §2.1 — the only allowed distribution source. */
 const REGISTRY_URL = 'https://henry-916.github.io/T3-like-UsageBoard-Channels/v1/'
 const REGISTRY_REPOSITORY = 'Henry-916/T3-like-UsageBoard-Channels'
-/** SPEC 030 §2.2 — `sequence: 4` adds `description` + `icon` to the signed catalog. */
-const FIXED_SEQUENCE = 4
+/** SPEC 032 §2.2 — `sequence: 5` adds `author` + `category` to the signed catalog. */
+const FIXED_SEQUENCE = 5
 /** The rule-library commit whose `channels/<id>/definition.json` and `icon.<ext>` files are published. */
-const FIXED_COMMIT = '4e02b070f0e1a12810b2a679b1effcb75de41d42'
+const FIXED_COMMIT = '072fd2127e4c673d298383fec19a15f5f3516078'
 /**
- * SPEC 030 §2.2 — only these channels ship a rule body and an icon in the snapshot.
- * Everything else in the signed index is catalog-only and installed on demand.
+ * SPEC 032 §2.2 — zero preinstall: nothing ships a rule body or an icon any more, so every channel
+ * (including `deepseek` and `aliyun-coupons`) is installed by the user from the marketplace. The
+ * signed index is still packaged in full, so the catalog works offline on a fresh profile.
  */
-const PREINSTALLED_IDS = ['deepseek', 'aliyun-coupons']
+const PREINSTALLED_IDS = []
 const PREINSTALLED_SET = new Set(PREINSTALLED_IDS)
 
 const LIMITS = {
@@ -96,11 +101,11 @@ function printUsage() {
   node scripts/sync-channels-snapshot.mjs                 从固定 Pages 源同步并离线复验快照
   node scripts/sync-channels-snapshot.mjs --verify-only   仅离线复验已提交的快照（不联网）
 
-锁定项（SPEC 026 §1/§2.1、SPEC 030 §2.2，不可覆盖）：
+锁定项（SPEC 026 §1/§2.1、SPEC 030 §2.2、SPEC 032 §2.2，不可覆盖）：
   分发源      ${REGISTRY_URL}
   规则库      ${REGISTRY_REPOSITORY}@${FIXED_COMMIT}
   sequence    ${FIXED_SEQUENCE}
-  预装渠道    ${PREINSTALLED_IDS.join(', ')}（仅这些渠道携带规则正文与图标）`)
+  预装渠道    ${PREINSTALLED_IDS.length === 0 ? '无（全部渠道由用户在插件市场安装）' : PREINSTALLED_IDS.join(', ')}`)
 }
 
 /* --------------------------------------------------------------------------------------------

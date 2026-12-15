@@ -1,6 +1,6 @@
 import type {
   AnyChannelDefinition, ChannelCatalogEntry, ChannelCurrency, ChannelDefinition, ChannelIssue,
-  ChannelInstanceState, ChannelsReport, LocalLedgerInstanceConfig, QuotaMetric
+  ChannelInstanceState, ChannelPluginCategory, ChannelsReport, LocalLedgerInstanceConfig, QuotaMetric
 } from '../shared/channelTypes'
 import { isLocalUsageLedgerDefinition } from '../shared/channelTypes'
 
@@ -619,6 +619,24 @@ export function channelDescription(entry: ChannelCatalogEntry | null | undefined
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : null
 }
 
+/** SPEC 032 §2.3 — the plugin author a signed entry names; `null` when it names none. */
+export function channelAuthor(entry: ChannelCatalogEntry | null | undefined): string | null {
+  const value = entry?.author
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : null
+}
+
+const channelCategoryLabels: Record<ChannelPluginCategory, string> = {
+  'external-channel': '外部渠道'
+}
+
+/** SPEC 032 §2.3 — the pill next to the plugin name; `null` for an entry that declares no type. */
+export function channelCategoryLabel(
+  category: ChannelPluginCategory | null | undefined
+): string | null {
+  if (!category) return null
+  return (channelCategoryLabels as Record<string, string>)[category] ?? null
+}
+
 export type ChannelMarketTab = 'market' | 'installed'
 
 export interface ChannelMarketRow {
@@ -627,6 +645,10 @@ export interface ChannelMarketRow {
   version: string
   /** `null` when the entry ships no introduction, so the row stays short. */
   description: string | null
+  /** SPEC 032 §2.3 — the signed author, shown in the metadata line; `null` when absent. */
+  author: string | null
+  /** SPEC 032 §2.3 — `外部渠道` and friends, drawn as a pill next to the name. */
+  categoryLabel: string | null
   source: string
   installed: boolean
   /** The reason line under the name; `null` when there is nothing to explain. */
@@ -651,6 +673,8 @@ export function channelMarketRows(report: ChannelsReport | null | undefined): Ch
       name: entry.name,
       version: entry.version,
       description: channelDescription(entry),
+      author: channelAuthor(entry),
+      categoryLabel: channelCategoryLabel(entry.category),
       source: entry.source,
       installed,
       statusText: catalogStatusText(entry),
@@ -672,6 +696,8 @@ export function channelInstalledRows(report: ChannelsReport | null | undefined):
       name: record.name,
       version: record.version,
       description: channelDescription(entry),
+      author: channelAuthor(entry),
+      categoryLabel: channelCategoryLabel(entry?.category),
       source: record.source,
       installed: true,
       statusText: installedStatusText(record),
@@ -682,13 +708,13 @@ export function channelInstalledRows(report: ChannelsReport | null | undefined):
   })
 }
 
-/** Case-insensitive `name` / `id` / `description` match; a blank query keeps every row. */
+/** Case-insensitive `name` / `id` / `description` / author / type match; a blank query keeps every row. */
 export function filterChannelRows(
   rows: readonly ChannelMarketRow[], query: string
 ): ChannelMarketRow[] {
   const needle = query.trim().toLocaleLowerCase()
   if (!needle) return [...rows]
-  return rows.filter(row => [row.name, row.id, row.description ?? '']
+  return rows.filter(row => [row.name, row.id, row.description ?? '', row.author ?? '', row.categoryLabel ?? '']
     .some(value => value.toLocaleLowerCase().includes(needle)))
 }
 

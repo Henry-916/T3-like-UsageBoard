@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { ChannelDefinition, ChannelIssue, QuotaMetric } from '../src/shared/channelTypes'
-import { builtinDefinitions } from '../src/main/channels/builtinDefinitions'
 import {
   runChannelRequest,
   type RunChannelRequestResult
@@ -9,14 +8,14 @@ import {
   hostChannelPolicies,
   MAX_RESPONSE_BYTES
 } from '../src/main/channels/policy'
+import { aliyunCouponsFixture, deepseekFixture } from './helpers/channelFixtures'
 
 const NOW = Date.parse('2026-10-30T15:00:00Z')
 const now = () => NOW
 
-// SPEC 029 — the bundled list is now `AnyChannelDefinition[]`; both packaged channels below are
-// network channels, so the engine tests narrow them once here.
-const deepseek = builtinDefinitions.find((entry) => entry.id === 'deepseek')! as ChannelDefinition
-const aliyun = builtinDefinitions.find((entry) => entry.id === 'aliyun-coupons')! as ChannelDefinition
+// SPEC 032 §2.4 — the app preinstalls nothing, so both first-party rules come from the fixtures.
+const deepseek = deepseekFixture
+const aliyun = aliyunCouponsFixture
 
 interface FetchCall {
   url: string

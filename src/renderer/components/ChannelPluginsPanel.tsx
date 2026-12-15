@@ -2,9 +2,10 @@ import { LoaderCircle, RefreshCw, Search } from 'lucide-react'
 import { useId, useLayoutEffect, useState } from 'react'
 import type { ChannelsReport } from '../../shared/channelTypes'
 import {
-  catalogStatusText, channelCheckText, channelDescription, channelIconUrl, channelInstalledRows,
-  channelMarketRows, channelPermissionSummary, channelSourceLabel, filterChannelRows,
-  isRegistryEntryChanged, registryResultText, uninstallErrorText, type ChannelMarketTab
+  catalogStatusText, channelAuthor, channelCategoryLabel, channelCheckText, channelDescription,
+  channelIconUrl, channelInstalledRows, channelMarketRows, channelPermissionSummary,
+  channelSourceLabel, filterChannelRows, isRegistryEntryChanged, registryResultText,
+  uninstallErrorText, type ChannelMarketTab
 } from '../channelPresentation'
 import { useChannelsData } from '../hooks/useChannelsData'
 import { ChannelMark } from './ChannelMark'
@@ -132,6 +133,9 @@ export function ChannelPluginsPanel({ onLockedChange }: {
   const targetDefinition = target ? definitionById.get(target.id) ?? null : null
   const permission = target ? channelPermissionSummary(target, targetDefinition) : null
   const targetDescription = channelDescription(target)
+  // SPEC 032 §2.3 — the type and the author ride along with the snapshot the dialog locked.
+  const targetCategory = channelCategoryLabel(target?.category)
+  const targetAuthor = channelAuthor(target)
   const tabId = (tab: ChannelMarketTab) => `${formId}-${tab}-tab`
   const panelId = `${formId}-market-panel`
   const emptyText = search.trim()
@@ -177,9 +181,15 @@ export function ChannelPluginsPanel({ onLockedChange }: {
                 data-status={row.entry?.status}>
                 <ChannelMark src={row.iconUrl ?? undefined} size={24} />
                 <div className="channel-catalog-ident">
-                  <span className="channel-catalog-name">{row.name}</span>
+                  <span className="channel-catalog-title">
+                    <span className="channel-catalog-name">{row.name}</span>
+                    {row.categoryLabel && (
+                      <span className="channel-catalog-category">{row.categoryLabel}</span>
+                    )}
+                  </span>
                   <span className="channel-catalog-meta">
                     <span className="channel-catalog-version">v{row.version}</span>
+                    {row.author && <span className="channel-catalog-author">{row.author}</span>}
                     {marketTab === 'installed' && (
                       // Legacy local records never auto-update; point to the market instead.
                       <span className="channel-catalog-source" data-source={row.source}
@@ -224,6 +234,8 @@ export function ChannelPluginsPanel({ onLockedChange }: {
             {targetDescription && <p className="channel-dialog-desc">{targetDescription}</p>}
             <dl className="channel-dialog-meta">
               <div><dt>来源</dt><dd>{channelSourceLabel(target.source)}</dd></div>
+              {targetCategory && <div><dt>类型</dt><dd>{targetCategory}</dd></div>}
+              {targetAuthor && <div><dt>作者</dt><dd>{targetAuthor}</dd></div>}
               {target.kind === 'local_usage_ledger' ? (
                 <div><dt>权限</dt><dd>仅读取本机 OpenCode 用量</dd></div>
               ) : permission && (

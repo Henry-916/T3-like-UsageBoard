@@ -1181,7 +1181,7 @@ describe('revocation and account preservation', () => {
  * ------------------------------------------------------------------------------------------ */
 
 describe('bundled snapshot and corruption fallback', () => {
-  it('serves the bundled snapshot offline and falls back to it without rolling back revocation or the watermark', async () => {
+  it('serves the packaged catalog offline with nothing installed and never rolls back revocation or the watermark', async () => {
     const dir = await makeDir()
     const remote = createRemote()
     const harness = openClient(dir, remote)
@@ -1198,30 +1198,37 @@ describe('bundled snapshot and corruption fallback', () => {
 
     await expect(harness.registry.start()).resolves.toBeUndefined()
     const offline = harness.registry.snapshot()
-    for (const entry of bundledRegistry.index.entries) {
-      if (bundledRegistry.objects[entry.sha256] === undefined) continue
-      expect(definitionIds(offline)).toContain(entry.id)
-      expect(versionOf(offline, entry.id)).toBe(entry.version)
-    }
+    // SPEC 032 §2.2 — the packaged directory is a catalog, not an install: nothing runs until the
+    // user confirms a row, and every signed entry is still browsable offline.
+    expect(installedIds(offline)).toEqual([])
+    expect(definitionIds(offline)).toEqual([])
+    expect(catalogIds(offline).sort()).toEqual(
+      bundledRegistry.index.entries.map(entry => entry.id).sort()
+    )
 
-    // Hot-update a bundled channel with a rule body that still satisfies its host policy, then
-    // corrupt the stored body. Bumping the shipped definition keeps the DeepSeek policy intact.
-    const target = bundledRegistry.index.entries.find(entry => entry.id === 'deepseek') ??
-      bundledRegistry.index.entries[0]!
-    const revokedBundled = bundledRegistry.index.entries.find(
-      entry => entry.id !== target.id && bundledRegistry.objects[entry.sha256] !== undefined
-    )!
-    const targetDefinition = JSON.parse(
-      bundledRegistry.objects[target.sha256]!.toString('utf8')
-    ) as ChannelDefinition
-    const upgraded = buildEntry({ ...targetDefinition, version: '1.0.1' })
-    publishSequence(remote, BASELINE + 1, [upgraded], [revokedBundled.id])
+    // Install two signed rules, then revoke one and corrupt the other's stored body. A damaged rule
+    // must go unavailable (there is no packaged body to fall back on) while the revocation and the
+    // anti-replay watermark stay exactly where the check committed them.
+    const aUrl = 'https://api.wallet-a.example.com/v1/balance'
+    const bUrl = 'https://api.wallet-b.example.com/v1/balance'
+    const aGrant = grantFor('wallet-a', aUrl)
+    const bGrant = grantFor('wallet-b', bUrl)
+    const a = buildEntry(walletDefinition('wallet-a', '1.0.0', aUrl), aGrant)
+    const b = buildEntry(walletDefinition('wallet-b', '1.0.0', bUrl), bGrant)
+    publishSequence(remote, BASELINE + 1, [a, b])
     remote.indexFailure = null
     await harness.registry.check()
-    expect(versionOf(harness.registry.snapshot(), target.id)).toBe('1.0.1')
-    expect(definitionIds(harness.registry.snapshot())).not.toContain(revokedBundled.id)
+    await harness.registry.install(installInput(a, grantFingerprint(aGrant)))
+    await harness.registry.install(installInput(b, grantFingerprint(bGrant)))
+    expect(installedIds(harness.registry.snapshot()).sort()).toEqual(['wallet-a', 'wallet-b'])
 
-    const storedObject = join(dir, 'channels-registry', 'objects', `${upgraded.entry.sha256}.json`)
+    const b2 = buildEntry(walletDefinition('wallet-b', '1.1.0', bUrl), bGrant)
+    publishSequence(remote, BASELINE + 2, [a, b2], ['wallet-a'])
+    await harness.registry.check()
+    expect(versionOf(harness.registry.snapshot(), 'wallet-b')).toBe('1.1.0')
+    expect(definitionIds(harness.registry.snapshot())).not.toContain('wallet-a')
+
+    const storedObject = join(dir, 'channels-registry', 'objects', `${b2.entry.sha256}.json`)
     await writeFile(storedObject, '{"schemaVersion":1,"id":', 'utf8')
     remote.indexFailure = 'network'
 
@@ -1229,15 +1236,16 @@ describe('bundled snapshot and corruption fallback', () => {
     await restarted.registry.start()
     const snapshot = restarted.registry.snapshot()
 
-    // The broken rule falls back to the exact bundled body, not to nothing.
-    expect(versionOf(snapshot, target.id)).toBe(target.version)
-    const fallback = definitionOf(snapshot, target.id)!
-    expect(fallback).toEqual(targetDefinition)
+    // The broken rule is reported unavailable instead of being revived from the app, and its record
+    // (the user's install and the version it pinned) is kept for the next successful repair.
+    expect(installedRecordOf(snapshot, 'wallet-b')?.['status']).toBe('unavailable')
+    expect(installedVersionOf(snapshot, 'wallet-b')).toBe('1.1.0')
+    expect(definitionIds(snapshot)).not.toContain('wallet-b')
     // Revocation and the anti-replay watermark never roll back with it.
-    expect(definitionIds(snapshot)).not.toContain(revokedBundled.id)
+    expect(definitionIds(snapshot)).not.toContain('wallet-a')
     const state = await readState(dir)
-    expect(state.acceptedSequence).toBe(bundledRegistry.index.sequence + 1)
-    expect(state.revokedIds).toContain(revokedBundled.id)
+    expect(state.acceptedSequence).toBe(bundledRegistry.index.sequence + 2)
+    expect(state.revokedIds).toContain('wallet-a')
   })
 })
 
@@ -1359,8 +1367,8 @@ describe('registry-distributed local ledger', () => {
  * ------------------------------------------------------------------------------------------ */
 
 function bundledIds(): string[] {
-  // SPEC 030 §2.2 — only channels whose body ships in the snapshot are preinstalled; a
-  // directory-only entry such as `opencsg` is catalogued, never seeded.
+  // SPEC 032 §2.2 — zero preinstall: no channel ships a rule body, so a fresh profile seeds nothing.
+  // Kept as a named helper so a future packaged rule only has to change this one loop.
   return bundledRegistry.index.entries
     .filter((entry) => bundledRegistry.objects[entry.sha256] !== undefined)
     .map((entry) => entry.id)
@@ -1373,7 +1381,7 @@ function catalogRecordOf(snapshot: Snapshot, id: string): Record<string, unknown
 }
 
 describe('packaged baseline on first start', () => {
-  it('persists the bundled watermark, index + signature and both installed defaults offline', async () => {
+  it('persists the bundled watermark, index + signature and the full catalog offline', async () => {
     const dir = await makeDir()
     const remote = createRemote()
     remote.indexFailure = 'network'
@@ -1398,31 +1406,34 @@ describe('packaged baseline on first start', () => {
     expect(storedSignature).toBe(bundledRegistry.signature.trim())
     expect(verifyIndex(storedIndex, storedSignature, PUBLIC_KEYS)).toEqual(bundledRegistry.index)
 
-    // Both shipped channels are installed defaults, not merely discoverable rows.
+    // SPEC 032 §2.2 — zero preinstall: a fresh profile has no install and no runnable definition,
+    // while every signed catalog entry (author and type included) is already browsable offline.
     const snapshot = harness.registry.snapshot()
-    expect(installedIds(snapshot).sort()).toEqual(bundledIds())
+    expect(snapshot.installed).toEqual([])
+    expect(snapshot.definitions).toEqual([])
+    expect(catalogIds(snapshot).sort()).toEqual(
+      bundledRegistry.index.entries.map(entry => entry.id).sort()
+    )
     for (const entry of bundledRegistry.index.entries) {
-      if (bundledRegistry.objects[entry.sha256] === undefined) continue
-      const record = installedRecordOf(snapshot, entry.id)!
-      expect(record['source']).toBe('bundled')
-      expect(record['status']).toBe('active')
-      expect(record['version']).toBe(entry.version)
-      expect(record['sha256']).toBe(entry.sha256)
-      expect(record['grantFingerprint']).toBeNull()
-      expect(versionOf(snapshot, entry.id)).toBe(entry.version)
+      expect(catalogRecordOf(snapshot, entry.id)).toMatchObject({
+        source: 'registry',
+        status: 'available',
+        sha256: entry.sha256
+      })
     }
 
     // Restart offline: the baseline is already committed and nothing drifts.
     const restarted = openClient(dir, remote, { keys: PUBLIC_KEYS })
     await restarted.registry.start()
-    expect(installedIds(restarted.registry.snapshot()).sort()).toEqual(bundledIds())
+    expect(restarted.registry.snapshot().installed).toEqual([])
+    expect(restarted.registry.snapshot().definitions).toEqual([])
     const after = await readState(dir)
     expect(after.acceptedSequence).toBe(state.acceptedSequence)
     expect(after.acceptedIndexSha256).toBe(state.acceptedIndexSha256)
     expect(after.acceptedKeyId).toBe(state.acceptedKeyId)
   })
 
-  it('reads a v0.8.0 local rule alongside the defaults and never reinstalls a removed default', async () => {
+  it('keeps a v0.8.0 local rule and drops a bundled record the snapshot no longer carries', async () => {
     const dir = await makeDir()
     const remote = createRemote()
     remote.indexFailure = 'network'
@@ -1436,6 +1447,10 @@ describe('packaged baseline on first start', () => {
     const legacyBytes = Buffer.from(JSON.stringify(legacy), 'utf8')
     await mkdir(join(dir, 'channels-registry', 'local'), { recursive: true })
     await writeFile(join(dir, 'channels-registry', 'local', 'local-opencsg.json'), legacyBytes)
+    // SPEC 032 §2.2 — an upgraded profile also carries `deepseek` as a packaged install. Its body is
+    // no longer in the snapshot, so the record has to be dropped on load instead of lingering as an
+    // install that can never run; registry/local records, the opt-out list and accounts stay.
+    const deepseekEntry = bundledRegistry.index.entries.find((entry) => entry.id === 'deepseek')!
     const seeded = await readState(dir)
     seeded.installed = [
       ...(seeded.installed as unknown[]),
@@ -1449,75 +1464,48 @@ describe('packaged baseline on first start', () => {
         status: 'active',
         evidenceIndexSha256: null,
         evidenceSequence: null
+      },
+      {
+        id: deepseekEntry.id,
+        name: deepseekEntry.name,
+        version: deepseekEntry.version,
+        source: 'bundled',
+        sha256: deepseekEntry.sha256,
+        grantFingerprint: null,
+        status: 'active',
+        evidenceIndexSha256: sha256(bundledRegistry.indexBytes),
+        evidenceSequence: bundledRegistry.index.sequence
       }
     ]
     await writeState(dir, seeded)
 
     const restarted = openClient(dir, remote, { keys: PUBLIC_KEYS })
     await restarted.registry.start()
-    const withLocal = [...bundledIds(), 'local-opencsg'].sort()
-    expect(installedIds(restarted.registry.snapshot()).sort()).toEqual(withLocal)
-    expect(installedVersionOf(restarted.registry.snapshot(), 'local-opencsg')).toBe('1.0.0')
-    expect(installedRecordOf(restarted.registry.snapshot(), 'local-opencsg')?.['source']).toBe('local')
-    expect(definitionIds(restarted.registry.snapshot())).toContain('local-opencsg')
+    const snapshot = restarted.registry.snapshot()
+    // The local rule survives untouched; the stale packaged install is gone.
+    expect(installedIds(snapshot)).toEqual(['local-opencsg'])
+    expect(installedVersionOf(snapshot, 'local-opencsg')).toBe('1.0.0')
+    expect(installedRecordOf(snapshot, 'local-opencsg')?.['source']).toBe('local')
+    expect(definitionIds(snapshot)).toEqual(['local-opencsg'])
+    expect(installedRecordOf(snapshot, 'deepseek')).toBeUndefined()
+    // The cleanup is persisted, and it never turns into an opt-out the user did not ask for.
+    const cleaned = await readState(dir)
+    expect(idsOf(cleaned.installed as unknown[])).toEqual(['local-opencsg'])
+    expect(cleaned.uninstalledIds).toEqual([])
+    // The channel it used to install is still a marketplace row.
+    expect(catalogIds(snapshot)).toContain('deepseek')
 
-    // Removing a shipped default is a durable decision (SPEC 026 §3.4.2).
-    const [removedDefault, ...keptDefaults] = bundledIds()
-    await restarted.registry.uninstall(removedDefault!)
-    const afterRemove = restarted.registry.snapshot()
-    expect(installedIds(afterRemove).sort()).toEqual([...keptDefaults, 'local-opencsg'].sort())
-    expect(definitionIds(afterRemove)).not.toContain(removedDefault)
-    expect(catalogIds(afterRemove)).toContain(removedDefault)
-    expect((await readState(dir)).uninstalledIds).toContain(removedDefault)
-
-    const afterRestart = openClient(dir, remote, { keys: PUBLIC_KEYS })
-    await afterRestart.registry.start()
-    expect(installedIds(afterRestart.registry.snapshot()).sort())
-      .toEqual([...keptDefaults, 'local-opencsg'].sort())
-    expect(definitionIds(afterRestart.registry.snapshot())).not.toContain(removedDefault)
-
-    // Explicitly installing the removed default while offline is the only way back (SPEC 026
-    // §3.4.2): the opt-out is dropped and the shipped rule becomes installed and runnable again.
-    const removedEntry = bundledRegistry.index.entries.find(entry => entry.id === removedDefault)!
-    await afterRestart.registry.install({
-      channelId: removedEntry.id,
-      expectedSha256: removedEntry.sha256,
-      expectedGrantFingerprint: null
-    })
-
-    const reinstalled = afterRestart.registry.snapshot()
-    expect(installedIds(reinstalled)).toContain(removedEntry.id)
-    expect(definitionIds(reinstalled)).toContain(removedEntry.id)
-    expect(versionOf(reinstalled, removedEntry.id)).toBe(removedEntry.version)
-    const reinstalledRecord = installedRecordOf(reinstalled, removedEntry.id)!
-    expect(reinstalledRecord['source']).toBe('bundled')
-    expect(reinstalledRecord['status']).toBe('active')
-    expect(reinstalledRecord['sha256']).toBe(removedEntry.sha256)
-    expect(reinstalledRecord['grantFingerprint']).toBeNull()
-    expect((await readState(dir)).uninstalledIds).not.toContain(removedEntry.id)
-
-    // The explicit reinstall is durable across another offline start.
-    const afterReinstallRestart = openClient(dir, remote, { keys: PUBLIC_KEYS })
-    await afterReinstallRestart.registry.start()
-    const durable = afterReinstallRestart.registry.snapshot()
-    expect(installedIds(durable)).toContain(removedEntry.id)
-    expect(definitionIds(durable)).toContain(removedEntry.id)
-    expect(versionOf(durable, removedEntry.id)).toBe(removedEntry.version)
-    expect(installedRecordOf(durable, removedEntry.id)?.['status']).toBe('active')
-    expect((await readState(dir)).uninstalledIds).not.toContain(removedEntry.id)
-
-    // Removing everything leaves nothing to auto-reinstall on the next start.
-    for (const id of bundledIds()) await afterReinstallRestart.registry.uninstall(id)
-    await afterReinstallRestart.registry.uninstall('local-opencsg')
-    expect(afterReinstallRestart.registry.snapshot().installed).toHaveLength(0)
+    // Uninstalling the local rule stays durable: nothing is resurrected on the next offline start.
+    await restarted.registry.uninstall('local-opencsg')
+    expect(restarted.registry.snapshot().installed).toHaveLength(0)
 
     const empty = openClient(dir, remote, { keys: PUBLIC_KEYS })
     await empty.registry.start()
     const finalSnapshot = empty.registry.snapshot()
     expect(finalSnapshot.installed).toHaveLength(0)
     expect(definitionIds(finalSnapshot)).toEqual([])
+    expect(catalogIds(finalSnapshot)).toContain('deepseek')
     const finalState = await readState(dir)
-    expect(finalState.uninstalledIds).toEqual(expect.arrayContaining(bundledIds()))
     expect(finalState.acceptedSequence).toBe(bundledRegistry.index.sequence)
     expect(finalState.acceptedKeyId).toBe(bundledRegistry.index.keyId)
     await expect(readFile(join(dir, 'channels-registry', 'local', 'local-opencsg.json'), 'utf8')).rejects.toThrow()
@@ -1691,12 +1679,18 @@ describe('tampered safe pointer fails closed', () => {
     const harness = openClient(dir, remote)
 
     const url = 'https://api.wallet-tail.example.com/v1/balance'
-    const entry = buildEntry(walletDefinition('wallet-tail', '1.0.0', url))
-    const revokingSequence = BASELINE + 7
-    publishSequence(remote, revokingSequence, [entry], ['deepseek'])
+    const grant = grantFor('wallet-tail', url)
+    const entry = buildEntry(walletDefinition('wallet-tail', '1.0.0', url), grant)
+    // SPEC 032 §2.2 — nothing is preinstalled, so the revoked record is one the user installed.
+    publishSequence(remote, BASELINE + 6, [entry])
     await harness.registry.check()
-    expect(definitionIds(harness.registry.snapshot())).not.toContain('deepseek')
-    expect(installedRecordOf(harness.registry.snapshot(), 'deepseek')?.['status']).toBe('revoked')
+    await harness.registry.install(installInput(entry, grantFingerprint(grant)))
+
+    const revokingSequence = BASELINE + 7
+    publishSequence(remote, revokingSequence, [entry], ['wallet-tail'])
+    await harness.registry.check()
+    expect(definitionIds(harness.registry.snapshot())).not.toContain('wallet-tail')
+    expect(installedRecordOf(harness.registry.snapshot(), 'wallet-tail')?.['status']).toBe('revoked')
 
     // The next directory simply does not list the revocation: only the cumulative state.json copy
     // keeps it in force, so emptying that array would resurrect the channel.
@@ -1705,7 +1699,7 @@ describe('tampered safe pointer fails closed', () => {
     await harness.registry.check()
     const committed = await readState(dir)
     expect(committed.acceptedSequence).toBe(forgetfulSequence)
-    expect(committed.revokedIds).toContain('deepseek')
+    expect(committed.revokedIds).toContain('wallet-tail')
 
     // A legal empty array with the previous checksum: an inconsistency, not a revocation amnesty.
     await writeState(dir, { ...committed, revokedIds: [] })
@@ -1716,7 +1710,7 @@ describe('tampered safe pointer fails closed', () => {
     expect(error?.message).toBe('registry_state_corrupt')
 
     // Nothing was rewritten, and the signed directory on disk still carries no such revocation, so
-    // the only thing that could have brought `deepseek` back is the damaged state file itself.
+    // the only thing that could have brought `wallet-tail` back is the damaged state file itself.
     const after = await readState(dir)
     expect(after.revokedIds).toEqual([])
     expect(after.acceptedSequence).toBe(forgetfulSequence)
@@ -1990,12 +1984,13 @@ describe('registry icon sync', () => {
 })
 
 /* --------------------------------------------------------------------------------------------
- * SPEC 030 §2.2 / §4 — the packaged snapshot preinstalls exactly the bundled bodies (never a
- * catalog-only entry such as `opencsg`) and its icons work with no network at all.
+ * SPEC 032 §2.2 / §4.1 — zero preinstall: the packaged snapshot is a catalog only, and every signed
+ * entry carries the author, the plugin type and — for a host-policy channel — its permission summary
+ * even though nothing ships a rule body any more.
  * ------------------------------------------------------------------------------------------ */
 
-describe('packaged plugin icons', () => {
-  it('preinstalls only deepseek and aliyun-coupons and serves their icons offline', async () => {
+describe('zero preinstall and plugin metadata', () => {
+  it('ships no rule body or icon and still describes every signed entry with author, type and permissions', async () => {
     const dir = await makeDir()
     const remote = createRemote()
     remote.indexFailure = 'network'
@@ -2003,33 +1998,44 @@ describe('packaged plugin icons', () => {
     const harness = openClient(dir, remote, { keys: PUBLIC_KEYS })
     await harness.registry.start()
 
-    // SPEC 030 §2.2 pins FIXED_SEQUENCE = 4, so the directory is newer than the v0.8.0 snapshot.
-    expect(bundledRegistry.index.sequence).toBeGreaterThanOrEqual(4)
-    expect([...PREINSTALLED_CHANNEL_IDS].sort()).toEqual(['aliyun-coupons', 'deepseek'])
+    // 1. Nothing is packaged: no rule body, no icon, while the signed index stays the baseline.
+    expect([...PREINSTALLED_CHANNEL_IDS]).toEqual([])
+    expect(bundledRegistry.objects).toEqual({})
+    expect(bundledRegistry.icons).toEqual({})
+    expect(bundledRegistry.index.sequence).toBeGreaterThanOrEqual(5)
 
+    // 2. A fresh profile installs nothing but can browse the whole signed catalog offline.
     const snapshot = harness.registry.snapshot()
-    expect(installedIds(snapshot).sort()).toEqual([...PREINSTALLED_CHANNEL_IDS].sort())
-    expect(definitionIds(snapshot).sort()).toEqual([...PREINSTALLED_CHANNEL_IDS].sort())
-
-    // `opencsg` is advertised by the signed directory but its body is not packaged: it must be a
-    // marketplace row, never a seeded install.
-    expect(bundledRegistry.index.entries.map((entry) => entry.id)).toContain('opencsg')
-    expect(installedIds(snapshot)).not.toContain('opencsg')
-    expect(definitionIds(snapshot)).not.toContain('opencsg')
-    expect(catalogIds(snapshot)).toContain('opencsg')
-
-    for (const id of PREINSTALLED_CHANNEL_IDS) {
-      expect(snapshot.channelIcons[id]).toMatch(/^data:image\/(png|svg\+xml);base64,[A-Za-z0-9+/=]+$/)
-      const entry = bundledRegistry.index.entries.find((item) => item.id === id)!
-      const icon = entry.icon
-      expect(icon).toBeDefined()
-      const bundledIcon = bundledRegistry.icons[icon!.sha256]
-      expect(bundledIcon).toBeDefined()
-      expect(bundledIcon!.mime).toBe(icon!.mime)
-      expect(sha256(bundledIcon!.bytes)).toBe(icon!.sha256)
+    expect(installedIds(snapshot)).toEqual([])
+    expect(definitionIds(snapshot)).toEqual([])
+    expect(catalogIds(snapshot).sort()).toEqual(['aliyun-coupons', 'deepseek', 'opencsg'])
+    for (const id of ['aliyun-coupons', 'deepseek', 'opencsg']) {
+      expect(catalogRecordOf(snapshot, id)).toMatchObject({
+        author: 'Henry-916',
+        category: 'external-channel'
+      })
     }
 
-    // The offline start performed no icon request; its icons came from the package.
+    // 3. A user-installed deepseek / aliyun-coupons still shows the host policy's exact address and
+    // credential fields; the network-free ledger asks for no network permission at all.
+    expect(catalogRecordOf(snapshot, 'deepseek')?.['permissions']).toEqual({
+      url: 'https://api.deepseek.com/user/balance',
+      method: 'GET',
+      authType: 'bearer',
+      credentialKeys: ['apiKey'],
+      mappingKind: 'wallet_balance'
+    })
+    expect(catalogRecordOf(snapshot, 'aliyun-coupons')?.['permissions']).toEqual({
+      url: 'https://business.aliyuncs.com/',
+      method: 'POST',
+      authType: 'aliyun-acs3',
+      credentialKeys: ['accessKeyId', 'accessKeySecret'],
+      mappingKind: 'aliyun_cash_coupons'
+    })
+    expect(catalogRecordOf(snapshot, 'opencsg')?.['permissions']).toBeUndefined()
+
+    // No icon ships and none is fetched on an offline start: the renderer draws its placeholder.
+    expect(snapshot.channelIcons).toEqual({})
     expect(iconRequests(remote)).toBe(0)
   })
 })

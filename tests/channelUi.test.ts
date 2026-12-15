@@ -3,7 +3,7 @@ import { isValidElement, type ReactElement, type ReactNode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ChannelDefinition, ChannelInstanceState, ChannelsReport, QuotaMetric } from '../src/shared/channelTypes'
 import { channelSetupGuideSchema } from '../src/shared/channelTypes'
-import { builtinDefinitions } from '../src/main/channels/builtinDefinitions'
+import { aliyunCouponsFixture, deepseekFixture } from './helpers/channelFixtures'
 import { validateExternalUrl } from '../src/main/accounts/externalUrl'
 import type { LimitsReport } from '../src/shared/limitsTypes'
 import type { UsageProviderKind } from '../src/shared/types'
@@ -362,24 +362,28 @@ function manageReport(overrides: Partial<ChannelsReport> = {}): ChannelsReport {
         id: 'deepseek', name: 'DeepSeek', version: '1.0.0', schemaVersion: 1, minAppVersion: '0.8.0',
         size: 1024, source: 'bundled', status: 'available',
         description: '读取官方余额接口里的充值余额与赠金。',
+        author: 'Henry-916', category: 'external-channel',
         sha256: 'a'.repeat(64), grantFingerprint: null
       },
       {
         id: 'aliyun-coupons', name: '阿里云代金券', version: '1.0.0', schemaVersion: 1, minAppVersion: '0.8.0',
         size: 1024, source: 'bundled', status: 'available',
         description: '查询中国站现金代金券余额与最早到期时间。',
+        author: 'Henry-916', category: 'external-channel',
         sha256: 'b'.repeat(64), grantFingerprint: null
       },
       {
         id: 'wallet-demo', name: '示例钱包', version: '1.2.0', schemaVersion: 1, minAppVersion: '0.8.0',
         size: 2048, source: 'registry', status: 'available',
         description: '示例钱包接口，用来演示安装与权限确认。',
+        author: 'wallet-team', category: 'external-channel',
         sha256: 'c'.repeat(64), grantFingerprint: 'f'.repeat(64), grant: walletDemoGrant
       },
       {
         id: 'broken-one', name: '不兼容渠道', version: '2.0.0', schemaVersion: 1, minAppVersion: '9.0.0',
         size: 1024, source: 'registry', status: 'incompatible',
         description: '需要更高版本的客户端。',
+        author: 'someone-else',
         sha256: 'd'.repeat(64), grantFingerprint: null
       }
     ],
@@ -542,7 +546,8 @@ describe('built-in Aliyun setup guide', () => {
   const policy = '{"Version":"1","Statement":[{"Effect":"Allow","Action":["bss:DescribeCoupons"],"Resource":["*"]}]}'
 
   it('ships the SPEC 027 §3.2 copy with the policy text verbatim', () => {
-    const guide = builtinDefinitions.find((definition) => definition.id === 'aliyun-coupons')!.setupGuide!
+    // SPEC 032 §2.4 — the rule body is a fixture now that the app preinstalls nothing.
+    const guide = aliyunCouponsFixture.setupGuide!
     expect(guide.title).toBe('如何获取 AccessKey？')
     expect(guide.note).toBe('仅支持阿里云中国站人民币账号。建议使用只读子用户，勿使用主账号 AccessKey。')
     expect(guide.steps).toEqual([
@@ -582,7 +587,7 @@ describe('built-in Aliyun setup guide', () => {
   })
 
   it('lets the host whitelist open both RAM console links and nothing else on that host', () => {
-    const guide = builtinDefinitions.find((definition) => definition.id === 'aliyun-coupons')!.setupGuide!
+    const guide = aliyunCouponsFixture.setupGuide!
     for (const link of guide.links!) {
       expect(validateExternalUrl(link.url).hostname).toBe('ram.console.aliyun.com')
     }
@@ -1368,6 +1373,97 @@ describe('插件 page: market and installed records (SPEC 026 §4 / SPEC 030 §2
     expect(textOf(byClass(nodes, 'channels-manage-status')[0].props.children)).toContain('上次检查')
     // No unrelated explanatory labels are added to the catalog rows.
     expect(textOf(nodes)).not.toContain('可用')
+  })
+
+  it('shows the signed 外部渠道 type next to the name and the author after the version', () => {
+    const nodes = openManage()
+    // SPEC 032 §2.3 — the title line holds the name and, when the entry declares one, the type.
+    const titles = byClass(nodes, 'channel-catalog-title')
+    expect(titles).toHaveLength(4)
+    expect(elements(titles[0].props.children).map((node) => textOf(node.props.children)))
+      .toEqual(['DeepSeek', '外部渠道'])
+    expect(byClass(nodes, 'channel-catalog-category').map((node) => textOf(node.props.children)))
+      .toEqual(['外部渠道', '外部渠道', '外部渠道'])
+    // An entry without a type renders the name alone: no empty pill, no guessed label.
+    expect(elements(titles[3].props.children).map((node) => textOf(node.props.children)))
+      .toEqual(['不兼容渠道'])
+    expect(byClass(nodes, 'channel-catalog-author').map((node) => textOf(node.props.children)))
+      .toEqual(['Henry-916', 'Henry-916', 'wallet-team', 'someone-else'])
+    // The author sits in the metadata line right after the version, without a 作者： prefix.
+    const meta = byClass(nodes, 'channel-catalog-meta')
+    expect(elements(meta[0].props.children).map((node) => textOf(node.props.children)))
+      .toEqual(['v1.0.0', 'Henry-916'])
+    expect(textOf(nodes)).not.toContain('作者：')
+
+    byClass(renderPlugins(), 'channel-tab')[1].props.onClick()
+    const installed = renderPlugins()
+    expect(byClass(installed, 'channel-catalog-category').map((node) => textOf(node.props.children)))
+      .toEqual(['外部渠道', '外部渠道'])
+    expect(byClass(installed, 'channel-catalog-author').map((node) => textOf(node.props.children)))
+      .toEqual(['Henry-916', 'Henry-916'])
+  })
+
+  it('searches by author and by plugin type as well as by name or introduction', () => {
+    const nodes = openManage()
+    searchInput(nodes).props.onChange({ currentTarget: { value: 'henry-916' } })
+    expect(rowNames(renderPlugins())).toEqual(['DeepSeek', '阿里云代金券'])
+
+    searchInput(renderPlugins()).props.onChange({ currentTarget: { value: '外部渠道' } })
+    expect(rowNames(renderPlugins())).toEqual(['DeepSeek', '阿里云代金券', '示例钱包'])
+
+    searchInput(renderPlugins()).props.onChange({ currentTarget: { value: 'wallet-team' } })
+    expect(rowNames(renderPlugins())).toEqual(['示例钱包'])
+
+    // The filter still reaches the installed tab through the same author field.
+    byClass(renderPlugins(), 'channel-tab')[1].props.onClick()
+    searchInput(renderPlugins()).props.onChange({ currentTarget: { value: 'henry-916' } })
+    expect(rowNames(renderPlugins())).toEqual(['DeepSeek', '阿里云代金券'])
+    searchInput(renderPlugins()).props.onChange({ currentTarget: { value: 'wallet-team' } })
+    expect(rowNames(renderPlugins())).toEqual([])
+    expect(textOf(renderPlugins())).toContain('没有匹配的插件')
+  })
+
+  it('asks for the host policy permission of a user-installed deepseek and names its type and author', () => {
+    // SPEC 032 §2.2 — deepseek is no longer preinstalled: it is a marketplace row whose dialog must
+    // still show the exact address and credential fields the host policy will enforce.
+    hookState.channels = manageReport({
+      definitions: [],
+      installed: [],
+      installedChannelIds: [],
+      states: [],
+      catalog: [{
+        id: deepseekFixture.id,
+        name: deepseekFixture.name,
+        version: deepseekFixture.version,
+        schemaVersion: 1,
+        minAppVersion: '0.8.1',
+        size: 837,
+        source: 'registry',
+        status: 'available',
+        description: '读取官方余额接口里的充值余额与赠金。',
+        author: 'Henry-916',
+        category: 'external-channel',
+        sha256: 'a'.repeat(64),
+        grantFingerprint: null,
+        permissions: {
+          url: 'https://api.deepseek.com/user/balance',
+          method: 'GET',
+          authType: 'bearer',
+          credentialKeys: ['apiKey'],
+          mappingKind: 'wallet_balance'
+        }
+      }]
+    })
+    buttonByLabel(renderPlugins(), '安装')!.props.onClick()
+    const text = textOf(renderPlugins().find((node) => node.props?.role === 'dialog')!.props.children)
+    expect(text).toContain('类型')
+    expect(text).toContain('外部渠道')
+    expect(text).toContain('作者')
+    expect(text).toContain('Henry-916')
+    expect(text).toContain('请求地址')
+    expect(text).toContain('https://api.deepseek.com/user/balance')
+    expect(text).toContain('凭据字段')
+    expect(text).toContain('apiKey')
   })
 
   it('switches to 已安装 with the local records, the source pill and 卸载', () => {

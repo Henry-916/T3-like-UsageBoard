@@ -15,6 +15,7 @@ import type {
 } from '../../../shared/channelTypes'
 import { isLocalUsageLedgerDefinition, localUsageLedgerDefinitionSchema } from '../../../shared/channelTypes'
 import { bundledRegistry } from '../builtinDefinitions'
+import { hostPolicyPermissionSummary } from '../policy'
 import { PUBLIC_KEYS } from './publicKeys'
 import {
   compareVersions,
@@ -1021,9 +1022,17 @@ class ChannelRegistryClientImpl implements ChannelRegistryClient {
       // SPEC 026 §4 — a packaged row has no signed grant, so its permission summary comes from the
       // shipped (already verified) body; that keeps §4 complete after the channel is uninstalled,
       // when no definition remains to fall back on. A registry row only ever describes its grant.
-      const permissions = entry.grant === undefined
-        ? selection.source === 'bundled' ? this.#bundledPermissions.get(id) : undefined
-        : permissionSummary(entry.grant)
+      // SPEC 032 §2.2 — with nothing packaged any more, a host-policy channel (`deepseek`,
+      // `aliyun-coupons`) falls back to its built-in policy summary, so the confirm dialog still
+      // shows the exact address and credential fields the user is about to trust.
+      const packagedPermissions = selection.source === 'bundled'
+        ? this.#bundledPermissions.get(id)
+        : undefined
+      const permissions = entry.grant !== undefined
+        ? permissionSummary(entry.grant)
+        : entry.kind === 'local_usage_ledger'
+          ? undefined
+          : packagedPermissions ?? hostPolicyPermissionSummary(id)
       const row: ChannelCatalogEntry = {
         ...entry,
         source: selection.source,
