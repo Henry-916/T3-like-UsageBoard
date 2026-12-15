@@ -1669,6 +1669,10 @@ describe('local estimate form and presentation (SPEC 026 §4 / SPEC 029 §2.4)',
 
     const input = (id: string) => renderPanel().find((node) =>
       node.type === 'input' && String(node.props.id).endsWith(id))!
+    expect(input('-started-at').props).toMatchObject({
+      min: '2000-01-01T00:00',
+      max: '9999-12-31T23:59'
+    })
     input('-display-name').props.onChange({ currentTarget: { value: '本地主账号' } })
     input('-started-at').props.onChange({ currentTarget: { value: '2026-12-01T10:00' } })
     input('-initial-balance').props.onChange({ currentTarget: { value: '100.00' } })

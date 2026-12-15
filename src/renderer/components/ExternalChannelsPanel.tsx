@@ -491,6 +491,7 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange, onOpenPlugins 
               <div className="channel-field">
                 <label htmlFor={fieldId('started-at')}>起算时间</label>
                 <input id={fieldId('started-at')} type="datetime-local" value={draft.startedAt}
+                  min="2000-01-01T00:00" max="9999-12-31T23:59"
                   required aria-required="true"
                   onChange={(event) => {
                     const value = event.currentTarget.value
