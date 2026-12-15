@@ -1,4 +1,4 @@
-import { History, Info, LoaderCircle, SlidersHorizontal, Tag, Ticket, Users, Wallet, X, Zap } from 'lucide-react'
+import { ArrowLeft, History, Info, LoaderCircle, SlidersHorizontal, Tag, Ticket, Users, Wallet, X, Zap } from 'lucide-react'
 import { useCallback, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { latestReleaseNote } from '../../shared/releaseNotes'
 import type { AppPreferencesPatch, AppPreferencesSnapshot } from '../../shared/types'
@@ -119,6 +119,8 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
   const [pendingLeave, setPendingLeave] = useState<SettingsSection | null | undefined>(undefined)
   const [footerTarget, setFooterTarget] = useState<HTMLDivElement | null>(null)
   const [showNotes, setShowNotes] = useState(false)
+  // SPEC 028 §2.1 — 管理渠道 takes over the settings header, so this page needs no second title.
+  const [channelsManage, setChannelsManage] = useState(false)
   // A preload without the channel API never offers a page it cannot fill; an older caller
   // that still asks for 外部渠道 lands on 账号 instead of an inert loading page.
   const channelsAvailable = channelsApiAvailable()
@@ -151,6 +153,11 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
 
   useLayoutEffect(() => {
     if (content.current) content.current.scrollTop = 0
+  }, [activeSection])
+
+  // Switching pages always leaves 管理渠道, so its header never outlives the page.
+  useLayoutEffect(() => {
+    setChannelsManage(false)
   }, [activeSection])
 
   useLayoutEffect(() => {
@@ -246,13 +253,23 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
         </aside>
         <div className="settings-detail">
           <header className="settings-header">
-            <div className="settings-heading">
-              <h3>{sectionTitles[activeSection]}</h3>
-              {activeSection === 'automation-wakeup' &&
-                <p className="settings-subtitle">周额度重置后自动发一条短消息，开启新一轮倒计时</p>}
-              {activeSection === 'channels' &&
-                <p className="settings-subtitle">手动添加的账号凭据仅在本机加密保存。</p>}
-            </div>
+            {activeSection === 'channels' && channelsManage ? (
+              <div className="settings-heading settings-heading-back">
+                <button type="button" className="icon-button settings-heading-arrow" aria-label="返回外部渠道"
+                  title="返回" disabled={channelsLocked} onClick={() => setChannelsManage(false)}>
+                  <ArrowLeft size={15} aria-hidden="true" />
+                </button>
+                <h3>管理渠道</h3>
+              </div>
+            ) : (
+              <div className="settings-heading">
+                <h3>{sectionTitles[activeSection]}</h3>
+                {activeSection === 'automation-wakeup' &&
+                  <p className="settings-subtitle">周额度重置后自动发一条短消息，开启新一轮倒计时</p>}
+                {activeSection === 'channels' &&
+                  <p className="settings-subtitle">手动添加的账号凭据仅在本机加密保存。</p>}
+              </div>
+            )}
             <button type="button" className="icon-button dialog-close" aria-label="关闭弹窗" title="关闭 (Esc)"
               disabled={locked} onClick={() => void requestLeave(null)}><X size={16} aria-hidden="true" /></button>
           </header>
@@ -260,7 +277,8 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
             {activeSection === 'accounts' ? (
               <AccountsPanel onChanged={onAccountsChanged} guardRef={accountsGuard} onLockedChange={setAccountsLocked} />
             ) : activeSection === 'channels' ? (
-              <ExternalChannelsPanel guardRef={channelsGuard} onLockedChange={setChannelsLocked} />
+              <ExternalChannelsPanel guardRef={channelsGuard} onLockedChange={setChannelsLocked}
+                managing={channelsManage} onManagingChange={setChannelsManage} />
             ) : activeSection === 'prices' ? (
               <PriceOverridesPanel models={models} unpricedModels={unpricedModels} windowModelTokens={windowModelTokens}
                 seenModelTokens={seenModelTokens} onSaved={reprice} footerTarget={footerTarget} onStatusChange={onPriceStatusChange} />

@@ -885,6 +885,33 @@ describe('settings external channels page', () => {
       .toBe('手动添加的账号凭据仅在本机加密保存。')
   })
 
+  it('hands 管理渠道 to the settings header: a bare back arrow, one title, no subtitle', () => {
+    hookState.channels = manageReport()
+    const { render } = mountSettings('channels')
+    const list = render()
+    expect(byClass(list, 'settings-subtitle').map((node) => textOf(node.props.children)).join(''))
+      .toBe('手动添加的账号凭据仅在本机加密保存。')
+
+    buttonByLabel(list, '管理渠道')!.props.onClick()
+    const managing = render()
+    const heading = byClass(managing, 'settings-heading-back')
+    expect(heading).toHaveLength(1)
+    expect(textOf(heading[0].props.children)).toBe('管理渠道')
+    expect(byClass(managing, 'settings-subtitle')).toHaveLength(0)
+    // The page itself no longer repeats the title, and its tools sit on one row.
+    const head = byClass(managing, 'channels-manage-head')
+    expect(head).toHaveLength(1)
+    expect(textOf(head[0].props.children)).not.toContain('返回')
+    expect(byClass(managing, 'channels-manage-title')).toHaveLength(0)
+    expect(textOf(byClass(managing, 'channels-manage-status')[0].props.children)).toContain('上次检查')
+
+    buttonByLabel(managing, '返回外部渠道')!.props.onClick()
+    const back = render()
+    expect(textOf(back.find((node) => node.type === 'h3')!.props.children)).toBe('外部渠道')
+    expect(byClass(back, 'channels-manage-head')).toHaveLength(0)
+    expect(byClass(back, 'settings-subtitle')).toHaveLength(1)
+  })
+
   it('leaves out the page and falls back to 账号 when the preload has no channel API', () => {
     hookState.channelsAvailable = false
     const nodes = mountSettings('accounts', shallowElements).render()
@@ -1159,7 +1186,7 @@ describe('rule-library management view (SPEC 026 §4)', () => {
     expect(names).toEqual(['DeepSeek', '阿里云代金券', '示例钱包', '不兼容渠道'])
     expect(rows.filter((row) => row.props['data-installed'] === 'true')).toHaveLength(2)
     const sources = byClass(nodes, 'channel-catalog-source').map((node) => textOf(node.props.children))
-    expect(sources).toEqual(['随应用提供', '随应用提供', '规则库', '规则库'])
+    expect(sources).toEqual(['内置', '内置', '规则库', '规则库'])
     expect(textOf(byClass(nodes, 'channels-manage-status')[0].props.children)).toContain('上次检查')
     expect(textOf(nodes)).toContain('当前版本不支持该渠道')
     // Installed rows offer 卸载; only the available catalog entry offers 安装.
@@ -1167,6 +1194,28 @@ describe('rule-library management view (SPEC 026 §4)', () => {
     expect(nodes.filter((node) => node.type === 'button' && textOf(node.props.children).trim() === '安装')).toHaveLength(1)
     // No unrelated explanatory labels are added to the catalog rows.
     expect(textOf(nodes)).not.toContain('可用')
+  })
+
+  it('gives every source the one quiet pill and warns that a local rule never self-updates', () => {
+    hookState.channels = manageReport({
+      installed: [
+        ...manageReport().installed,
+        {
+          id: 'local-opencsg', name: 'OpenCSG 本地估算', version: '1.0.0', source: 'local',
+          sha256: 'e'.repeat(64), grantFingerprint: null, status: 'active'
+        }
+      ]
+    })
+    const nodes = openManage()
+    const sources = byClass(nodes, 'channel-catalog-source')
+    expect(sources.map((node) => textOf(node.props.children)))
+      .toEqual(['内置', '内置', '本地导入', '规则库', '规则库'])
+    const local = sources.filter((node) => node.props['data-source'] === 'local')
+    expect(local).toHaveLength(1)
+    expect(local[0].props.title).toBe('本地规则不会自动更新，需重新导入新版规则文件。')
+    // Only the local row carries the promise; the other two stay silent.
+    expect(sources.filter((node) => node.props['data-source'] !== 'local')
+      .every((node) => node.props.title === undefined)).toBe(true)
   })
 
   it('reports 尚未检查 before the first check and the result of a manual check', async () => {
@@ -1399,8 +1448,8 @@ describe('local rule import and estimate form (SPEC 026 §4)', () => {
     const form = renderPanel().find((node) => node.type === 'form')!
     const formText = textOf(form.props.children)
     expect(formText).toContain('起算时间')
-    expect(formText).toContain('起始余额（人民币）')
-    expect(formText).toContain('覆盖该模型前缀下的全部本机 OpenCode 用量')
+    expect(formText).toContain('起始余额（元）')
+    expect(formText).toContain('统计本机 OpenCode 中 opencsg/* 的全部用量，不区分账号。')
     expect(formText).not.toContain('保存并验证')
 
     const input = (id: string) => renderPanel().find((node) =>
@@ -1422,9 +1471,18 @@ describe('local rule import and estimate form (SPEC 026 §4)', () => {
 
     hookState.channels = localReport({ states: [localState()] })
     const withAccount = renderPanel()
-    expect(byClass(withAccount, 'channels-add')[0].props.disabled).toBe(true)
+    // SPEC 028 §2.4 — the button disappears entirely instead of sitting there disabled.
+    expect(byClass(withAccount, 'channels-add')).toHaveLength(0)
     expect(byClass(withAccount, 'channel-estimated').map((node) => textOf(node.props.children)))
       .toEqual(['估算余额'])
+  })
+
+  it('names the balance field in the currency the local rule declares', () => {
+    const usdLocal = { ...localChannel, id: 'local-usd', name: 'USD 本地估算', currency: 'USD' } as unknown as ChannelDefinition
+    hookState.channels = localReport({ definitions: [usdLocal], installedChannelIds: ['local-usd'] })
+    byClass(renderPanel(), 'channels-add')[0].props.onClick({ currentTarget: {} })
+    const form = renderPanel().find((node) => node.type === 'form')!
+    expect(textOf(form.props.children)).toContain('起始余额（美元）')
   })
 
   it('marks the estimate and the insufficient local usage in the account view', () => {

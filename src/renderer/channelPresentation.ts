@@ -536,12 +536,12 @@ export type ChannelRegistryInfo = ChannelsReport['registry']
 export type ChannelSourceKind = 'bundled' | 'registry' | 'local'
 
 const channelSourceLabels: Record<ChannelSourceKind, string> = {
-  bundled: '随应用提供',
+  bundled: '内置',
   registry: '规则库',
   local: '本地导入'
 }
 
-/** `随应用提供` / `规则库` / `本地导入`; an unknown source stays blank rather than guessing. */
+/** `内置` / `规则库` / `本地导入`; an unknown source stays blank rather than guessing. */
 export function channelSourceLabel(source: string): string {
   return (channelSourceLabels as Record<string, string>)[source] ?? ''
 }

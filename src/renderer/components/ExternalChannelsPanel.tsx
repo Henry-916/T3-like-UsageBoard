@@ -227,9 +227,12 @@ function lockCatalogEntry(entry: CatalogEntry): CatalogEntry {
   }
 }
 
-export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
+export function ExternalChannelsPanel({ guardRef, onLockedChange, managing, onManagingChange }: {
   guardRef?: Ref<ExternalChannelsPanelGuard>
   onLockedChange?: (locked: boolean) => void
+  /** SPEC 028 §2.1 — the settings header carries the title while managing. */
+  managing?: boolean
+  onManagingChange?: (managing: boolean) => void
 }) {
   const { report, registry } = useChannelsData()
   const [view, setView] = useState<'accounts' | 'manage'>('accounts')
@@ -275,6 +278,22 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
   const dirty = activeEditing ? isDirty(activeEditing, draft) : false
   const editingKey = activeEditing ? `${activeEditing.channelId}:${activeEditing.instanceId ?? 'new'}` : ''
   const busyWrite = saving || installing || importBusy
+  // SPEC 028 §2.1 — the settings host may own the view; a standalone mount keeps its own.
+  const hostManaged = onManagingChange !== undefined
+  const managingView = hostManaged ? Boolean(managing) : view === 'manage'
+
+  function showView(next: 'accounts' | 'manage') {
+    if (onManagingChange) onManagingChange(next === 'manage')
+    else setView(next)
+  }
+
+  // Leaving the manage view drops everything that only belongs to it.
+  useEffect(() => {
+    if (managingView) return
+    setInstallTarget(null)
+    setInstallNotice('')
+    setImportPreview(null)
+  }, [managingView])
 
   const canLeaveForm = useCallback(() => {
     if (saving || dirty) {
@@ -542,7 +561,7 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
               </div>
               <div className="channel-field">
                 <label htmlFor={fieldId('initial-balance')}>
-                  起始余额（{localDefinition.currency === 'USD' ? '美元' : '人民币'}）
+                  起始余额（{localDefinition.currency === 'USD' ? '美元' : '元'}）
                 </label>
                 <input id={fieldId('initial-balance')} type="text" inputMode="decimal" value={draft.initialBalance}
                   autoComplete="off" spellCheck={false} placeholder="例如：100.00"
@@ -586,7 +605,9 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
           )) : null}
         </div>
         {localDefinition ? (
-          <p className="channel-form-note">覆盖该模型前缀下的全部本机 OpenCode 用量</p>
+          <p className="channel-form-note">
+            统计本机 OpenCode 中 {localDefinition.ledger.modelPrefix}* 的全部用量，不区分账号。
+          </p>
         ) : !adding && <p className="channel-form-note">留空的凭据字段将保留原值。</p>}
         {guide && (
           <details className="channel-guide" open={guideOpen}
@@ -788,13 +809,17 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
     return (
       <div className="channels-manage">
         <div className="channels-manage-head">
-          <div className="channels-manage-title">
-            <button type="button" className="action-button channels-back" disabled={busyWrite}
-              onClick={() => { setInstallTarget(null); setInstallNotice(''); setView('accounts') }}>
-              <ArrowLeft size={13} aria-hidden="true" />返回
-            </button>
-            <strong>管理渠道</strong>
-          </div>
+          {hostManaged ? (
+            <p className="channels-manage-status">{channelCheckText(activeReport.registry?.lastCheckedAt)}</p>
+          ) : (
+            <div className="channels-manage-title">
+              <button type="button" className="action-button channels-back" disabled={busyWrite}
+                onClick={() => showView('accounts')}>
+                <ArrowLeft size={13} aria-hidden="true" />返回
+              </button>
+              <strong>管理渠道</strong>
+            </div>
+          )}
           <div className="channels-manage-actions">
             <button type="button" className="action-button" disabled={importBusy || installing}
               onClick={() => void startLocalImport()}>
@@ -809,7 +834,9 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
             </button>
           </div>
         </div>
-        <p className="channels-manage-status">{channelCheckText(activeReport.registry?.lastCheckedAt)}</p>
+        {!hostManaged && (
+          <p className="channels-manage-status">{channelCheckText(activeReport.registry?.lastCheckedAt)}</p>
+        )}
         {registryNote && <p className="channels-manage-note" role="status">{registryNote}</p>}
 
         <ul className="channel-catalog">
@@ -823,13 +850,17 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
                 <span className="channel-catalog-name">{row.name}</span>
                 <span className="channel-catalog-meta">
                   <span className="channel-catalog-version">v{row.version}</span>
-                  <span className="channel-catalog-source" data-source={row.source}>{channelSourceLabel(row.source)}</span>
+                  {/* SPEC 028 §2.2 — a local rule never updates itself; say so on hover. */}
+                  <span className="channel-catalog-source" data-source={row.source}
+                    title={row.source === 'local' ? '本地规则不会自动更新，需重新导入新版规则文件。' : undefined}>
+                    {channelSourceLabel(row.source)}
+                  </span>
                 </span>
                 {row.statusText && <span className="channel-catalog-status">{row.statusText}</span>}
               </div>
               <div className="channel-catalog-actions">
                 {row.installed ? (
-                  <button type="button" className="action-button" disabled={uninstallingId !== null || installing}
+                  <button type="button" className="channel-catalog-uninstall" disabled={uninstallingId !== null || installing}
                     onClick={() => void uninstallRecord(row.id)}>卸载</button>
                 ) : row.installable && row.entry ? (
                   <button type="button" className="action-button primary-action" disabled={installing}
@@ -923,7 +954,7 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
 
   if (!report) return <p className="channels-loading" role="status">正在读取外部渠道…</p>
 
-  if (view === 'manage' && registry) {
+  if (managingView && registry) {
     return <div className="channels-page" aria-busy={busyWrite}>
       {actionError && <p className="channels-alert" role="alert">{actionError}</p>}
       {renderManage(report)}
@@ -936,7 +967,7 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
       {registry && (
         <div className="channels-viewbar">
           <button type="button" className="action-button channels-manage"
-            onClick={() => { if (canLeaveForm()) setView('manage') }}>
+            onClick={() => { if (canLeaveForm()) showView('manage') }}>
             管理渠道
           </button>
         </div>
@@ -947,9 +978,9 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
         const adding = Boolean(activeEditing && activeEditing.channelId === definition.id && !activeEditing.instanceId)
         const headingId = `${formId}-heading-${definition.id}`
         const local = isLocalChannelDefinition(definition)
-        // SPEC 026 §3.3 — a local ledger bucket has no account dimension: one instance only.
-        const addDisabled = saving || (local && instances.length > 0)
-        const addHint = local && instances.length > 0 ? '本地估算渠道只支持 1 个账号' : undefined
+        // SPEC 028 §2.4 — a local ledger bucket holds exactly one account, so the button
+        // is absent instead of disabled once that account exists.
+        const showAdd = !(local && instances.length > 0)
         return (
           <section key={definition.id} className="channels-group" aria-labelledby={headingId}>
             <header className="channels-group-head">
@@ -958,16 +989,17 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange }: {
                 <strong id={headingId}>{definition.name}</strong>
                 <span>{instances.length > 0 ? `${instances.length} 个账号 · ` : ''}{refreshLabel(definition.refreshIntervalSec)}</span>
               </div>
-              <button type="button" className="action-button channels-add" disabled={addDisabled}
-                title={addHint}
-                ref={(node) => {
-                  if (node) addButtons.current.set(definition.id, node)
-                  else addButtons.current.delete(definition.id)
-                }}
-                onClick={(event) => openForm(definition, null, event.currentTarget)}>
-                <Plus size={13} aria-hidden="true" />
-                添加账号
-              </button>
+              {showAdd && (
+                <button type="button" className="action-button channels-add" disabled={saving}
+                  ref={(node) => {
+                    if (node) addButtons.current.set(definition.id, node)
+                    else addButtons.current.delete(definition.id)
+                  }}
+                  onClick={(event) => openForm(definition, null, event.currentTarget)}>
+                  <Plus size={13} aria-hidden="true" />
+                  添加账号
+                </button>
+              )}
             </header>
             {adding && renderForm(definition)}
             {instances.length === 0 && !adding &&
