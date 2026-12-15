@@ -5,7 +5,7 @@ import type { AccountLoginState, AccountsReport, ClaudeStatusLineStatus, LimitsR
 import type { UpdateState } from '../shared/updateTypes'
 import type { UiPreferences, AppPreferencesPatch, AppPreferencesSnapshot } from '../shared/types'
 import type { AutomationSnapshot } from '../shared/automationTypes'
-import type { ChannelsReport, ConfirmLocalChannelImportInput, InstallChannelInput, RefreshChannelsInput, SaveChannelInput, UninstallChannelInput, UpdateChannelInput } from '../shared/channelTypes'
+import type { ChannelsReport, InstallChannelInput, RefreshChannelsInput, SaveChannelInput, UninstallChannelInput, UpdateChannelInput } from '../shared/channelTypes'
 
 const usageApi: UsageApi = {
   minimize: () => ipcRenderer.invoke(usageChannels.minimize),
@@ -127,9 +127,6 @@ const usageApi: UsageApi = {
   checkChannelRegistryUpdates: () => ipcRenderer.invoke(usageChannels.checkChannelRegistryUpdates),
   installChannel: (input: InstallChannelInput) => ipcRenderer.invoke(usageChannels.installChannel, input),
   uninstallChannel: (input: UninstallChannelInput) => ipcRenderer.invoke(usageChannels.uninstallChannel, input),
-  previewLocalChannelImport: () => ipcRenderer.invoke(usageChannels.previewLocalChannelImport),
-  confirmLocalChannelImport: (input: ConfirmLocalChannelImportInput) =>
-    ipcRenderer.invoke(usageChannels.confirmLocalChannelImport, input),
   onChannelsUpdated(listener) {
     const handler = (_event: unknown, report: ChannelsReport) => listener(report)
     ipcRenderer.on(usageChannels.channelsUpdated, handler)

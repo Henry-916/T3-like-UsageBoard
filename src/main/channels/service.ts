@@ -11,10 +11,8 @@ import type {
   ChannelIssue,
   ChannelRegistryGrant,
   ChannelsReport,
-  ConfirmLocalChannelImportInput,
   InstallChannelInput,
   InstalledChannelRecord,
-  LocalChannelImportPreview,
   LocalLedgerInstanceConfig,
   LocalUsageLedgerDefinition,
   QuotaMetric,
@@ -118,8 +116,6 @@ export interface ChannelsServiceDeps {
    * in-flight scan, and it must reject on a scan failure instead of reviving an old snapshot.
    */
   readLocalUsageSummary?: (startedAt: string, nowIso: string) => Promise<UsageSummary>
-  /** SPEC 026 §3.3.4 — the main-process single-file picker; the renderer never sees a path. */
-  selectLocalChannelFile?: () => Promise<string | null>
   now?: () => number
   /** `Math.random` in production; 0.5 disables the ±15% jitter in tests. */
   random?: () => number
@@ -149,8 +145,6 @@ export interface ChannelsService {
   checkChannelRegistryUpdates: () => Promise<ChannelsReport>
   installChannel: (input: InstallChannelInput) => Promise<ChannelsReport>
   uninstallChannel: (input: UninstallChannelInput) => Promise<ChannelsReport>
-  previewLocalChannelImport: () => Promise<LocalChannelImportPreview | null>
-  confirmLocalChannelImport: (input: ConfirmLocalChannelImportInput) => Promise<ChannelsReport>
 }
 
 interface InstanceRuntime {
@@ -691,38 +685,6 @@ class ChannelsServiceImpl implements ChannelsService {
         throw this.#registryError(error)
       } finally {
         this.#pendingUninstall.delete(channelId)
-      }
-      await this.#applyRegistrySnapshot().catch(() => undefined)
-    })
-    this.#publish()
-    return this.getReport()
-  }
-
-  async previewLocalChannelImport(): Promise<LocalChannelImportPreview | null> {
-    await this.#ensureStarted()
-    const select = this.#deps.selectLocalChannelFile
-    if (!select) return null
-    const filePath = await select()
-    if (typeof filePath !== 'string' || filePath.length === 0) return null
-    return await this.#withRegistryLock(async () => {
-      try {
-        return await this.#registry.preview(filePath)
-      } catch (error) {
-        throw this.#registryError(error)
-      }
-    })
-  }
-
-  async confirmLocalChannelImport(input: ConfirmLocalChannelImportInput): Promise<ChannelsReport> {
-    await this.#ensureStarted()
-    if (!isRecord(input)) throw new ChannelsServiceError('invalid_input')
-    const token = typeof input.token === 'string' ? input.token.trim() : ''
-    if (!token) throw new ChannelsServiceError('invalid_input')
-    await this.#withRegistryLock(async () => {
-      try {
-        await this.#registry.confirm(token)
-      } catch (error) {
-        throw this.#registryError(error)
       }
       await this.#applyRegistrySnapshot().catch(() => undefined)
     })

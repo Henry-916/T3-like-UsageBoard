@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ChannelDefinition } from '../src/shared/channelTypes'
+import { isLocalUsageLedgerDefinition } from '../src/shared/channelTypes'
 import { bundledRegistry } from '../src/main/channels/builtinDefinitions'
 import { createChannelRegistry } from '../src/main/channels/registry/client'
 import { PUBLIC_KEYS } from '../src/main/channels/registry/publicKeys'
@@ -73,6 +74,8 @@ interface IndexEntry {
   minAppVersion: string
   sha256: string
   size: number
+  /** SPEC 029 §2.1 — a signed, network-free usage-ledger body. */
+  kind?: 'local_usage_ledger'
   grant?: Grant
 }
 
@@ -119,6 +122,33 @@ function buildEntry(definition: ChannelDefinition, grant?: Grant): PublishedEntr
       minAppVersion: '0.8.0',
       sha256: sha256(bytes),
       size: bytes.length,
+      ...(grant ? { grant } : {})
+    },
+    bytes,
+    ...(grant ? { grant } : {})
+  }
+}
+
+/**
+ * SPEC 029 §2.2 — a signed local-ledger entry. `kind: null` publishes a body whose index entry omits
+ * the type marker (the mismatch the verifier must reject), `grant` publishes the forbidden pairing.
+ */
+function buildLocalEntry(
+  definition: LocalLedgerDefinition,
+  kind: 'local_usage_ledger' | null = 'local_usage_ledger',
+  grant?: Grant
+): PublishedEntry {
+  const bytes = Buffer.from(JSON.stringify(definition), 'utf8')
+  return {
+    entry: {
+      id: definition.id,
+      name: definition.name,
+      version: definition.version,
+      schemaVersion: 1,
+      minAppVersion: '0.8.0',
+      sha256: sha256(bytes),
+      size: bytes.length,
+      ...(kind === null ? {} : { kind }),
       ...(grant ? { grant } : {})
     },
     bytes,
@@ -238,7 +268,7 @@ interface LocalLedgerDefinition {
   version: string
   name: string
   color: string
-  iconKey: 'generic'
+  iconKey: 'generic' | 'opencsg'
   refreshIntervalSec: number
   currency: 'CNY' | 'USD'
   ledger: {
@@ -257,11 +287,11 @@ function localDefinition(options: {
   return {
     schemaVersion: 1,
     kind: 'local_usage_ledger',
-    id: options.id ?? 'local-opencsg',
+    id: options.id ?? 'opencsg',
     version: options.version ?? '1.0.0',
     name: options.name ?? 'OpenCSG 估算',
     color: '#0F6BFF',
-    iconKey: 'generic',
+    iconKey: 'opencsg',
     refreshIntervalSec: 900,
     currency: 'CNY',
     ledger: {
@@ -410,12 +440,6 @@ function installInput(
   }
 }
 
-async function writeLocalFile(dir: string, definition: LocalLedgerDefinition, name = 'rule.json'): Promise<string> {
-  const file = join(dir, name)
-  await writeFile(file, JSON.stringify(definition), 'utf8')
-  return file
-}
-
 beforeEach(() => {
   vi.useFakeTimers()
   vi.setSystemTime(T0)
@@ -477,6 +501,8 @@ describe('signed registry verification', () => {
 
     // Definition bytes are checked against the entry's sha256 and identity.
     const definition = verifyDefinition(published.bytes, published.entry)
+    expect(isLocalUsageLedgerDefinition(definition)).toBe(false)
+    if (isLocalUsageLedgerDefinition(definition)) throw new Error('expected a network definition')
     expect(definition.id).toBe('wallet-a')
     expect(definition.version).toBe('1.0.0')
     expect(definition.requests[0]!.url).toBe(url)
@@ -1151,11 +1177,11 @@ describe('bundled snapshot and corruption fallback', () => {
 })
 
 /* --------------------------------------------------------------------------------------------
- * SPEC 026 §5.9 — official vs. local namespace isolation
+ * SPEC 026 §5.9 / SPEC 029 §2.2 — official vs. local namespace isolation
  * ------------------------------------------------------------------------------------------ */
 
 describe('namespace isolation', () => {
-  it('never lets the official directory ship a local- channel and never lets a local rule claim an official id', async () => {
+  it('never lets the official directory ship a local- channel', async () => {
     const dir = await makeDir()
     const remote = createRemote()
     const harness = openClient(dir, remote)
@@ -1175,169 +1201,85 @@ describe('namespace isolation', () => {
     expect(installedIds(harness.registry.snapshot())).not.toContain('local-opencsg')
     expect(definitionIds(harness.registry.snapshot())).not.toContain('local-opencsg')
 
-    // A local rule without the mandatory prefix is refused as well.
-    const unprefixed = await writeLocalFile(dir, localDefinition({ id: 'opencsg' }), 'unprefixed.json')
-    await expect(harness.registry.preview(unprefixed)).rejects.toThrow()
-
-    // A local rule may not shadow an official id: the mandatory `local-` prefix also rules that out.
-    const officialId = bundledRegistry.index.entries[0]!.id
-    const shadow = await writeLocalFile(dir, localDefinition({ id: officialId }), 'shadow.json')
-    await expect(harness.registry.preview(shadow)).rejects.toThrow()
-
-    // A correctly prefixed local rule is accepted.
-    const accepted = await writeLocalFile(dir, localDefinition({ id: 'local-opencsg' }), 'accepted.json')
-    const preview = await harness.registry.preview(accepted)
-    expect(preview.mode).toBe('install')
-    expect(preview.definition.id).toBe('local-opencsg')
+    // SPEC 029 §2.2 — `opencsg` is the rule library's own id and is signed like any other rule.
+    const ledger = buildLocalEntry(localDefinition({ id: 'opencsg' }))
+    expect(verifyDefinition(ledger.bytes, ledger.entry).id).toBe('opencsg')
   })
 })
 
 /* --------------------------------------------------------------------------------------------
- * SPEC 026 §5.10 — local import gates and the two-step token
+ * SPEC 029 §2.2 — a local ledger distributed by the signed rule library
  * ------------------------------------------------------------------------------------------ */
 
-describe('local ledger import', () => {
-  it('accepts only local_usage_ledger JSON and installs the previewed bytes behind the token', async () => {
+describe('registry-distributed local ledger', () => {
+  it('verifies, installs and auto-updates a local_usage_ledger entry that carries no grant', async () => {
     const dir = await makeDir()
     const remote = createRemote()
     const harness = openClient(dir, remote)
 
-    // Bare network definitions are not importable.
-    const networkFile = join(dir, 'network.json')
-    await writeFile(
-      networkFile,
-      JSON.stringify(walletDefinition('wallet-net', '1.0.0', 'https://api.wallet-net.example.com/balance')),
-      'utf8'
-    )
-    await expect(harness.registry.preview(networkFile)).rejects.toThrow()
+    const v1 = buildLocalEntry(localDefinition({ version: '1.0.0' }))
+    const definition = verifyDefinition(v1.bytes, v1.entry)
+    expect(isLocalUsageLedgerDefinition(definition)).toBe(true)
+    expect(definition.id).toBe('opencsg')
 
-    // Rates that collide after model normalization are refused.
-    const duplicateRates = await writeLocalFile(
-      dir,
-      localDefinition({
-        rates: {
-          'kimi-k3': { inputPerMillion: '1.0000', outputPerMillion: '2.0000' },
-          'Kimi-K3-Thinking': { inputPerMillion: '1.0000', outputPerMillion: '2.0000' }
-        }
-      }),
-      'duplicate-rates.json'
-    )
-    await expect(harness.registry.preview(duplicateRates)).rejects.toThrow()
+    publishSequence(remote, BASELINE + 1, [v1])
+    await harness.registry.check()
+    await harness.registry.install({
+      channelId: 'opencsg',
+      expectedSha256: v1.entry.sha256,
+      expectedGrantFingerprint: null
+    })
 
-    // The same model written twice after normalization (case, prefix, effort suffix) is a duplicate.
-    const prefixedDuplicateRates = await writeLocalFile(
-      dir,
-      localDefinition({
-        rates: {
-          'deepseek-v4.1': { inputPerMillion: '1.5000', outputPerMillion: '6.0000' },
-          'opencsg/DeepSeek-V4.1-Thinking': { inputPerMillion: '1.8000', outputPerMillion: '7.0000' }
-        }
-      }),
-      'prefixed-duplicate-rates.json'
-    )
-    await expect(harness.registry.preview(prefixedDuplicateRates)).rejects.toThrow()
+    const installed = harness.registry.snapshot()
+    expect(installedIds(installed)).toContain('opencsg')
+    expect(definitionIds(installed)).toContain('opencsg')
+    expect(definitionOf(installed, 'opencsg')?.['kind']).toBe('local_usage_ledger')
+    expect(installedRecordOf(installed, 'opencsg')).toMatchObject({
+      source: 'registry',
+      status: 'active',
+      version: '1.0.0',
+      grantFingerprint: null
+    })
+    // A network-free ledger never surfaces a dynamic grant.
+    expect(installed.grants['opencsg']).toBeUndefined()
 
-    // A rate key with leading/trailing whitespace is rejected on the raw key: Zod record keys are
-    // matched verbatim, so trimming one into the other would hide a duplicate.
-    const paddedRateKey = await writeLocalFile(
-      dir,
-      localDefinition({
-        rates: {
-          ' deepseek-v4.1 ': { inputPerMillion: '1.5000', outputPerMillion: '6.0000' }
-        }
-      }),
-      'padded-rate-key.json'
-    )
-    await expect(harness.registry.preview(paddedRateKey)).rejects.toThrow()
+    // A newer signed price table replaces the installed body on the next check.
+    const v2 = buildLocalEntry(localDefinition({ version: '1.1.0', name: 'OpenCSG 估算 v1.1' }))
+    publishSequence(remote, BASELINE + 2, [v2])
+    await harness.registry.check()
+    const updated = harness.registry.snapshot()
+    expect(installedVersionOf(updated, 'opencsg')).toBe('1.1.0')
+    expect(versionOf(updated, 'opencsg')).toBe('1.1.0')
+    expect(installedRecordOf(updated, 'opencsg')?.['grantFingerprint']).toBeNull()
 
-    // Preview holds a snapshot of the bytes: replacing the file must not change what gets installed.
-    const original = localDefinition({ name: 'OpenCSG 估算' })
-    const file = await writeLocalFile(dir, original, 'estimate.json')
-    const preview = await harness.registry.preview(file)
-    expect(preview.mode).toBe('install')
-    expect(preview.sha256).toBe(sha256(Buffer.from(JSON.stringify(original), 'utf8')))
-    expect(preview.token).toMatch(/\S+/)
-
-    const replacement = localDefinition({ name: '替换后的规则' })
-    await writeFile(file, JSON.stringify(replacement), 'utf8')
-
-    await harness.registry.confirm(preview.token)
-
-    const storedBytes = await readFile(join(dir, 'channels-registry', 'local', 'local-opencsg.json'), 'utf8')
-    const stored = JSON.parse(storedBytes) as LocalLedgerDefinition
-    expect(stored).toEqual(original)
-    expect(stored.name).toBe('OpenCSG 估算')
-
-    const snapshot = harness.registry.snapshot()
-    expect(installedIds(snapshot)).toContain('local-opencsg')
-    expect(installedVersionOf(snapshot, 'local-opencsg')).toBe('1.0.0')
-    const installed = installedRecordOf(snapshot, 'local-opencsg')!
-    expect(installed['source']).toBe('local')
-    expect(installed['status']).toBe('active')
-    expect(installed['sha256']).toBe(preview.sha256)
-    expect(installed['grantFingerprint']).toBeNull()
+    // Revocation is the same path as any other signed channel.
+    publishSequence(remote, BASELINE + 3, [v2], ['opencsg'])
+    await harness.registry.check()
+    const revoked = harness.registry.snapshot()
+    expect(installedRecordOf(revoked, 'opencsg')?.['status']).toBe('revoked')
+    expect(definitionIds(revoked)).not.toContain('opencsg')
   })
-})
 
-/* --------------------------------------------------------------------------------------------
- * SPEC 026 §5.11 — local upgrade matrix
- * ------------------------------------------------------------------------------------------ */
+  it('rejects a local ledger that carries a grant or whose index declares the wrong type', () => {
+    // The signed index may not pair `kind: 'local_usage_ledger'` with a network grant.
+    const grant = grantFor('opencsg', 'https://api.opencsg.example.com/balance')
+    const granted = buildLocalEntry(localDefinition(), 'local_usage_ledger', grant)
+    const grantedBytes = makeIndex({ sequence: BASELINE + 1, entries: [granted.entry] })
+    expect(() => verifyIndex(grantedBytes, signIndex(grantedBytes), KEYS)).toThrow()
 
-describe('local upgrade matrix', () => {
-  it('walks install / already-installed / reject / downgrade / upgrade and uninstalls cleanly', async () => {
-    const dir = await makeDir()
-    const remote = createRemote()
-    const harness = openClient(dir, remote)
+    // The rule verifier refuses the same pairing even when the entry did not come from the schema.
+    expect(() => verifyDefinition(granted.bytes, { ...granted.entry, grant })).toThrow(/本地估算/)
 
-    const v1 = localDefinition({ version: '1.0.0', name: 'OpenCSG 估算' })
-    const file = await writeLocalFile(dir, v1, 'rule.json')
+    // A local body under an entry that does not declare the type is a mismatch.
+    const undeclared = buildLocalEntry(localDefinition(), null)
+    expect(() => verifyDefinition(undeclared.bytes, undeclared.entry)).toThrow()
 
-    const first = await harness.registry.preview(file)
-    expect(first.mode).toBe('install')
-    await harness.registry.confirm(first.token)
-    expect(installedVersionOf(harness.registry.snapshot(), 'local-opencsg')).toBe('1.0.0')
-
-    // Same version, same bytes: already installed.
-    const same = await harness.registry.preview(file)
-    expect(same.mode).toBe('already_installed')
-    expect(same.sha256).toBe(first.sha256)
-
-    // Same version, different bytes: refused.
-    const sameVersionDifferentBytes = await writeLocalFile(
-      dir,
-      localDefinition({ version: '1.0.0', name: 'OpenCSG 估算（改名）' }),
-      'same-version.json'
-    )
-    await expect(harness.registry.preview(sameVersionDifferentBytes)).rejects.toThrow()
-
-    // Lower version: refused.
-    const downgrade = await writeLocalFile(dir, localDefinition({ version: '0.9.0' }), 'downgrade.json')
-    await expect(harness.registry.preview(downgrade)).rejects.toThrow()
-
-    // Higher version: upgrade preview keeps the previous version for the dialog.
-    const v2 = localDefinition({ version: '1.1.0', name: 'OpenCSG 估算 v1.1' })
-    const upgradeFile = await writeLocalFile(dir, v2, 'upgrade.json')
-    const upgrade = await harness.registry.preview(upgradeFile)
-    expect(upgrade.mode).toBe('upgrade')
-    expect(upgrade.previousVersion).toBe('1.0.0')
-    await harness.registry.confirm(upgrade.token)
-
-    const upgraded = harness.registry.snapshot()
-    expect(installedVersionOf(upgraded, 'local-opencsg')).toBe('1.1.0')
-    expect(installedIds(upgraded)).toContain('local-opencsg')
-    const upgradedDefinition = JSON.parse(
-      await readFile(join(dir, 'channels-registry', 'local', 'local-opencsg.json'), 'utf8')
-    ) as LocalLedgerDefinition
-    expect(upgradedDefinition.version).toBe('1.1.0')
-    expect(upgradedDefinition.name).toBe('OpenCSG 估算 v1.1')
-
-    // The already-installed check now reflects the upgraded version.
-    expect((await harness.registry.preview(upgradeFile)).mode).toBe('already_installed')
-
-    await harness.registry.uninstall('local-opencsg')
-    const afterUninstall = harness.registry.snapshot()
-    expect(installedIds(afterUninstall)).not.toContain('local-opencsg')
-    await expect(readFile(join(dir, 'channels-registry', 'local', 'local-opencsg.json'), 'utf8')).rejects.toThrow()
+    // ... and a network body under a local-declared entry is a mismatch too.
+    const url = 'https://api.wallet-a.example.com/balance'
+    const network = buildEntry(walletDefinition('wallet-a', '1.0.0', url), grantFor('wallet-a', url))
+    expect(() =>
+      verifyDefinition(network.bytes, { ...network.entry, kind: 'local_usage_ledger' })
+    ).toThrow()
   })
 })
 
@@ -1407,27 +1349,44 @@ describe('packaged baseline on first start', () => {
     expect(after.acceptedKeyId).toBe(state.acceptedKeyId)
   })
 
-  it('keeps the imported local rule alongside the defaults and never reinstalls a removed default', async () => {
+  it('reads a v0.8.0 local rule alongside the defaults and never reinstalls a removed default', async () => {
     const dir = await makeDir()
     const remote = createRemote()
     remote.indexFailure = 'network'
 
     const harness = openClient(dir, remote, { keys: PUBLIC_KEYS })
     await harness.registry.start()
-    const file = await writeLocalFile(dir, localDefinition({ name: 'OpenCSG 估算' }), 'local-opencsg.json')
-    const preview = await harness.registry.preview(file)
-    expect(preview.mode).toBe('install')
-    await harness.registry.confirm(preview.token)
 
-    const withLocal = [...bundledIds(), 'local-opencsg'].sort()
-    expect(installedIds(harness.registry.snapshot()).sort()).toEqual(withLocal)
+    // SPEC 029 §2.2 — a profile that still holds the imported `local-opencsg` keeps working: the
+    // record and its canonical file are read as they are, even though the import flow is gone.
+    const legacy = localDefinition({ id: 'local-opencsg', name: 'OpenCSG 估算' })
+    const legacyBytes = Buffer.from(JSON.stringify(legacy), 'utf8')
+    await mkdir(join(dir, 'channels-registry', 'local'), { recursive: true })
+    await writeFile(join(dir, 'channels-registry', 'local', 'local-opencsg.json'), legacyBytes)
+    const seeded = await readState(dir)
+    seeded.installed = [
+      ...(seeded.installed as unknown[]),
+      {
+        id: 'local-opencsg',
+        name: 'OpenCSG 估算',
+        version: '1.0.0',
+        source: 'local',
+        sha256: sha256(legacyBytes),
+        grantFingerprint: null,
+        status: 'active',
+        evidenceIndexSha256: null,
+        evidenceSequence: null
+      }
+    ]
+    await writeState(dir, seeded)
 
-    // Three records survive a restart: the two defaults plus the local rule.
     const restarted = openClient(dir, remote, { keys: PUBLIC_KEYS })
     await restarted.registry.start()
+    const withLocal = [...bundledIds(), 'local-opencsg'].sort()
     expect(installedIds(restarted.registry.snapshot()).sort()).toEqual(withLocal)
     expect(installedVersionOf(restarted.registry.snapshot(), 'local-opencsg')).toBe('1.0.0')
     expect(installedRecordOf(restarted.registry.snapshot(), 'local-opencsg')?.['source']).toBe('local')
+    expect(definitionIds(restarted.registry.snapshot())).toContain('local-opencsg')
 
     // Removing a shipped default is a durable decision (SPEC 026 §3.4.2).
     const [removedDefault, ...keptDefaults] = bundledIds()

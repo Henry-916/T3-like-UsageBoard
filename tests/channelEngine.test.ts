@@ -13,8 +13,10 @@ import {
 const NOW = Date.parse('2026-10-30T15:00:00Z')
 const now = () => NOW
 
-const deepseek = builtinDefinitions.find((entry) => entry.id === 'deepseek')!
-const aliyun = builtinDefinitions.find((entry) => entry.id === 'aliyun-coupons')!
+// SPEC 029 — the bundled list is now `AnyChannelDefinition[]`; both packaged channels below are
+// network channels, so the engine tests narrow them once here.
+const deepseek = builtinDefinitions.find((entry) => entry.id === 'deepseek')! as ChannelDefinition
+const aliyun = builtinDefinitions.find((entry) => entry.id === 'aliyun-coupons')! as ChannelDefinition
 
 interface FetchCall {
   url: string

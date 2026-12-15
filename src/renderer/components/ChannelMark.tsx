@@ -28,6 +28,21 @@ export function ChannelMark({ definition, size = 18 }: { definition: ChannelDefi
     )
   }
 
+  if (definition.iconKey === 'opencsg') {
+    return (
+      <svg {...shared} fill="none" stroke={color} strokeLinecap="round" strokeLinejoin="round">
+        {/* 中心饱满圆润粗体 O */}
+        <rect x="8.8" y="9.1" width="6.4" height="5.8" rx="2.9" strokeWidth={2.3} />
+        {/* 上下对称放射短刻度线 */}
+        <path strokeWidth={0.85} d="M8.08 8.08L6.87 6.87 M9.23 7.19L8.38 5.72 M10.56 6.64L10.12 5.00 M12.00 6.45L12.00 4.75 M13.44 6.64L13.88 5.00 M14.78 7.19L15.62 5.72 M15.92 8.08L17.13 6.87" />
+        <path strokeWidth={0.85} d="M8.08 15.92L6.87 17.13 M9.23 16.81L8.38 18.28 M10.56 17.36L10.12 19.00 M12.00 17.55L12.00 19.25 M13.44 17.36L13.88 19.00 M14.78 16.81L15.62 18.28 M15.92 15.92L17.13 17.13" />
+        {/* 外圈上下双圆弧，左右开口 */}
+        <path strokeWidth={1.05} d="M3.87 8.38A8.9 8.9 0 0 1 20.13 8.38 M2.10 7.90A10.7 10.7 0 0 1 21.90 7.90" />
+        <path strokeWidth={1.05} d="M20.13 15.62A8.9 8.9 0 0 1 3.87 15.62 M21.90 16.10A10.7 10.7 0 0 1 2.10 16.10" />
+      </svg>
+    )
+  }
+
   if (definition.iconKey === 'aliyun') {
     return (
       <svg {...shared} fill={color}>

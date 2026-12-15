@@ -7,6 +7,7 @@ import { validateExternalUrl } from '../src/main/accounts/externalUrl'
 import type { LimitsReport } from '../src/shared/limitsTypes'
 import type { UsageProviderKind } from '../src/shared/types'
 import { SettingsDialog } from '../src/renderer/components/SettingsDialog'
+import { ChannelMark } from '../src/renderer/components/ChannelMark'
 import { ExternalChannelsPanel } from '../src/renderer/components/ExternalChannelsPanel'
 import { ChannelDetails, LimitsView } from '../src/renderer/components/LimitsView'
 import { TopBar } from '../src/renderer/components/TopBar'
@@ -282,7 +283,7 @@ const localChannel = {
   kind: 'local_usage_ledger',
   id: 'local-opencsg',
   version: '1.0.0',
-  name: 'OpenCSG 本地估算',
+  name: 'OpenCSG',
   color: '#3ba55c',
   iconKey: 'generic',
   refreshIntervalSec: 300,
@@ -384,8 +385,6 @@ function registryActions() {
     checkUpdates: vi.fn(async () => current()),
     install: vi.fn(async () => current()),
     uninstall: vi.fn(async () => current()),
-    previewImport: vi.fn(async () => null as unknown),
-    confirmImport: vi.fn(async () => current()),
     reload: vi.fn(async () => current())
   }
 }
@@ -1212,10 +1211,37 @@ describe('rule-library management view (SPEC 026 §4)', () => {
       .toEqual(['内置', '内置', '本地导入', '规则库', '规则库'])
     const local = sources.filter((node) => node.props['data-source'] === 'local')
     expect(local).toHaveLength(1)
-    expect(local[0].props.title).toBe('本地规则不会自动更新，需重新导入新版规则文件。')
+    expect(local[0].props.title).toBe('旧版手动导入的本地规则，请卸载后从规则库安装对应渠道。')
     // Only the local row carries the promise; the other two stay silent.
     expect(sources.filter((node) => node.props['data-source'] !== 'local')
       .every((node) => node.props.title === undefined)).toBe(true)
+  })
+
+  it('asks for no network permission when the signed entry is a local estimate ledger', () => {
+    hookState.channels = manageReport({
+      catalog: [
+        ...manageReport().catalog,
+        {
+          id: 'opencsg', name: 'OpenCSG', version: '1.0.0', schemaVersion: 1, minAppVersion: '0.8.0',
+          size: 1024, source: 'registry', status: 'available',
+          sha256: 'e'.repeat(64), grantFingerprint: null, kind: 'local_usage_ledger'
+        }
+      ]
+    })
+    const nodes = openManage()
+    const row = byClass(nodes, 'channel-catalog-row')
+      .find((candidate) => textOf(elements(candidate.props.children)).includes('OpenCSG'))!
+    const install = elements(row.props.children)
+      .find((node) => node.type === 'button' && textOf(node.props.children).trim() === '安装')!
+    install.props.onClick()
+
+    const dialog = dialogOf(renderPanel())
+    const text = textOf(dialog.props.children)
+    expect(text).toContain('权限')
+    expect(text).toContain('仅读取本机 OpenCode 用量')
+    // A network-free ledger carries no request address and no credential field.
+    expect(text).not.toContain('请求地址')
+    expect(text).not.toContain('凭据字段')
   })
 
   it('reports 尚未检查 before the first check and the result of a manual check', async () => {
@@ -1384,60 +1410,11 @@ describe('rule-library management view (SPEC 026 §4)', () => {
   })
 })
 
-describe('local rule import and estimate form (SPEC 026 §4)', () => {
-  const previewOf = (mode: string, version = '1.0.0', previousVersion?: string) => ({
-    token: `token-${mode}`,
-    sha256: 'e'.repeat(64),
-    definition: { ...localChannel, version },
-    mode,
-    ...(previousVersion ? { previousVersion } : {})
-  }) as any
-
-  function openManage() {
-    buttonByLabel(renderPanel(), '管理渠道')!.props.onClick()
-    return renderPanel()
-  }
-
+describe('local estimate form and presentation (SPEC 026 §4 / SPEC 029 §2.4)', () => {
   function renderTrayPanel() {
     beginRender()
     return elements(TrayPanel())
   }
-
-  it('walks the first install, the same-id upgrade and the already-installed notice', async () => {
-    hookState.channels = manageReport()
-    openManage()
-
-    hookState.registry.previewImport.mockResolvedValueOnce(previewOf('install'))
-    buttonByLabel(renderPanel(), '导入本地规则')!.props.onClick()
-    await flush()
-    const first = renderPanel().find((node) => node.props?.['aria-label'] === '本地规则导入')!
-    const firstText = textOf(first.props.children)
-    expect(firstText).toContain('OpenCSG 本地估算')
-    expect(firstText).toContain('版本 v1.0.0')
-    expect(firstText).toContain('仅读取本机 OpenCode 用量，不联网')
-    buttonByLabel(renderPanel(), '确认安装')!.props.onClick()
-    await flush()
-    expect(hookState.registry.confirmImport).toHaveBeenCalledWith({ token: 'token-install' })
-    expect(renderPanel().some((node) => node.props?.['aria-label'] === '本地规则导入')).toBe(false)
-
-    hookState.registry.previewImport.mockResolvedValueOnce(previewOf('upgrade', '1.1.0', '1.0.0'))
-    buttonByLabel(renderPanel(), '导入本地规则')!.props.onClick()
-    await flush()
-    const upgrade = renderPanel().find((node) => node.props?.['aria-label'] === '本地规则导入')!
-    const upgradeText = textOf(upgrade.props.children)
-    expect(upgradeText).toContain('1.0.0 → 1.1.0')
-    expect(upgradeText).toContain('将保留现有账号并按新价格表重新计算当前窗口余额')
-    expect(buttonByLabel(renderPanel(), '确认升级')).toBeTruthy()
-    buttonByLabel(renderPanel(), '取消')!.props.onClick()
-    expect(renderPanel().some((node) => node.props?.['aria-label'] === '本地规则导入')).toBe(false)
-
-    hookState.registry.previewImport.mockResolvedValueOnce(previewOf('already_installed', '1.0.0'))
-    buttonByLabel(renderPanel(), '导入本地规则')!.props.onClick()
-    await flush()
-    expect(textOf(renderPanel())).toContain('该版本已安装')
-    expect(buttonByLabel(renderPanel(), '关闭')).toBeTruthy()
-    expect(buttonByLabel(renderPanel(), '确认安装')).toBeUndefined()
-  })
 
   it('saves a local estimate and disables the second account once one exists', async () => {
     hookState.channels = localReport()
@@ -1449,7 +1426,8 @@ describe('local rule import and estimate form (SPEC 026 §4)', () => {
     const formText = textOf(form.props.children)
     expect(formText).toContain('起算时间')
     expect(formText).toContain('起始余额（元）')
-    expect(formText).toContain('统计本机 OpenCode 中 opencsg/* 的全部用量，不区分账号。')
+    expect(formText).toContain('按起算时间后的本机 OpenCSG 渠道模型的用量，依渠道定价扣减余额。')
+    expect(formText).not.toContain('统计本机 OpenCode 中 opencsg/* 的全部用量，不区分账号。')
     expect(formText).not.toContain('保存并验证')
 
     const input = (id: string) => renderPanel().find((node) =>
@@ -1483,6 +1461,18 @@ describe('local rule import and estimate form (SPEC 026 §4)', () => {
     byClass(renderPanel(), 'channels-add')[0].props.onClick({ currentTarget: {} })
     const form = renderPanel().find((node) => node.type === 'form')!
     expect(textOf(form.props.children)).toContain('起始余额（美元）')
+  })
+
+  it('draws its own brand mark for the opencsg icon key', () => {
+    const opencsg = { ...localChannel, iconKey: 'opencsg' } as ChannelDefinition
+    const mark = elements(ChannelMark({ definition: opencsg, size: 18 }))[0]
+    expect(mark.props['data-icon-key']).toBe('opencsg')
+    expect(mark.props.viewBox).toBe('0 0 24 24')
+    expect(mark.props.stroke).toBe(opencsg.color)
+    const shapes = elements(mark.props.children)
+    // 中心饱满粗体 O + 上下对称短刻度 + 上下对称双圆弧
+    expect(shapes.filter((node) => node.type === 'rect')).toHaveLength(1)
+    expect(shapes.filter((node) => node.type === 'path')).toHaveLength(4)
   })
 
   it('marks the estimate and the insufficient local usage in the account view', () => {

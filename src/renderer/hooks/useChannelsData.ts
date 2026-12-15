@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type {
-  ChannelsReport, ConfirmLocalChannelImportInput, InstallChannelInput, LocalChannelImportPreview,
-  RefreshChannelsInput, UninstallChannelInput
+  ChannelsReport, InstallChannelInput, RefreshChannelsInput, UninstallChannelInput
 } from '../../shared/channelTypes'
 import type { UsageApi } from '../../shared/ipc'
 
@@ -14,24 +13,20 @@ type ChannelsApi = Pick<UsageApi,
  * not appear in that case.
  */
 type RegistryApi = Pick<UsageApi,
-  'checkChannelRegistryUpdates' | 'installChannel' | 'uninstallChannel' |
-  'previewLocalChannelImport' | 'confirmLocalChannelImport'>
+  'checkChannelRegistryUpdates' | 'installChannel' | 'uninstallChannel'>
 
 /** The single object the panel calls; every call is fire-and-report, never a local mutation. */
 export interface ChannelRegistryActions {
   checkUpdates(): Promise<ChannelsReport | null>
   install(input: InstallChannelInput): Promise<ChannelsReport>
   uninstall(input: UninstallChannelInput): Promise<ChannelsReport>
-  previewImport(): Promise<LocalChannelImportPreview | null>
-  confirmImport(input: ConfirmLocalChannelImportInput): Promise<ChannelsReport>
   /** Re-reads the cached report, so a refused install can show the moved-on entry. */
   reload(): Promise<ChannelsReport | null>
 }
 
 const requiredChannelMethods = ['getChannelsReport', 'refreshChannels', 'saveHiddenChannels', 'onChannelsUpdated'] as const
 const requiredRegistryMethods = [
-  'checkChannelRegistryUpdates', 'installChannel', 'uninstallChannel',
-  'previewLocalChannelImport', 'confirmLocalChannelImport'
+  'checkChannelRegistryUpdates', 'installChannel', 'uninstallChannel'
 ] as const
 
 function preload(): Partial<UsageApi> | null {
@@ -64,7 +59,7 @@ export function channelsApiAvailable(): boolean {
   return resolveChannelsApi() !== null
 }
 
-/** True when the loaded preload also carries the rule-library and local-import bridge. */
+/** True when the loaded preload also carries the signed rule-library bridge. */
 export function channelRegistryApiAvailable(): boolean {
   return resolveRegistryApi() !== null
 }
@@ -171,18 +166,8 @@ export function useChannelsData() {
     return publish(await registryApi.uninstallChannel(input))
   }, [publish, registryApi])
 
-  const previewImport = useCallback(async (): Promise<LocalChannelImportPreview | null> => {
-    if (!registryApi) return null
-    return registryApi.previewLocalChannelImport()
-  }, [registryApi])
-
-  const confirmImport = useCallback(async (input: ConfirmLocalChannelImportInput): Promise<ChannelsReport> => {
-    if (!registryApi) throw new Error('registry_unavailable')
-    return publish(await registryApi.confirmLocalChannelImport(input))
-  }, [publish, registryApi])
-
   const registry: ChannelRegistryActions | null = registryApi ? {
-    checkUpdates, install, uninstall, previewImport, confirmImport, reload
+    checkUpdates, install, uninstall, reload
   } : null
 
   return { report, available, registry, refresh, saveHidden, reload }

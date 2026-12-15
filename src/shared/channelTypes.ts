@@ -51,7 +51,7 @@ export const channelIssueSchema = z.strictObject({
 })
 export type ChannelIssue = z.infer<typeof channelIssueSchema>
 
-export const channelIconKeySchema = z.enum(['deepseek', 'aliyun', 'generic'])
+export const channelIconKeySchema = z.enum(['deepseek', 'aliyun', 'opencsg', 'generic'])
 export type ChannelIconKey = z.infer<typeof channelIconKeySchema>
 
 /** `^ch-[a-f0-9-]{36}$` — manual instance id; also the credential directory name. */
@@ -282,12 +282,11 @@ export type ChannelDefinition = z.infer<typeof channelDefinitionSchema>
  * SPEC 026 §3.3 — local, network-free usage-ledger definitions (`local_usage_ledger`)
  *
  * A local definition never declares requests, auth or credentials: it prices OpenCode usage that
- * the main process already scans, so the host needs no upstream call at all. The `local-` prefix
- * is a hard namespace: registry entries may not use it and local definitions must.
+ * the main process already scans, so the host needs no upstream call at all. SPEC 029 §2.1 — the
+ * id is a plain channel id: a rule distributed by the signed registry (e.g. `opencsg`) and a
+ * legacy record imported on this machine (`local-opencsg`) share the same shape. Bodies signed by
+ * the registry still may never take the `local-` namespace; that check lives in `registry/verify.ts`.
  * ------------------------------------------------------------------------------------------ */
-
-/** `^local-[a-z0-9][a-z0-9-]*$` — enforced on both the definition and the import path. */
-export const localChannelDefinitionIdSchema = z.string().max(64).regex(/^local-[a-z0-9][a-z0-9-]*$/)
 
 /** `opencsg/` — the aggregation prefix this ledger covers, matched case-insensitively. */
 const ledgerModelPrefixSchema = z.string().trim().min(2).max(64)
@@ -377,7 +376,7 @@ export function normalizeLedgerRateKey(modelPrefix: string, rawKey: string): str
 export const localUsageLedgerDefinitionSchema = z.strictObject({
   schemaVersion: z.literal(1),
   kind: z.literal('local_usage_ledger'),
-  id: localChannelDefinitionIdSchema,
+  id: channelDefinitionIdSchema,
   version: semverSchema,
   name: channelDisplayNameSchema,
   color: colorSchema,
@@ -532,13 +531,23 @@ const channelRegistryEntryShape = z.strictObject({
   sha256: sha256HexSchema,
   /** Rule body size in bytes; hard cap from SPEC 026 §3.1. */
   size: z.number().int().min(1).max(65_536),
+  /** SPEC 029 §2.1 — marks a network-free usage-ledger body distributed by the registry. */
+  kind: z.literal('local_usage_ledger').optional(),
   grant: channelRegistryGrantSchema.optional()
 })
 
 function refineEntryGrant(
-  entry: { id: string; grant?: ChannelRegistryGrant },
+  entry: { id: string; kind?: 'local_usage_ledger'; grant?: ChannelRegistryGrant },
   ctx: z.RefinementCtx
 ): void {
+  if (entry.kind === 'local_usage_ledger' && entry.grant !== undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['grant'],
+      message: '本地估算渠道不允许声明网络授权'
+    })
+    return
+  }
   if (entry.grant !== undefined && entry.grant.channelId !== entry.id) {
     ctx.addIssue({
       code: 'custom',
@@ -826,21 +835,3 @@ export const uninstallChannelInputSchema = z.strictObject({
 })
 export type UninstallChannelInput = z.infer<typeof uninstallChannelInputSchema>
 
-/** SPEC 026 §3.3.4 — the renderer only ever holds the preview token, never a file path. */
-export const confirmLocalChannelImportInputSchema = z.strictObject({
-  token: z.string().trim().min(1).max(200)
-})
-export type ConfirmLocalChannelImportInput = z.infer<typeof confirmLocalChannelImportInputSchema>
-
-export const localChannelImportModeSchema = z.enum(['install', 'upgrade', 'already_installed'])
-export type LocalChannelImportMode = z.infer<typeof localChannelImportModeSchema>
-
-export const localChannelImportPreviewSchema = z.strictObject({
-  token: z.string().trim().min(1).max(200),
-  sha256: sha256HexSchema,
-  definition: localUsageLedgerDefinitionSchema,
-  mode: localChannelImportModeSchema,
-  /** Only set when `mode === 'upgrade'` (or when reporting an already installed version). */
-  previousVersion: semverSchema.optional()
-})
-export type LocalChannelImportPreview = z.infer<typeof localChannelImportPreviewSchema>

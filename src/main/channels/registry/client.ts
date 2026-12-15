@@ -2,7 +2,6 @@ import type {
   AnyChannelDefinition,
   ChannelCatalogEntry,
   ChannelCatalogStatus,
-  ChannelDefinition,
   ChannelPermissionSummary,
   ChannelRegistryEntry,
   ChannelRegistryGrant,
@@ -11,20 +10,13 @@ import type {
   InstallChannelInput,
   InstalledChannelRecord,
   InstalledChannelStatus,
-  LocalChannelImportPreview,
   LocalUsageLedgerDefinition
 } from '../../../shared/channelTypes'
-import { localUsageLedgerDefinitionSchema } from '../../../shared/channelTypes'
+import { isLocalUsageLedgerDefinition, localUsageLedgerDefinitionSchema } from '../../../shared/channelTypes'
 import { bundledRegistry } from '../builtinDefinitions'
 import { PUBLIC_KEYS } from './publicKeys'
 import { compareVersions, grantFingerprint, verifyDefinition, verifyIndex } from './verify'
 import { RegistryVerifyError } from './verify'
-import {
-  classifyLocalImport,
-  createLocalImporter,
-  type LocalImporter,
-  type LocalImportCandidate
-} from './localImport'
 import {
   ChannelRegistryError,
   createChannelRegistryStore,
@@ -101,13 +93,11 @@ export interface ChannelRegistryClient {
   check: () => Promise<void>
   install: (input: InstallChannelInput) => Promise<void>
   uninstall: (channelId: string) => Promise<void>
-  preview: (filePath: string) => Promise<LocalChannelImportPreview>
-  confirm: (token: string) => Promise<void>
 }
 
 interface RemoteRule {
   kind: 'remote'
-  definition: ChannelDefinition
+  definition: AnyChannelDefinition
   entry: ChannelRegistryEntry
   grant: ChannelRegistryGrant | null
   grantFingerprint: string | null
@@ -180,18 +170,22 @@ function permissionSummary(grant: ChannelRegistryGrant): ChannelPermissionSummar
  *
  * The field set is copied from `ChannelPermissionSummary`'s own vocabulary, and the credential list
  * is the same "keys this auth references" rule the definition schema validates, so this function can
- * only ever restate what the body already declares. Returns null when the body uses a value the
- * summary contract does not carry, or references a credential it does not declare.
+ * only ever restate what the body already declares. Returns undefined when the body uses a value the
+ * summary contract does not carry, references a credential it does not declare, or is a local
+ * network-free ledger (SPEC 029 §2.2 — such a channel asks for no permission at all).
  */
-function definitionPermissionSummary(definition: ChannelDefinition): ChannelPermissionSummary | null {
+function definitionPermissionSummary(
+  definition: AnyChannelDefinition
+): ChannelPermissionSummary | undefined {
+  if (isLocalUsageLedgerDefinition(definition)) return undefined
   const request = definition.requests.length === 1 ? definition.requests[0] : undefined
-  if (request === undefined) return null
+  if (request === undefined) return undefined
   const { auth } = definition
   const credentialKeys = auth.type === 'bearer'
     ? [auth.credentialKey]
     : [auth.accessKeyIdKey, auth.accessKeySecretKey]
   const declared = new Set(definition.credentials.map((field) => field.key))
-  if (!credentialKeys.every((key) => declared.has(key))) return null
+  if (!credentialKeys.every((key) => declared.has(key))) return undefined
   return {
     url: request.url,
     method: request.method,
@@ -299,7 +293,6 @@ async function mapWithConcurrency<T, R>(
 class ChannelRegistryClientImpl implements ChannelRegistryClient {
   readonly #deps: ChannelRegistryDeps
   readonly #store: ChannelRegistryStore
-  readonly #importer: LocalImporter
   readonly #bundled: typeof bundledRegistry = bundledRegistry
   readonly #bundledById: Map<string, ChannelRegistryEntry>
   /** SPEC 026 §4 — permission summary of each packaged channel, derived from its verified body. */
@@ -335,28 +328,18 @@ class ChannelRegistryClientImpl implements ChannelRegistryClient {
     for (const entry of this.#bundled.index.entries) {
       const bytes = this.#bundled.objects[entry.sha256]
       if (bytes === undefined) continue
-      let summary: ChannelPermissionSummary | null
+      let summary: ChannelPermissionSummary | undefined
       try {
         // Re-verified, not trusted from disk: the summary describes the body that will actually run.
         summary = definitionPermissionSummary(verifyDefinition(bytes, entry))
       } catch {
-        summary = null
+        summary = undefined
       }
-      if (summary !== null) this.#bundledPermissions.set(entry.id, summary)
+      if (summary !== undefined) this.#bundledPermissions.set(entry.id, summary)
     }
     this.#bundledIndexSha256 = sha256Hex(this.#bundled.indexBytes)
     this.#store = createChannelRegistryStore({ userData: deps.userData, keys: this.#keys })
     this.#state = this.#store.state()
-    this.#importer = createLocalImporter({
-      now: () => this.#deps.now(),
-      installedRecord: (id) => {
-        const record = this.#state.installed.find((item) => item.id === id)
-        if (!record) return null
-        return { version: record.version, sha256: record.sha256 ?? '' }
-      },
-      officialIds: () => this.#officialIds(),
-      commit: (candidate) => this.#installLocal(candidate)
-    })
   }
 
   /* ---------------------------------------------------------------------------------------- */
@@ -776,69 +759,6 @@ class ChannelRegistryClientImpl implements ChannelRegistryClient {
   }
 
   /* ---------------------------------------------------------------------------------------- */
-  /* Local import                                                                             */
-  /* ---------------------------------------------------------------------------------------- */
-
-  async preview(filePath: string): Promise<LocalChannelImportPreview> {
-    await this.start()
-    return await this.#importer.preview(filePath)
-  }
-
-  async confirm(token: string): Promise<void> {
-    await this.start()
-    await this.#importer.confirm(token)
-  }
-
-  async #installLocal(candidate: LocalImportCandidate): Promise<'installed' | 'already_installed'> {
-    return await this.#withCommit(async () => {
-      const id = candidate.definition.id
-      const record = this.#state.installed.find((item) => item.id === id) ?? null
-      // Re-run the matrix under the lock: another import may have landed since the preview.
-      const decision = classifyLocalImport(
-        candidate,
-        record === null ? null : { version: record.version, sha256: record.sha256 ?? '' },
-        this.#officialIds()
-      )
-      if (decision.mode === 'already_installed') return 'already_installed'
-
-      // Content-addressed copies first, then the canonical file, then the pointer. An interrupted
-      // upgrade can therefore never orphan the bytes the committed record still points at: the old
-      // body stays readable from `objects/<sha>.json` even after `local/<id>.json` was replaced.
-      const previous = await this.#store.readLocal(id)
-      if (previous !== null) {
-        await this.#store.writeObject(sha256Hex(previous), previous)
-      }
-      await this.#store.writeObject(candidate.sha256, candidate.bytes)
-      await this.#store.writeLocal(id, candidate.bytes)
-      try {
-        await this.#commitState((draft) => {
-          const next: RegistryInstalledRecord = {
-            id,
-            name: candidate.definition.name,
-            version: candidate.definition.version,
-            source: 'local',
-            sha256: candidate.sha256,
-            grantFingerprint: null,
-            status: 'active',
-            evidenceIndexSha256: null,
-            evidenceSequence: null
-          }
-          const position = draft.installed.findIndex((item) => item.id === id)
-          if (position >= 0) draft.installed[position] = next
-          else draft.installed.push(next)
-          draft.uninstalledIds = draft.uninstalledIds.filter((item) => item !== id)
-        })
-      } catch (error) {
-        // The on-disk record still describes the previous bytes: put them back.
-        if (previous !== null) await this.#store.writeLocal(id, previous).catch(() => undefined)
-        else await this.#store.removeLocal(id).catch(() => undefined)
-        throw error
-      }
-      return 'installed'
-    })
-  }
-
-  /* ---------------------------------------------------------------------------------------- */
   /* Derived view                                                                             */
   /* ---------------------------------------------------------------------------------------- */
 
@@ -884,11 +804,17 @@ class ChannelRegistryClientImpl implements ChannelRegistryClient {
       if (status !== 'active' || effective === null) continue
 
       if (effective.kind === 'local') {
-        localDefinitions.push(effective.definition)
         definitions.push(effective.definition)
+        localDefinitions.push(effective.definition)
         continue
       }
       definitions.push(effective.definition)
+      // SPEC 029 §2.2 — a registry-distributed ledger (`opencsg`) joins the same typed list as a
+      // legacy on-disk `local-opencsg` record, and neither one ever carries a grant.
+      if (isLocalUsageLedgerDefinition(effective.definition)) {
+        localDefinitions.push(effective.definition)
+        continue
+      }
       if (record.source === 'registry' && effective.grant !== null && effective.grantFingerprint !== null &&
           effective.grantFingerprint === record.grantFingerprint) {
         grants[record.id] = effective.grant
@@ -1057,7 +983,7 @@ class ChannelRegistryClientImpl implements ChannelRegistryClient {
   async #ruleFromIndex(entry: ChannelRegistryEntry): Promise<RemoteRule | null> {
     const bytes = await this.#store.readObject(entry.sha256)
     if (bytes === null) return null
-    let definition: ChannelDefinition
+    let definition: AnyChannelDefinition
     try {
       // Size, SHA-256, schema, id/version and grant consistency are all re-checked on the bytes.
       definition = verifyDefinition(bytes, entry)
@@ -1070,7 +996,7 @@ class ChannelRegistryClientImpl implements ChannelRegistryClient {
   async #bundledRule(entry: ChannelRegistryEntry): Promise<RemoteRule | null> {
     const bytes = this.#bundled.objects[entry.sha256]
     if (!bytes) return null
-    let definition: ChannelDefinition
+    let definition: AnyChannelDefinition
     try {
       definition = verifyDefinition(bytes, entry)
     } catch {
@@ -1079,22 +1005,12 @@ class ChannelRegistryClientImpl implements ChannelRegistryClient {
     return this.#remoteRule(definition, entry)
   }
 
-  #remoteRule(definition: ChannelDefinition, entry: ChannelRegistryEntry): RemoteRule | null {
+  #remoteRule(definition: AnyChannelDefinition, entry: ChannelRegistryEntry): RemoteRule | null {
     const grant = entry.grant ?? null
     if (grant === null) {
       return { kind: 'remote', definition, entry, grant: null, grantFingerprint: null }
     }
     return { kind: 'remote', definition, entry, grant, grantFingerprint: safeGrantFingerprint(grant) }
-  }
-
-  #officialIds(): ReadonlySet<string> {
-    const ids = new Set<string>()
-    for (const entry of this.#bundled.index.entries) ids.add(entry.id)
-    for (const entry of this.#index.entries) ids.add(entry.id)
-    for (const record of this.#state.installed) {
-      if (record.source !== 'local') ids.add(record.id)
-    }
-    return ids
   }
 
   /* ---------------------------------------------------------------------------------------- */

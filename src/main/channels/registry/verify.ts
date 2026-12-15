@@ -1,11 +1,13 @@
 import { Buffer } from 'node:buffer'
 import { createHash, createPublicKey, verify as verifySignature } from 'node:crypto'
 import {
-  channelDefinitionSchema,
+  anyChannelDefinitionSchema,
   channelGrantFingerprintPayload,
-  channelRegistryIndexSchema
+  channelRegistryIndexSchema,
+  isLocalUsageLedgerDefinition
 } from '../../../shared/channelTypes'
 import type {
+  AnyChannelDefinition,
   ChannelDefinition,
   ChannelRegistryEntry,
   ChannelRegistryGrant,
@@ -214,12 +216,15 @@ export function verifyIndex(
  * ---------------------------------------------------------------------------------------------- */
 
 /**
- * Verifies one rule body against its signed catalog entry and returns the remote definition.
+ * Verifies one rule body against its signed catalog entry and returns the parsed definition.
  *
  * The body is only accepted when its byte size and SHA-256 match the entry (so the bytes the user
  * confirmed in the install dialog are the bytes that run), when its `id`/`version` match the entry,
  * and when it is authorised:
- *  - a grant channel must ask for exactly the reviewed endpoint and single secret credential;
+ *  - a `local_usage_ledger` body must be declared as such by the entry, may not carry a grant and
+ *    never reaches the network policy (SPEC 029 §2.2);
+ *  - a remote network channel must not be declared local, and a grant channel must ask for exactly
+ *    the reviewed endpoint and single secret credential;
  *  - a channel without a grant is only valid when it is built in and still satisfies the host's
  *    hard policy — an unknown dynamic channel has no authority to call anything, so it is rejected
  *    here instead of failing silently at scheduling time.
@@ -227,7 +232,7 @@ export function verifyIndex(
 export function verifyDefinition(
   bytes: Buffer,
   entry: ChannelRegistryEntry
-): ChannelDefinition {
+): AnyChannelDefinition {
   if (!Buffer.isBuffer(bytes) || bytes.length === 0) {
     throw new RegistryVerifyError('definition_invalid', '规则内容为空')
   }
@@ -245,7 +250,7 @@ export function verifyDefinition(
   if (payload === null) {
     throw new RegistryVerifyError('definition_invalid', '规则不是合法 JSON')
   }
-  const parsed = channelDefinitionSchema.safeParse(payload)
+  const parsed = anyChannelDefinitionSchema.safeParse(payload)
   if (!parsed.success) {
     throw new RegistryVerifyError('definition_invalid', '规则结构不合法')
   }
@@ -259,6 +264,21 @@ export function verifyDefinition(
   }
   if (definition.version !== entry.version) {
     throw new RegistryVerifyError('definition_mismatch', '规则版本与目录条目不一致')
+  }
+
+  if (isLocalUsageLedgerDefinition(definition)) {
+    // 本机估算渠道不发起任何请求：目录必须声明同一类型，且不得夹带动态授权。
+    if (entry.kind !== 'local_usage_ledger') {
+      throw new RegistryVerifyError('definition_mismatch', '本地估算规则缺少目录类型标记')
+    }
+    if (entry.grant !== undefined) {
+      throw new RegistryVerifyError('grant_invalid', '本地估算规则不得声明网络授权')
+    }
+    return definition
+  }
+
+  if (entry.kind !== undefined) {
+    throw new RegistryVerifyError('definition_mismatch', '目录类型标记与规则类型不一致')
   }
 
   if (entry.grant !== undefined) {

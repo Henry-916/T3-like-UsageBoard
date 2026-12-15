@@ -73,29 +73,6 @@ async function pickDirectory(title: string): Promise<string | undefined> {
   }
 }
 
-/**
- * SPEC 026 §3.3.4 — the renderer never sees a path: it asks for a preview and
- * the main process owns the single-file picker. Strict size/schema validation
- * happens when the chosen file is read.
- */
-async function selectLocalChannelFile(): Promise<string | null> {
-  const panel = mainPanel.getWindow()
-  if (!panel || panel.isDestroyed() || quitting) return null
-  nativeDialogs++
-  mainPanel.guardsChanged()
-  try {
-    const result = await dialog.showOpenDialog(panel, {
-      title: '选择本地规则文件',
-      properties: ['openFile'],
-      filters: [{ name: 'JSON', extensions: ['json'] }]
-    })
-    return result.canceled ? null : result.filePaths[0] ?? null
-  } finally {
-    nativeDialogs--
-    mainPanel.guardsChanged()
-  }
-}
-
 const appData = app.getPath('appData')
 const userData = join(appData, 't3-like-usageboard')
 mkdirSync(userData, { recursive: true })
@@ -183,7 +160,6 @@ if (!app.requestSingleInstanceLock()) {
       // Only an unpackaged dev/test build may accept a loopback registry URL.
       allowDevRegistry: !app.isPackaged,
       readLocalUsageSummary,
-      selectLocalChannelFile,
       onUpdated(report: ChannelsReport) {
         if (quitting) return
         sendToPanel(usageChannels.channelsUpdated, report)
@@ -202,12 +178,10 @@ if (!app.requestSingleInstanceLock()) {
       updateInstance: input => channels.updateInstance(input),
       removeInstance: id => channels.removeInstance(id),
       saveHidden: ids => channels.saveHidden(ids),
-      // SPEC 026 §3.5 — registry and local-import IPC (same names in service and IPC).
+      // SPEC 026 §3.5 — registry IPC (same names in the service and the IPC seam).
       checkChannelRegistryUpdates: () => channels.checkChannelRegistryUpdates(),
       installChannel: input => channels.installChannel(input),
-      uninstallChannel: input => channels.uninstallChannel(input),
-      previewLocalChannelImport: () => channels.previewLocalChannelImport(),
-      confirmLocalChannelImport: input => channels.confirmLocalChannelImport(input)
+      uninstallChannel: input => channels.uninstallChannel(input)
     }
     const tokenCache = createAntigravityTokenCache({ userData, encrypt, decrypt })
     const claudeStatusLine = createClaudeStatusLineService({ userData })

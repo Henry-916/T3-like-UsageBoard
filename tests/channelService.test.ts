@@ -16,7 +16,6 @@ import type {
   ChannelsReport,
   InstalledChannelRecord,
   InstallChannelInput,
-  LocalChannelImportPreview,
   LocalUsageLedgerDefinition,
   RegistryStatus
 } from '../src/shared/channelTypes'
@@ -33,6 +32,8 @@ const INSTANCE_B = 'ch-22222222-2222-2222-2222-222222222222'
 const INSTANCE_ORPHAN = 'ch-33333333-3333-3333-3333-333333333333'
 const INSTANCE_DAMAGED = 'ch-44444444-4444-4444-4444-444444444444'
 const LOCAL_ID = 'local-opencsg'
+/** SPEC 029 §2.2 — the rule library's own id for the same ledger (no `local-` namespace). */
+const OPENCSG_ID = 'opencsg'
 
 const dirs: string[] = []
 const services: ChannelsService[] = []
@@ -46,7 +47,8 @@ const decrypt = async (bytes: Buffer): Promise<string> => {
 
 /** The shipped first-party rules, filtered so extra bundled channels never shift expectations. */
 const bundled: ChannelDefinition[] = builtinDefinitions.filter(
-  (definition) => definition.id === 'deepseek' || definition.id === 'aliyun-coupons'
+  (definition): definition is ChannelDefinition =>
+    definition.id === 'deepseek' || definition.id === 'aliyun-coupons'
 )
 const deepseekDefinition = bundled.find((definition) => definition.id === 'deepseek')!
 const aliyunDefinition = bundled.find((definition) => definition.id === 'aliyun-coupons')!
@@ -92,15 +94,11 @@ interface RegistryStub {
     check: number
     install: InstallChannelInput[]
     uninstall: string[]
-    preview: string[]
-    confirm: string[]
   }
   handlers: {
     check: (() => void | Promise<void>) | null
     install: ((input: InstallChannelInput) => void | Promise<void>) | null
     uninstall: ((channelId: string) => void | Promise<void>) | null
-    preview: ((filePath: string) => LocalChannelImportPreview | Promise<LocalChannelImportPreview>) | null
-    confirm: ((token: string) => void | Promise<void>) | null
   }
   registryFactory: (onChange: () => void) => RegistryClient
   /** Push the current in-memory state to the service, as the client does after a state change. */
@@ -137,16 +135,12 @@ function createRegistryStub(options: {
     start: 0,
     check: 0,
     install: [],
-    uninstall: [],
-    preview: [],
-    confirm: []
+    uninstall: []
   }
   const handlers: RegistryStub['handlers'] = {
     check: null,
     install: null,
-    uninstall: null,
-    preview: null,
-    confirm: null
+    uninstall: null
   }
   let notify: (() => void) | null = null
   const stub: RegistryStub = {
@@ -192,15 +186,6 @@ function createRegistryStub(options: {
         async uninstall(channelId) {
           calls.uninstall.push(channelId)
           if (handlers.uninstall) await handlers.uninstall(channelId)
-        },
-        async preview(filePath) {
-          calls.preview.push(filePath)
-          if (!handlers.preview) throw new Error('local_import_unavailable')
-          return await handlers.preview(filePath)
-        },
-        async confirm(token) {
-          calls.confirm.push(token)
-          if (handlers.confirm) await handlers.confirm(token)
         }
       }
       return client
@@ -234,13 +219,6 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   let resolve!: (value: T) => void
   const promise = new Promise<T>((done) => { resolve = done })
   return { promise, resolve }
-}
-
-/** Mirrors the real client's `ChannelRegistryError`: the bare safe code is the message. */
-function registryFailure(code: string): Error {
-  const error = new Error(code)
-  error.name = 'ChannelRegistryError'
-  return error
 }
 
 interface PendingFetch {
@@ -1823,15 +1801,19 @@ function ledgerSummary(
 }
 
 /** ¥100 initial minus ¥6.40 spent at the v1 price table. */
-function localDefinition(version: string, multiplier: number): LocalUsageLedgerDefinition {
+function localDefinition(
+  version: string,
+  multiplier: number,
+  id: string = OPENCSG_ID
+): LocalUsageLedgerDefinition {
   return {
     schemaVersion: 1,
     kind: 'local_usage_ledger',
-    id: LOCAL_ID,
+    id,
     version,
     name: 'OpenCSG 估算',
     color: '#22C55E',
-    iconKey: 'generic',
+    iconKey: 'opencsg',
     refreshIntervalSec: 900,
     currency: 'CNY',
     ledger: {
@@ -1860,7 +1842,7 @@ test('insufficient ledger usage hides the reading immediately and no restart can
   let summary = ledgerUsageSummary()
   const h = await createHarness(
     { readLocalUsageSummary: async () => summary },
-    createRegistryStub({ definitions: [localDefinition('1.0.0', 1)] })
+    createRegistryStub({ definitions: [localDefinition('1.0.0', 1, LOCAL_ID)] })
   )
   await h.start()
 
@@ -1904,7 +1886,7 @@ test('insufficient ledger usage hides the reading immediately and no restart can
   // Restart: the deleted reading must not come back from disk, even before the rescan.
   const next = await createHarness(
     { userData: h.userData, readLocalUsageSummary: async () => summary },
-    createRegistryStub({ definitions: [localDefinition('1.0.0', 1)] })
+    createRegistryStub({ definitions: [localDefinition('1.0.0', 1, LOCAL_ID)] })
   )
   await next.start()
   expect(next.service.getReport().states[0]?.metric).toBeNull()
@@ -1916,20 +1898,17 @@ test('insufficient ledger usage hides the reading immediately and no restart can
   expect((await readCache(h.userData)).entries[instanceId]).toBeUndefined()
 })
 
-test('a local rule upgrade keeps the account, recomputes under the new price table and rejects a second instance', async () => {
+test('a registry-distributed local ledger keeps the account, recomputes under the new price table and rejects a second instance', async () => {
   const h = await createHarness(
-    {
-      readLocalUsageSummary: async () => ledgerUsageSummary(),
-      selectLocalChannelFile: async () => 'C:\\fixture\\local-opencsg.json'
-    },
+    { readLocalUsageSummary: async () => ledgerUsageSummary() },
     createRegistryStub({
-      definitions: [localDefinition('1.0.0', 1)]
+      definitions: [localDefinition('1.0.0', 1, OPENCSG_ID)]
     })
   )
   await h.start()
 
   const saved = await h.service.saveInstance({
-    channelId: LOCAL_ID,
+    channelId: OPENCSG_ID,
     displayName: '本机估算',
     ledgerConfig: { startedAt: LOCAL_SUMMARY_STARTED_AT, initialBalanceCents: '10000' }
   })
@@ -1940,28 +1919,16 @@ test('a local rule upgrade keeps the account, recomputes under the new price tab
 
   // SPEC 026 §3.3.2 — one estimate per local channel.
   await expect(h.service.saveInstance({
-    channelId: LOCAL_ID,
+    channelId: OPENCSG_ID,
     displayName: '第二个估算',
     ledgerConfig: { startedAt: LOCAL_SUMMARY_STARTED_AT, initialBalanceCents: '5000' }
   })).rejects.toMatchObject({ code: 'invalid_input' })
   expect((await readChannelsConfig(h.userData)).instances).toHaveLength(1)
 
-  // A re-imported rule (same id, higher semver) replaces the price table.
-  h.registry.handlers.preview = async () => ({
-    token: 'local-token',
-    sha256: 'a'.repeat(64),
-    definition: localDefinition('1.1.0', 2),
-    mode: 'upgrade',
-    previousVersion: '1.0.0'
-  })
-  h.registry.handlers.confirm = () => {
-    h.registry.setDefinitions([localDefinition('1.1.0', 2)])
-  }
-  const preview = await h.service.previewLocalChannelImport()
-  expect(preview).toMatchObject({ token: 'local-token', mode: 'upgrade', previousVersion: '1.0.0' })
-
-  const upgraded = await h.service.confirmLocalChannelImport({ token: preview!.token })
-  expect(h.registry.calls.confirm).toEqual(['local-token'])
+  // SPEC 029 §2.2 — the rule library ships the next price table; the account keeps its id.
+  h.registry.setDefinitions([localDefinition('1.1.0', 2, OPENCSG_ID)])
+  await flush()
+  const upgraded = h.service.getReport()
   expect(upgraded.states).toHaveLength(1)
   expect(upgraded.states[0]).toMatchObject({
     instanceId,
@@ -1973,16 +1940,24 @@ test('a local rule upgrade keeps the account, recomputes under the new price tab
     id: instanceId,
     ledgerConfig: { startedAt: LOCAL_SUMMARY_STARTED_AT, initialBalanceCents: '10000' }
   })
-  await flush()
   expect((await readCache(h.userData)).entries[instanceId]?.metric).toMatchObject({
     balances: [{ currency: 'CNY', totalCents: '8720' }]
   })
+
+  // Editing keeps the estimate running under the same rule.
+  const edited = await h.service.updateInstance({ instanceId, displayName: '改过的名字' })
+  expect(edited.states[0]).toMatchObject({ instanceId, displayName: '改过的名字' })
+
+  // Deleting the account leaves the installed rule untouched (SPEC 026 §3.4.5).
+  const removed = await h.service.removeInstance(instanceId)
+  expect(removed.states).toHaveLength(0)
+  expect(removed.installedChannelIds).toContain(OPENCSG_ID)
 })
 
 test('recalibrating a local instance invalidates the reading and recomputes the window', async () => {
   const h = await createHarness(
     { readLocalUsageSummary: async () => ledgerUsageSummary() },
-    createRegistryStub({ definitions: [localDefinition('1.0.0', 1)] })
+    createRegistryStub({ definitions: [localDefinition('1.0.0', 1, LOCAL_ID)] })
   )
   await h.start()
 
@@ -2007,28 +1982,4 @@ test('recalibrating a local instance invalidates the reading and recomputes the 
   expect((await readCache(h.userData)).entries[instanceId]?.metric).toMatchObject({
     balances: [{ currency: 'CNY', totalCents: '19360' }]
   })
-})
-
-test('local import preview is null without a picker and surfaces the registry rejection code', async () => {
-  const withoutPicker = await createHarness(
-    {},
-    createRegistryStub({ definitions: [localDefinition('1.0.0', 1)] })
-  )
-  await withoutPicker.start()
-
-  await expect(withoutPicker.service.previewLocalChannelImport()).resolves.toBeNull()
-
-  const withPicker = await createHarness(
-    { selectLocalChannelFile: async () => 'C:\\fixture\\local-opencsg.json' },
-    createRegistryStub({ definitions: [localDefinition('1.0.0', 1)] })
-  )
-  await withPicker.start()
-  withPicker.registry.handlers.preview = () => { throw registryFailure('local_import_invalid') }
-  await expect(withPicker.service.previewLocalChannelImport())
-    .rejects.toMatchObject({ code: 'local_import_invalid' })
-  expect(withPicker.registry.calls.preview).toEqual(['C:\\fixture\\local-opencsg.json'])
-
-  withPicker.registry.handlers.confirm = () => { throw registryFailure('local_import_token_invalid') }
-  await expect(withPicker.service.confirmLocalChannelImport({ token: 'missing' }))
-    .rejects.toMatchObject({ code: 'local_import_token_invalid' })
 })

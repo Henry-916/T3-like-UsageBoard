@@ -1,4 +1,4 @@
-import type { ChannelDefinition, ChannelRegistryIndex } from '../../shared/channelTypes'
+import type { AnyChannelDefinition, ChannelRegistryIndex } from '../../shared/channelTypes'
 import snapshot from './bundledSnapshot.json'
 import { verifyDefinition, verifyIndex } from './registry/verify'
 
@@ -52,7 +52,7 @@ function orderKey(id: string, position: number): number {
  * 随包内置的渠道定义（SPEC 025 §2.2.3-4）。
  * 这里只有数据；端点、方法、操作与认证类型仍需通过宿主 `HostChannelPolicy`。
  */
-export const builtinDefinitions: ChannelDefinition[] = [...bundledRegistry.index.entries]
+export const builtinDefinitions: AnyChannelDefinition[] = [...bundledRegistry.index.entries]
   .map((entry, position) => ({ entry, position }))
   .sort((left, right) => orderKey(left.entry.id, left.position) - orderKey(right.entry.id, right.position))
   .map(({ entry }) => {

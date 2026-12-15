@@ -2,7 +2,7 @@ import type { AppPreferencesPatch, AppPreferencesSnapshot, PricePreset, PricingS
 import type { AccountChanges, AccountLoginState, AccountsReport, AddManualAccount, ClaudeStatusLineStatus, ConsumeResetCreditResult, LimitsRefreshOptions, LimitsReport, StartAccountLoginInput } from './limitsTypes'
 import type { UpdateState } from './updateTypes'
 import type { AutomationSettings, AutomationSnapshot } from './automationTypes'
-import type { ChannelsReport, ConfirmLocalChannelImportInput, InstallChannelInput, LocalChannelImportPreview, RefreshChannelsInput, SaveChannelInput, UninstallChannelInput, UpdateChannelInput } from './channelTypes'
+import type { ChannelsReport, InstallChannelInput, RefreshChannelsInput, SaveChannelInput, UninstallChannelInput, UpdateChannelInput } from './channelTypes'
 
 export const usageChannels = {
   minimize: 'usage:window-minimize',
@@ -74,12 +74,10 @@ export const usageChannels = {
   updateChannelInstance: 'channels:update-instance',
   removeChannelInstance: 'channels:remove-instance',
   saveHiddenChannels: 'channels:save-hidden',
-  // SPEC 026 §3.5 — registry sync and local no-network import.
+  // SPEC 026 §3.5 — registry sync.
   checkChannelRegistryUpdates: 'channels:check-registry-updates',
   installChannel: 'channels:install',
   uninstallChannel: 'channels:uninstall',
-  previewLocalChannelImport: 'channels:preview-local-import',
-  confirmLocalChannelImport: 'channels:confirm-local-import',
   channelsUpdated: 'channels:updated'
 } as const
 
@@ -157,8 +155,5 @@ export interface UsageApi {
   checkChannelRegistryUpdates(): Promise<ChannelsReport>
   installChannel(input: InstallChannelInput): Promise<ChannelsReport>
   uninstallChannel(input: UninstallChannelInput): Promise<ChannelsReport>
-  /** Opens the host's single-file picker; null when the user cancelled. */
-  previewLocalChannelImport(): Promise<LocalChannelImportPreview | null>
-  confirmLocalChannelImport(input: ConfirmLocalChannelImportInput): Promise<ChannelsReport>
   onChannelsUpdated(listener: (report: ChannelsReport) => void): () => void
 }

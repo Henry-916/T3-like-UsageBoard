@@ -1,10 +1,10 @@
-import { ArrowLeft, Check, Copy, Download, Eye, EyeOff, ExternalLink, LoaderCircle, Plus, RefreshCw, Trash2 } from 'lucide-react'
+import { ArrowLeft, Check, Copy, Eye, EyeOff, ExternalLink, LoaderCircle, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import {
   Fragment, useCallback, useEffect, useId, useLayoutEffect, useRef, useState,
   type FormEvent, type Ref
 } from 'react'
 import type {
-  AnyChannelDefinition, ChannelDefinition, ChannelsReport, LocalChannelImportPreview, SaveChannelInput
+  AnyChannelDefinition, ChannelDefinition, ChannelsReport, SaveChannelInput
 } from '../../shared/channelTypes'
 import {
   catalogStatusText, channelAccountName, channelCheckText, channelGuideLinkOpenable, channelLedgerConfig,
@@ -255,8 +255,6 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange, managing, onMa
   const [installNotice, setInstallNotice] = useState('')
   const [installing, setInstalling] = useState(false)
   const [uninstallingId, setUninstallingId] = useState<string | null>(null)
-  const [importPreview, setImportPreview] = useState<LocalChannelImportPreview | null>(null)
-  const [importBusy, setImportBusy] = useState(false)
   const formId = useId()
   const nameField = useRef<HTMLInputElement>(null)
   const credentialFields = useRef(new Map<string, HTMLInputElement>())
@@ -277,7 +275,7 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange, managing, onMa
     ? editing : null
   const dirty = activeEditing ? isDirty(activeEditing, draft) : false
   const editingKey = activeEditing ? `${activeEditing.channelId}:${activeEditing.instanceId ?? 'new'}` : ''
-  const busyWrite = saving || installing || importBusy
+  const busyWrite = saving || installing
   // SPEC 028 §2.1 — the settings host may own the view; a standalone mount keeps its own.
   const hostManaged = onManagingChange !== undefined
   const managingView = hostManaged ? Boolean(managing) : view === 'manage'
@@ -292,7 +290,6 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange, managing, onMa
     if (managingView) return
     setInstallTarget(null)
     setInstallNotice('')
-    setImportPreview(null)
   }, [managingView])
 
   const canLeaveForm = useCallback(() => {
@@ -606,7 +603,7 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange, managing, onMa
         </div>
         {localDefinition ? (
           <p className="channel-form-note">
-            统计本机 OpenCode 中 {localDefinition.ledger.modelPrefix}* 的全部用量，不区分账号。
+            按起算时间后的本机 {localDefinition.name} 渠道模型的用量，依渠道定价扣减余额。
           </p>
         ) : !adding && <p className="channel-form-note">留空的凭据字段将保留原值。</p>}
         {guide && (
@@ -682,34 +679,6 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange, managing, onMa
       setRegistryNote('暂时无法检查更新，仍可使用已安装的渠道')
     } finally {
       setChecking(false)
-    }
-  }
-
-  async function startLocalImport() {
-    if (!registry || importBusy) return
-    setImportBusy(true)
-    setActionError('')
-    try {
-      const preview = await registry.previewImport()
-      if (preview) setImportPreview(preview)
-    } catch {
-      setActionError('无法读取该文件，请确认它是本地规则 JSON。')
-    } finally {
-      setImportBusy(false)
-    }
-  }
-
-  async function confirmLocalImport() {
-    if (!registry || !importPreview || importBusy) return
-    setImportBusy(true)
-    setActionError('')
-    try {
-      await registry.confirmImport({ token: importPreview.token })
-      setImportPreview(null)
-    } catch {
-      setActionError('导入失败，请重新选择文件。')
-    } finally {
-      setImportBusy(false)
     }
   }
 
@@ -804,7 +773,6 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange, managing, onMa
     const target = installTarget
     const targetDefinition = target ? definitionById.get(target.id) ?? null : null
     const permission = target ? channelPermissionSummary(target, targetDefinition) : null
-    const preview = importPreview
 
     return (
       <div className="channels-manage">
@@ -821,10 +789,6 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange, managing, onMa
             </div>
           )}
           <div className="channels-manage-actions">
-            <button type="button" className="action-button" disabled={importBusy || installing}
-              onClick={() => void startLocalImport()}>
-              <Download size={13} aria-hidden="true" />导入本地规则
-            </button>
             <button type="button" className="action-button" disabled={checking || installing}
               onClick={() => void checkRegistry()}>
               {checking
@@ -850,9 +814,9 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange, managing, onMa
                 <span className="channel-catalog-name">{row.name}</span>
                 <span className="channel-catalog-meta">
                   <span className="channel-catalog-version">v{row.version}</span>
-                  {/* SPEC 028 §2.2 — a local rule never updates itself; say so on hover. */}
+                  {/* Legacy local records never auto-update; point to the rule library instead. */}
                   <span className="channel-catalog-source" data-source={row.source}
-                    title={row.source === 'local' ? '本地规则不会自动更新，需重新导入新版规则文件。' : undefined}>
+                    title={row.source === 'local' ? '旧版手动导入的本地规则，请卸载后从规则库安装对应渠道。' : undefined}>
                     {channelSourceLabel(row.source)}
                   </span>
                 </span>
@@ -886,7 +850,9 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange, managing, onMa
             <dl className="channel-dialog-meta">
               <div><dt>来源</dt><dd>{channelSourceLabel(target.source)}</dd></div>
               <div><dt>版本</dt><dd>v{target.version}</dd></div>
-              {permission && (
+              {target.kind === 'local_usage_ledger' ? (
+                <div><dt>权限</dt><dd>仅读取本机 OpenCode 用量</dd></div>
+              ) : permission && (
                 <>
                   <div><dt>请求地址</dt><dd><code>{permission.url}</code></dd></div>
                   <div><dt>凭据字段</dt><dd>{permission.credentialKeys.join('、')}</dd></div>
@@ -910,44 +876,6 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange, managing, onMa
           </section>
         )}
 
-        {preview && (
-          <section className="channel-dialog" role="dialog" aria-label="本地规则导入">
-            <div className="channel-dialog-head">
-              <strong>{preview.mode === 'upgrade'
-                ? `升级「${preview.definition.name}」`
-                : `安装「${preview.definition.name}」`}</strong>
-            </div>
-            {preview.mode === 'upgrade' ? (
-              <p className="channel-dialog-line">
-                {preview.previousVersion ?? '—'} → {preview.definition.version}
-              </p>
-            ) : (
-              <p className="channel-dialog-line">版本 v{preview.definition.version}</p>
-            )}
-            <p className="channel-dialog-line">
-              {preview.mode === 'already_installed'
-                ? '该版本已安装'
-                : preview.mode === 'upgrade'
-                  ? '将保留现有账号并按新价格表重新计算当前窗口余额'
-                  : '仅读取本机 OpenCode 用量，不联网'}
-            </p>
-            <div className="channel-form-actions">
-              {preview.mode === 'already_installed' ? (
-                <button type="button" className="action-button" onClick={() => setImportPreview(null)}>关闭</button>
-              ) : (
-                <>
-                  <button type="button" className="action-button" disabled={importBusy}
-                    onClick={() => setImportPreview(null)}>取消</button>
-                  <button type="button" className="action-button primary-action" disabled={importBusy}
-                    onClick={() => void confirmLocalImport()}>
-                    {importBusy && <LoaderCircle size={13} className="motion-safe:animate-spin" aria-hidden="true" />}
-                    {preview.mode === 'upgrade' ? '确认升级' : '确认安装'}
-                  </button>
-                </>
-              )}
-            </div>
-          </section>
-        )}
       </div>
     )
   }
