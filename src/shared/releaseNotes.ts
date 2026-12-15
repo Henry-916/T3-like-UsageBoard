@@ -14,6 +14,30 @@ export interface ReleaseNote {
 export const releaseNote: ReleaseNote = {
   version: APP_VERSION,
   markdown: `
+### 插件系统与插件市场
+- 新增独立「插件」设置页（默认展示「已安装」，可切换「插件市场」浏览、搜索、安装、卸载与检查更新）；插件目录经 Ed25519 独立签名规则库分发，随条目展示图标、简介、作者与插件类型标签，安装确认卡片明示类型、作者、请求地址与所需凭据。
+- **DeepSeek**、**阿里云代金券** 与 **OpenCSG** 全部改为零内置预装、由用户在插件市场按需安装；支持无联网的本地用量估算与峰谷时段计价（如 OpenCSG 按本机 OpenCode 用量扣减余额并标注「估算余额」）。
+
+### 其他账号与额度趋势
+- 「外部渠道」更名为「其他账号」，未安装插件时提供「前往插件安装」快捷入口；阿里云接入引导优化为单行按步骤排列操作按钮，并直接完整展示可一键复制的 AI 引导提示词；修复起算时间输入允许 6 位年份及未保存表单离开拦截问题。
+- 修复多账号额度池消耗趋势统计口径：未触发倒计时的满额账号现一并纳入全池平均预期，消除剩余量与「消耗偏快」提示错位的问题。
+`.trim(),
+  markdownEn: `
+### Plugin System & Marketplace
+- Added a dedicated **Plugins** section in Settings (opening on **Installed**, with **Marketplace** to browse, search, install, uninstall, and check for updates); the catalog is distributed via an Ed25519-signed registry with verified icons, descriptions, authors, and plugin type badges, and install confirmation cards display type, author, endpoint, and required credentials.
+- Removed preinstalled plugins so **DeepSeek**, **Aliyun Cash Coupons**, and **OpenCSG** are all installed on demand from the marketplace; added network-free local usage estimation with peak/off-peak time rules (such as OpenCSG deducting local OpenCode usage and marking readings as estimated).
+
+### Other Accounts & Pace Trend
+- Renamed **External Channels** to **Other Accounts**, added an empty-state shortcut to install plugins, ordered the Aliyun setup actions onto a single step-order row with a full click-to-copy AI guide prompt, and fixed 6-digit year entry on the start-time input plus unsaved-form leave guards.
+- Unified multi-account pool pace trend calculations to include full accounts without an active countdown, preventing mismatched "burning fast" hints against pool-average remaining quota.
+`.trim()
+}
+
+export const releaseNotes: readonly ReleaseNote[] = [
+  releaseNote,
+  {
+    version: '0.8.0', date: '2026-12-14',
+    markdown: `
 ### 外部渠道余额与代金券
 - 新增外部渠道余额看板，首批内置 **DeepSeek** 与 **阿里云代金券**，与现有本地 4 家用量/额度配置及缓存物理隔离。
 - 自动发现本机 \`DEEPSEEK_API_KEY\` 环境变量（主面板、设置与托盘统一显示「来自环境变量」，悬停可查看变量名），支持切换 Key 时自动清理旧缓存并独立启动轮询；手动添加的账号凭据仅在本机加密保存。
@@ -23,20 +47,7 @@ export const releaseNote: ReleaseNote = {
 - 主面板「账号」页新增外部渠道区块：单账号钱包采用大字号纯余额卡片，多账号自动分币种合计；阿里云代金券展示剩余余额比例条、最早到期日与有效券明细浮层，到期自动本地重算。
 - 顶栏提供方筛选在「账号」页支持显隐外部渠道；托盘小面板支持按账号独立开关「固定到托盘」，互不影响主面板筛选。
 `.trim(),
-  markdownEn: `
-### External Channels & Vouchers
-- Added an external channel balance board starting with **DeepSeek** and **Aliyun Cash Coupons**, stored and cached independently from the four local providers.
-- Automatically discovers host \`DEEPSEEK_API_KEY\` environment variables (labeled as environment-sourced across the main panel, settings, and tray with the variable name on hover), isolates cached balances when credentials change, and encrypts manually added credentials locally.
-- Added an **External Channels** section in Settings with connectivity validation and per-account toggles; Aliyun Cash Coupons includes a least-privilege RAM setup guide with direct console links, one-click policy copy, and a step-by-step AI guide prompt.
-
-### Accounts View, Filtering & Tray
-- Added an external channels section to the Accounts view: single-account wallets show a clean large-type balance card while multi-account wallets aggregate per currency; Aliyun Cash Coupons displays a remaining-balance bar, earliest expiry date, and coupon breakdown popover with automatic local expiry recalculation.
-- Extended the Accounts toolbar filter to toggle external channel visibility, and added independent per-account tray pinning so pinned external accounts stay visible in the tray panel regardless of main-panel filters.
-`.trim()
-}
-
-export const releaseNotes: readonly ReleaseNote[] = [
-  releaseNote,
+  },
   {
     version: '0.7.4', date: '2026-12-14',
     markdown: `
