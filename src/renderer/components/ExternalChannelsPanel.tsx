@@ -548,49 +548,65 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange, onOpenPlugins 
             按起算时间后的本机 {localDefinition.name} 渠道模型的用量，依渠道定价扣减余额。
           </p>
         ) : !adding && <p className="channel-form-note">留空的凭据字段将保留原值。</p>}
-        {guide && (
-          <details className="channel-guide" open={guideOpen}
-            onToggle={(event) => setGuideOpen(event.currentTarget.open)}>
-            <summary className="channel-guide-summary">{guide.title}</summary>
-            <div className="channel-guide-body">
-              {guide.note && <p className="channel-guide-note">{guide.note}</p>}
-              {guide.steps.length > 0 && <ol>{guide.steps.map((step) => <li key={step}>{step}</li>)}</ol>}
-              {guide.links && guide.links.length > 0 && (
-                <div className="channel-guide-links">
-                  {guide.links.map((link) => (channelGuideLinkOpenable(link.url) ? (
-                    <button key={link.url} type="button" className="action-button channel-guide-link"
-                      onClick={() => void openGuideLink(link.url)}>
-                      <ExternalLink size={13} aria-hidden="true" />
-                      {link.label}
-                    </button>
-                  ) : (
-                    // SPEC 026 §3.2 — a link outside the host allowlist is plain text to copy.
-                    <span key={link.url} className="channel-guide-url">{link.url}</span>
-                  )))}
-                </div>
-              )}
-              {(guide.copyableText || guide.aiPromptText) && (
-                <div className="channel-guide-copy">
-                  {guide.copyableText && (
-                    <button type="button" className="action-button channel-guide-button"
-                      onClick={() => void copyGuideText('policy', guide.copyableText ?? '')}>
-                      {copyIcon('policy')}
-                      {copyLabel('policy', guide.copyableLabel ?? '复制权限策略')}
-                    </button>
-                  )}
-                  {guide.aiPromptText && (
-                    <button type="button" className="action-button channel-guide-button"
+        {guide && (() => {
+          const guideLinks = guide.links ?? []
+          const hasGuideActions = guideLinks.length > 0 || Boolean(guide.copyableText)
+          const renderGuideLink = (link: NonNullable<typeof guide.links>[number]) => (
+            channelGuideLinkOpenable(link.url) ? (
+              <button key={link.url} type="button" className="action-button channel-guide-link"
+                onClick={() => void openGuideLink(link.url)}>
+                <ExternalLink size={13} aria-hidden="true" />
+                {link.label}
+              </button>
+            ) : (
+              // SPEC 026 §3.2 — a link outside the host allowlist is plain text to copy.
+              <span key={link.url} className="channel-guide-url">{link.url}</span>
+            )
+          )
+          return (
+            <details className="channel-guide" open={guideOpen}
+              onToggle={(event) => setGuideOpen(event.currentTarget.open)}>
+              <summary className="channel-guide-summary">{guide.title}</summary>
+              <div className="channel-guide-body">
+                {guide.note && <p className="channel-guide-note">{guide.note}</p>}
+                {guide.steps.length > 0 && <ol>{guide.steps.map((step) => <li key={step}>{step}</li>)}</ol>}
+                {hasGuideActions && (
+                  <div className="channel-guide-actions">
+                    {guideLinks[0] && renderGuideLink(guideLinks[0])}
+                    {guide.copyableText && (
+                      <button type="button" className="action-button channel-guide-button"
+                        onClick={() => void copyGuideText('policy', guide.copyableText ?? '')}>
+                        {copyIcon('policy')}
+                        {copyLabel('policy', guide.copyableLabel ?? '复制权限策略')}
+                      </button>
+                    )}
+                    {guideLinks.slice(1).map(renderGuideLink)}
+                  </div>
+                )}
+                {guide.aiPromptText && (
+                  <div className="channel-guide-prompt-section">
+                    <div className="channel-guide-prompt-head">
+                      <p className="channel-guide-note">也可以直接将下面这段提示词粘贴给你的Agent：</p>
+                      {copyFeedback.prompt !== 'idle' && (
+                        <span className="channel-guide-prompt-status" data-status={copyFeedback.prompt} role="status">
+                          {copyIcon('prompt')}
+                          {copyFeedback.prompt === 'copied' ? '已复制' : '复制失败'}
+                        </span>
+                      )}
+                    </div>
+                    <button type="button" className="channel-guide-prompt"
+                      aria-label={guide.aiPromptLabel ?? '复制 AI 引导提示词'}
+                      title="点击复制"
                       onClick={() => void copyGuideText('prompt', guide.aiPromptText ?? '')}>
-                      {copyIcon('prompt')}
-                      {copyLabel('prompt', guide.aiPromptLabel ?? '复制 AI 引导提示词')}
+                      {guide.aiPromptText}
                     </button>
-                  )}
-                </div>
-              )}
-              {linkError && <p className="channel-guide-hint" role="status">{linkError}</p>}
-            </div>
-          </details>
-        )}
+                  </div>
+                )}
+                {linkError && <p className="channel-guide-hint" role="status">{linkError}</p>}
+              </div>
+            </details>
+          )
+        })()}
         {formError && <p className="channel-form-error" role="alert">{formError}</p>}
         {leaveNotice && (
           <p className="channel-form-notice" role="alert">

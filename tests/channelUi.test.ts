@@ -1219,30 +1219,49 @@ describe('settings external channels page', () => {
     expect(textOf(after)).not.toContain('请填写账号名称。')
   })
 
-  it('reports each copy action on its own without resetting the guide', async () => {
+  it('places the guide actions in step order on one row and renders the full clickable AI prompt below', async () => {
     const bridge = stubHostBridge()
     const adding = openAliyunAddForm()
-    expect(byClass(adding, 'channel-guide-button').map((node) => textOf(node.props.children).trim()))
-      .toEqual(['复制权限策略', '复制 AI 引导提示词'])
+    const actionRow = byClass(adding, 'channel-guide-actions')
+    expect(actionRow).toHaveLength(1)
+    expect(elements(actionRow[0].props.children)
+      .filter((node) => node.type === 'button')
+      .map((node) => textOf(node.props.children).trim()))
+      .toEqual(['打开权限策略页', '复制权限策略', '打开 RAM 用户页'])
+    expect(textOf(adding)).toContain('也可以直接将下面这段提示词粘贴给你的Agent：')
+    const promptBox = byClass(adding, 'channel-guide-prompt')
+    expect(promptBox).toHaveLength(1)
+    expect(textOf(promptBox[0].props.children)).toBe('请每次只给我 1 步操作指令。')
 
     byClass(adding, 'channel-guide-button')[0].props.onClick()
     await flush()
     expect(bridge.copyText).toHaveBeenCalledExactlyOnceWith('{"Version":"1"}')
     const copied = renderPanel()
     expect(byClass(copied, 'channel-guide-button').map((node) => textOf(node.props.children).trim()))
-      .toEqual(['已复制', '复制 AI 引导提示词'])
+      .toEqual(['已复制'])
+    expect(byClass(copied, 'channel-guide-prompt-status')).toHaveLength(0)
     expect(copied.find((node) => node.type === 'details')!.props.open).toBe(true)
+
+    byClass(copied, 'channel-guide-prompt')[0].props.onClick()
+    await flush()
+    expect(bridge.copyText).toHaveBeenLastCalledWith('请每次只给我 1 步操作指令。')
+    const promptCopied = renderPanel()
+    expect(textOf(byClass(promptCopied, 'channel-guide-prompt-status')[0].props.children).trim())
+      .toBe('已复制')
   })
 
-  it('keeps a failed copy inside its own button', async () => {
+  it('keeps a failed prompt copy inside its own status without touching the policy button', async () => {
     const bridge = stubHostBridge()
     bridge.copyText.mockRejectedValueOnce(new Error('clipboard unavailable'))
     const adding = openAliyunAddForm()
-    byClass(adding, 'channel-guide-button')[1].props.onClick()
+    byClass(adding, 'channel-guide-prompt')[0].props.onClick()
     await flush()
     expect(bridge.copyText).toHaveBeenCalledExactlyOnceWith('请每次只给我 1 步操作指令。')
-    expect(byClass(renderPanel(), 'channel-guide-button').map((node) => textOf(node.props.children).trim()))
-      .toEqual(['复制权限策略', '复制失败'])
+    const failed = renderPanel()
+    expect(byClass(failed, 'channel-guide-button').map((node) => textOf(node.props.children).trim()))
+      .toEqual(['复制权限策略'])
+    expect(textOf(byClass(failed, 'channel-guide-prompt-status')[0].props.children).trim())
+      .toBe('复制失败')
   })
 
   it('hides edit and delete actions on host-discovered env instances while keeping switches', () => {
