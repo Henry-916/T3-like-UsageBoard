@@ -113,6 +113,7 @@ export function poolUsageLimits(
     const share = 1 / members.length
     let meanRemainingPercent = 0
     let timedCount = 0
+    let hasUntimedUsage = false
     let timedUsed = 0
     let timedElapsed = 0
     const resets: { at: number; accountId: string; recoveryPercent: number }[] = []
@@ -130,6 +131,8 @@ export function poolUsageLimits(
         timedCount++
         timedUsed += used
         timedElapsed += clampPercent(100 * (1 - (at - nowMs) / duration))
+      } else if (used > 0) {
+        hasUntimedUsage = true
       }
       const { id, displayName, origin, plan, checkedAt, stale, resetCredits, resetCreditsExpiresAt, nextResetCreditId, current, canSwitch } = account
       return {
@@ -151,7 +154,8 @@ export function poolUsageLimits(
     const shares = next && resets
       .filter((reset) => reset.at - next.at < MINUTE)
       .map(({ accountId, recoveryPercent }) => ({ accountId, recoveryPercent }))
-    const gap = timedCount > 0 ? (timedUsed - timedElapsed) / timedCount : 0
+    const hasTrend = timedCount > 0 && !hasUntimedUsage
+    const gap = hasTrend ? (timedUsed - timedElapsed) / members.length : 0
 
     return {
       provider: first.account.provider,
@@ -165,9 +169,9 @@ export function poolUsageLimits(
         recoveryPercent: shares.reduce((sum, share) => sum + share.recoveryPercent, 0),
         shares
       },
-      trend: timedCount > 0 ? {
+      trend: hasTrend ? {
         pace: gap > 5 ? 'ahead' : gap < -5 ? 'under' : 'on',
-        expectedRemainingPercent: 100 - timedElapsed / timedCount
+        expectedRemainingPercent: clampPercent(100 - timedElapsed / members.length)
       } : undefined
     }
   }).sort((a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind])

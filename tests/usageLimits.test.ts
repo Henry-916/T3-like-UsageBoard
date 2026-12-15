@@ -126,14 +126,26 @@ describe('poolUsageLimits', () => {
     expect(pool.accounts[0].recoveryPercent).toBeUndefined()
   })
 
-  it('keeps providers distinct and computes pace from only accounts with usable clocks', () => {
+  it('keeps providers distinct and computes full-pool pace with idle accounts at 100% expected remaining', () => {
     const timed = account('a', 80, firstReset)
     timed.windows[0].windowDurationMins = 120
     const other = { ...account('c', 0), provider: 'opencode' as const }
     const [pool, otherPool] = poolUsageLimits([timed, account('b', 0), other], nowMs)
     expect(pool.meanRemainingPercent).toBe(60)
-    expect(pool.trend).toEqual({ pace: 'ahead', expectedRemainingPercent: 50 })
+    expect(pool.trend).toEqual({ pace: 'ahead', expectedRemainingPercent: 75 })
     expect(otherPool).toMatchObject({ provider: 'opencode', meanRemainingPercent: 100 })
+  })
+
+  it('keeps multi-account pace consistent with full-pool remaining and omits trend on untimed usage', () => {
+    const timed = account('a', 44, '2026-11-29T12:00:00.000Z')
+    timed.windows[0].windowDurationMins = 7 * 24 * 60
+    const [pool] = poolUsageLimits([timed, account('b', 0), account('c', 0)], nowMs)
+    expect(pool.meanRemainingPercent).toBeCloseTo((56 + 100 + 100) / 3)
+    expect(pool.trend?.pace).toBe('ahead')
+    expect(pool.trend?.expectedRemainingPercent).toBeCloseTo(((5 / 7) * 100 + 100 + 100) / 3)
+
+    const [untimedUsedPool] = poolUsageLimits([timed, account('b', 30)], nowMs)
+    expect(untimedUsedPool.trend).toBeUndefined()
   })
 
   it('pools Codex slots by kind and counts mixed plans equally', () => {
