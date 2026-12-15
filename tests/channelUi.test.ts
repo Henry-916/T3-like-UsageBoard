@@ -1228,6 +1228,7 @@ describe('settings external channels page', () => {
       .filter((node) => node.type === 'button')
       .map((node) => textOf(node.props.children).trim()))
       .toEqual(['打开权限策略页', '复制权限策略', '打开 RAM 用户页'])
+    expect(textOf(byClass(adding, 'channel-guide-prompt-tag')[0].props.children)).toBe('推荐')
     expect(textOf(adding)).toContain('也可以直接将下面这段提示词粘贴给你的Agent：')
     const promptBox = byClass(adding, 'channel-guide-prompt')
     expect(promptBox).toHaveLength(1)

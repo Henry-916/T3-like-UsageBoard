@@ -586,7 +586,10 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange, onOpenPlugins 
                 {guide.aiPromptText && (
                   <div className="channel-guide-prompt-section">
                     <div className="channel-guide-prompt-head">
-                      <p className="channel-guide-note">也可以直接将下面这段提示词粘贴给你的Agent：</p>
+                      <div className="channel-guide-prompt-label">
+                        <span className="channel-guide-prompt-tag">推荐</span>
+                        <p className="channel-guide-note">也可以直接将下面这段提示词粘贴给你的Agent：</p>
+                      </div>
                       {copyFeedback.prompt !== 'idle' && (
                         <span className="channel-guide-prompt-status" data-status={copyFeedback.prompt} role="status">
                           {copyIcon('prompt')}

@@ -876,6 +876,24 @@
   gap: 8px;
 }
 
+.channel-guide-prompt-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.channel-guide-prompt-tag {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid #303030;
+  border-radius: 999px;
+  background: #1a1a1a;
+  color: var(--color-ink);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
 .channel-guide-prompt-status {
   display: inline-flex;
   align-items: center;
