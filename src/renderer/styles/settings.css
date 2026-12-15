@@ -149,23 +149,6 @@
   min-width: 0;
 }
 
-/* SPEC 028 §2.1 / SPEC 030 §2.4 — the market view keeps one title row: a bare arrow, then
-   the page name. */
-.settings-heading-back {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.settings-heading-back .settings-heading-arrow {
-  width: 26px;
-  height: 26px;
-  min-inline-size: 26px;
-  min-block-size: 26px;
-  margin-inline-start: -6px;
-  border-radius: 6px;
-}
-
 .settings-subtitle {
   margin-top: 4px;
   overflow: hidden;
@@ -441,6 +424,14 @@
   color: var(--color-subtle);
   font-size: 12px;
   line-height: 1.5;
+}
+
+/* SPEC 031 §2.3 — the empty page keeps its one line and points at the 插件 tab. */
+.channels-empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
 }
 
 .channels-alert {
@@ -934,16 +925,8 @@
   to { opacity: 1; transform: none; }
 }
 
-/* SPEC 026 §4 — 插件市场: a quiet right-aligned entry on the channels page, then a
-   catalog list with installed rows first and a bordered confirmation card. */
-.channels-viewbar {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 8px;
-  margin-block: -6px -14px;
-}
-
+/* SPEC 026 §4 — 插件市场: a catalog list with installed rows first and a bordered
+   confirmation card. */
 .channels-manage {
   display: grid;
   gap: 10px;
@@ -978,27 +961,6 @@
 
 .channels-manage-head .channels-manage-actions {
   margin-inline-start: auto;
-}
-
-.channels-manage-title {
-  display: flex;
-  flex: 1 1 12rem;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-
-.channels-manage-title strong {
-  color: var(--color-ink);
-  font-size: 13.5px;
-  font-weight: 600;
-}
-
-.channels-back {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex: none;
 }
 
 .channels-manage-actions {
@@ -1325,10 +1287,6 @@
 }
 
 @media (max-width: 560px) {
-  .channels-viewbar {
-    justify-content: flex-start;
-    margin-block-start: 0;
-  }
   .channels-manage-actions {
     width: 100%;
   }

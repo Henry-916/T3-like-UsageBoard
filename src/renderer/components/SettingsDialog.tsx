@@ -1,4 +1,4 @@
-import { ArrowLeft, History, Info, LoaderCircle, SlidersHorizontal, Tag, Ticket, Users, Wallet, X, Zap } from 'lucide-react'
+import { History, Info, LoaderCircle, Puzzle, SlidersHorizontal, Tag, Ticket, Users, Wallet, X, Zap } from 'lucide-react'
 import { useCallback, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { latestReleaseNote } from '../../shared/releaseNotes'
 import type { AppPreferencesPatch, AppPreferencesSnapshot } from '../../shared/types'
@@ -7,16 +7,18 @@ import type { UpdateControls } from '../hooks/useUpdates'
 import { updateActionLabel, updateStatusLabel, versionLabel } from '../updatePresentation'
 import { AccountsPanel, type AccountsPanelGuard } from './AccountsDialog'
 import { AutomationSettingsPage, useAutomationSettings } from './AutomationSettings'
+import { ChannelPluginsPanel } from './ChannelPluginsPanel'
 import { ExternalChannelsPanel, type ExternalChannelsPanelGuard } from './ExternalChannelsPanel'
 import { PreferencesSettings } from './PreferencesSettings'
 import { PriceOverridesPanel } from './PriceOverridesDialog'
 import { ReleaseNotesDialog } from './ReleaseNotesDialog'
-import { channelsApiAvailable } from '../hooks/useChannelsData'
+import { channelRegistryApiAvailable, channelsApiAvailable } from '../hooks/useChannelsData'
 import '../styles/settings.css'
 
 const sectionTitles = {
   accounts: '账号',
   channels: '外部渠道',
+  plugins: '插件',
   prices: '模型价格',
   preferences: '偏好设置',
   'automation-wakeup': '自动唤醒',
@@ -30,6 +32,7 @@ export type SettingsSection = keyof typeof sectionTitles
 const sectionIcons = {
   accounts: Users,
   channels: Wallet,
+  plugins: Puzzle,
   prices: Tag,
   preferences: SlidersHorizontal,
   'automation-wakeup': Zap,
@@ -39,7 +42,7 @@ const sectionIcons = {
 } as const
 
 const navigation: readonly { label: string; sections: readonly SettingsSection[] }[] = [
-  { label: '通用', sections: ['accounts', 'channels', 'prices', 'preferences'] },
+  { label: '通用', sections: ['accounts', 'channels', 'plugins', 'prices', 'preferences'] },
   { label: '自动化', sections: ['automation-wakeup', 'automation-redeem', 'automation-history'] },
   { label: '系统', sections: ['about'] }
 ]
@@ -115,19 +118,25 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
   const focusBeforeConfirm = useRef<HTMLElement | null>(null)
   const [accountsLocked, setAccountsLocked] = useState(false)
   const [channelsLocked, setChannelsLocked] = useState(false)
+  const [pluginsLocked, setPluginsLocked] = useState(false)
   const [priceStatus, setPriceStatus] = useState<PriceStatus>({ changed: false, saving: false })
   const [pendingLeave, setPendingLeave] = useState<SettingsSection | null | undefined>(undefined)
   const [footerTarget, setFooterTarget] = useState<HTMLDivElement | null>(null)
   const [showNotes, setShowNotes] = useState(false)
-  // SPEC 030 §2.4 — 插件市场 takes over the settings header, so this page needs no second title.
-  const [channelsManage, setChannelsManage] = useState(false)
   // A preload without the channel API never offers a page it cannot fill; an older caller
   // that still asks for 外部渠道 lands on 账号 instead of an inert loading page.
   const channelsAvailable = channelsApiAvailable()
-  const activeSection: SettingsSection = !channelsAvailable && section === 'channels' ? 'accounts' : section
+  // SPEC 031 §2.1 — 插件 reads the signed rule library, so it needs the registry bridge too.
+  const pluginsAvailable = channelsAvailable && channelRegistryApiAvailable()
+  const activeSection: SettingsSection = !channelsAvailable && section === 'channels'
+    ? 'accounts'
+    : !pluginsAvailable && section === 'plugins'
+      ? (channelsAvailable ? 'channels' : 'accounts')
+      : section
   const navGroups = navigation.map((group) => ({
     label: group.label,
-    sections: channelsAvailable ? group.sections : group.sections.filter((item) => item !== 'channels')
+    sections: group.sections.filter((item) =>
+      (item !== 'channels' || channelsAvailable) && (item !== 'plugins' || pluginsAvailable))
   }))
   const automation = useAutomationSettings({
     // Only the pages that list exclusion chips pull the account list; the rest keep
@@ -137,11 +146,12 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
   const note = latestReleaseNote(APP_VERSION)
   const inPrices = activeSection === 'prices'
   const locked = (activeSection === 'accounts' && accountsLocked) || (activeSection === 'channels' && channelsLocked) ||
-    (inPrices && priceStatus.saving)
+    (activeSection === 'plugins' && pluginsLocked) || (inPrices && priceStatus.saving)
   const confirming = inPrices && priceStatus.changed && pendingLeave !== undefined
   // `cancel` may become non-cancelable after repeated close requests. Keep
   // guarded pages opted out of native dismissal until their guard allows it.
   const guarded = activeSection === 'accounts' || activeSection === 'channels' ||
+    (activeSection === 'plugins' && pluginsLocked) ||
     (inPrices && (priceStatus.changed || priceStatus.saving))
 
   useLayoutEffect(() => {
@@ -153,11 +163,6 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
 
   useLayoutEffect(() => {
     if (content.current) content.current.scrollTop = 0
-  }, [activeSection])
-
-  // Switching pages always leaves 插件市场, so its header never outlives the page.
-  useLayoutEffect(() => {
-    setChannelsManage(false)
   }, [activeSection])
 
   useLayoutEffect(() => {
@@ -253,23 +258,13 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
         </aside>
         <div className="settings-detail">
           <header className="settings-header">
-            {activeSection === 'channels' && channelsManage ? (
-              <div className="settings-heading settings-heading-back">
-                <button type="button" className="icon-button settings-heading-arrow" aria-label="返回外部渠道"
-                  title="返回" disabled={channelsLocked} onClick={() => setChannelsManage(false)}>
-                  <ArrowLeft size={15} aria-hidden="true" />
-                </button>
-                <h3>插件市场</h3>
-              </div>
-            ) : (
-              <div className="settings-heading">
-                <h3>{sectionTitles[activeSection]}</h3>
-                {activeSection === 'automation-wakeup' &&
-                  <p className="settings-subtitle">周额度重置后自动发一条短消息，开启新一轮倒计时</p>}
-                {activeSection === 'channels' &&
-                  <p className="settings-subtitle">手动添加的账号凭据仅在本机加密保存。</p>}
-              </div>
-            )}
+            <div className="settings-heading">
+              <h3>{sectionTitles[activeSection]}</h3>
+              {activeSection === 'automation-wakeup' &&
+                <p className="settings-subtitle">周额度重置后自动发一条短消息，开启新一轮倒计时</p>}
+              {activeSection === 'channels' &&
+                <p className="settings-subtitle">手动添加的账号凭据仅在本机加密保存。</p>}
+            </div>
             <button type="button" className="icon-button dialog-close" aria-label="关闭弹窗" title="关闭 (Esc)"
               disabled={locked} onClick={() => void requestLeave(null)}><X size={16} aria-hidden="true" /></button>
           </header>
@@ -278,7 +273,9 @@ export function SettingsDialog({ section, onSectionChange, onClose, onAccountsCh
               <AccountsPanel onChanged={onAccountsChanged} guardRef={accountsGuard} onLockedChange={setAccountsLocked} />
             ) : activeSection === 'channels' ? (
               <ExternalChannelsPanel guardRef={channelsGuard} onLockedChange={setChannelsLocked}
-                managing={channelsManage} onManagingChange={setChannelsManage} />
+                onOpenPlugins={pluginsAvailable ? () => void requestLeave('plugins') : undefined} />
+            ) : activeSection === 'plugins' ? (
+              <ChannelPluginsPanel onLockedChange={setPluginsLocked} />
             ) : activeSection === 'prices' ? (
               <PriceOverridesPanel models={models} unpricedModels={unpricedModels} windowModelTokens={windowModelTokens}
                 seenModelTokens={seenModelTokens} onSaved={reprice} footerTarget={footerTarget} onStatusChange={onPriceStatusChange} />

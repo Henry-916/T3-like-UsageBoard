@@ -1,3 +1,4 @@
+import { Puzzle } from 'lucide-react'
 import { isValidElement, type ReactElement, type ReactNode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ChannelDefinition, ChannelInstanceState, ChannelsReport, QuotaMetric } from '../src/shared/channelTypes'
@@ -8,6 +9,7 @@ import type { LimitsReport } from '../src/shared/limitsTypes'
 import type { UsageProviderKind } from '../src/shared/types'
 import { SettingsDialog } from '../src/renderer/components/SettingsDialog'
 import { ChannelMark } from '../src/renderer/components/ChannelMark'
+import { ChannelPluginsPanel } from '../src/renderer/components/ChannelPluginsPanel'
 import { ExternalChannelsPanel } from '../src/renderer/components/ExternalChannelsPanel'
 import { ChannelDetails, LimitsView } from '../src/renderer/components/LimitsView'
 import { TopBar } from '../src/renderer/components/TopBar'
@@ -70,6 +72,8 @@ vi.mock('react', async (importOriginal) => {
 vi.mock('../src/renderer/hooks/useChannelsData', () => ({
   // A preload with the channel API: the panels and the settings nav both read this.
   channelsApiAvailable: () => hookState.channelsAvailable,
+  // SPEC 031 §2.1 — 插件 needs both bridges; the registry double models the second.
+  channelRegistryApiAvailable: () => hookState.channelsAvailable && hookState.registry !== null,
   useChannelsData: () => ({
     report: hookState.channels,
     available: hookState.channelsAvailable,
@@ -429,6 +433,12 @@ function renderLimits(channels: ChannelsReport | null, hiddenChannels: readonly 
 function renderPanel() {
   beginRender()
   return elements(ExternalChannelsPanel({}))
+}
+
+/** SPEC 031 §2.2 — the 插件 page stands alone; calling it again re-renders its kept state. */
+function renderPlugins() {
+  beginRender()
+  return elements(ChannelPluginsPanel({}))
 }
 
 function limitProps(view: 'cost' | 'limits', overrides: Partial<Parameters<typeof TopBar>[0]> = {}): Parameters<typeof TopBar>[0] {
@@ -942,12 +952,12 @@ describe('settings external channels page', () => {
     hookState.channels = report()
   })
 
-  it('places 外部渠道 directly after 账号 in the 通用 group', () => {
+  it('places 外部渠道 and 插件 directly after 账号 in the 通用 group', () => {
     const { render } = mountSettings('channels')
     const nodes = render()
     const nav = nodes.filter((node) => hasClass(node, 'settings-nav-item'))
     const labels = nav.map((node) => textOf(node.props.children).trim())
-    expect(labels.slice(0, 4)).toEqual(['账号', '外部渠道', '模型价格', '偏好设置'])
+    expect(labels.slice(0, 5)).toEqual(['账号', '外部渠道', '插件', '模型价格', '偏好设置'])
     expect(labels[labels.indexOf('外部渠道') - 1]).toBe('账号')
     const groups = nodes.filter((node) => hasClass(node, 'settings-nav-label'))
     expect(groups.map((node) => textOf(node.props.children))).toEqual(['通用', '自动化', '系统'])
@@ -957,35 +967,84 @@ describe('settings external channels page', () => {
       .toBe('手动添加的账号凭据仅在本机加密保存。')
   })
 
-  it('hands 插件市场 to the settings header: a bare back arrow, one title, no subtitle', () => {
+  it('gives 插件 its own header with no subtitle, no back arrow and the market tab first', () => {
     hookState.channels = manageReport()
-    const { render } = mountSettings('channels')
-    const list = render()
-    expect(byClass(list, 'settings-subtitle').map((node) => textOf(node.props.children)).join(''))
-      .toBe('手动添加的账号凭据仅在本机加密保存。')
-
-    buttonByLabel(list, '插件市场')!.props.onClick()
-    const managing = render()
-    const heading = byClass(managing, 'settings-heading-back')
-    expect(heading).toHaveLength(1)
-    expect(textOf(heading[0].props.children)).toBe('插件市场')
-    expect(byClass(managing, 'settings-subtitle')).toHaveLength(0)
-    // The page itself no longer repeats the title, and its tools sit on one row.
-    const head = byClass(managing, 'channels-manage-head')
-    expect(head).toHaveLength(1)
-    expect(textOf(head[0].props.children)).not.toContain('返回')
-    expect(byClass(managing, 'channels-manage-title')).toHaveLength(0)
-    expect(textOf(byClass(managing, 'channels-manage-status')[0].props.children)).toContain('上次检查')
-    // SPEC 030 §2.4 — the head row starts with the two tabs, the market one selected by default.
-    const tabs = byClass(managing, 'channel-tab')
+    const { render } = mountSettings('plugins')
+    const nodes = render()
+    expect(buttonByLabel(nodes, '插件')!.props['aria-current']).toBe('page')
+    // The Puzzle icon from the app's own icon set sits on the nav item.
+    const navItem = buttonByLabel(nodes, '插件')!
+    expect(directChildren(navItem.props.children)[0].type).toBe(Puzzle)
+    expect(textOf(nodes.find((node) => node.type === 'h3')!.props.children)).toBe('插件')
+    expect(byClass(nodes, 'settings-subtitle')).toHaveLength(0)
+    expect(byClass(nodes, 'settings-heading-back')).toHaveLength(0)
+    expect(byClass(nodes, 'channels-manage-title')).toHaveLength(0)
+    expect(textOf(nodes)).not.toContain('返回')
+    expect(nodes.some((node) => node.type === ChannelPluginsPanel)).toBe(true)
+    const tabs = byClass(nodes, 'channel-tab')
     expect(tabs.map((node) => textOf(node.props.children).trim())).toEqual(['插件市场', '已安装 (2)'])
     expect(tabs.map((node) => node.props['aria-selected'])).toEqual([true, false])
+  })
 
-    buttonByLabel(managing, '返回外部渠道')!.props.onClick()
-    const back = render()
-    expect(textOf(back.find((node) => node.type === 'h3')!.props.children)).toBe('外部渠道')
-    expect(byClass(back, 'channels-manage-head')).toHaveLength(0)
-    expect(byClass(back, 'settings-subtitle')).toHaveLength(1)
+  it('keeps the dialog open and the pages put while an install is running', () => {
+    hookState.channels = manageReport()
+    const { render, onSectionChange, onClose } = mountSettings('plugins')
+    const panel = render().find((node) => node.type === ChannelPluginsPanel)!
+    panel.props.onLockedChange(true)
+    const locked = render()
+    expect(buttonByLabel(locked, '模型价格')!.props.disabled).toBe(true)
+    expect(buttonByLabel(locked, '关闭弹窗')!.props.disabled).toBe(true)
+    buttonByLabel(locked, '模型价格')!.props.onClick()
+    buttonByLabel(locked, '关闭弹窗')!.props.onClick()
+    // Esc is refused on the same terms: the page stays put while the install runs.
+    const dialog = locked.find((node) => node.type === 'dialog')!
+    expect(dialog.props.closedby).toBe('none')
+    const preventDefault = vi.fn()
+    dialog.props.onKeyDown({
+      key: 'Escape', currentTarget: dialog, target: { closest: () => dialog },
+      defaultPrevented: false, repeat: false, preventDefault
+    })
+    expect(preventDefault).toHaveBeenCalledOnce()
+    expect(onSectionChange).not.toHaveBeenCalled()
+    expect(onClose).not.toHaveBeenCalled()
+
+    render().find((node) => node.type === ChannelPluginsPanel)!.props.onLockedChange(false)
+    const free = render()
+    expect(buttonByLabel(free, '模型价格')!.props.disabled).toBe(false)
+    buttonByLabel(free, '模型价格')!.props.onClick()
+    expect(onSectionChange).toHaveBeenCalledExactlyOnceWith('prices')
+  })
+
+  it('hides 插件 and falls back to 外部渠道 — or 账号 — without the registry bridge', () => {
+    hookState.registry = null
+    const hidden = mountSettings('channels', shallowElements).render()
+    const labels = hidden.filter((node) => hasClass(node, 'settings-nav-item'))
+      .map((node) => textOf(node.props.children).trim())
+    expect(labels).toEqual(['账号', '外部渠道', '模型价格', '偏好设置', '自动唤醒', '自动重置', '执行记录', '关于与更新'])
+    const fallback = mountSettings('plugins', shallowElements).render()
+    expect(textOf(fallback.find((node) => node.type === 'h3')!.props.children)).toBe('外部渠道')
+    expect(fallback.some((node) => node.type === ChannelPluginsPanel)).toBe(false)
+
+    hookState.channelsAvailable = false
+    const accounts = mountSettings('plugins', shallowElements).render()
+    expect(textOf(accounts.find((node) => node.type === 'h3')!.props.children)).toBe('账号')
+    expect(accounts.some((node) => node.type === ChannelPluginsPanel)).toBe(false)
+  })
+
+  it('offers 前往插件安装 on an empty channels page and never a 插件市场 button', () => {
+    hookState.channels = report({ installedChannelIds: [], states: [] })
+    const { render, onSectionChange } = mountSettings('channels')
+    const nodes = render()
+    expect(buttonByLabel(nodes, '插件市场')).toBeUndefined()
+    expect(textOf(nodes)).not.toContain('插件市场')
+    const empty = byClass(nodes, 'channels-empty-state')
+    expect(empty).toHaveLength(1)
+    expect(textOf(empty[0].props.children)).toContain('尚未安装可用的外部渠道。')
+    buttonByLabel(nodes, '前往插件安装')!.props.onClick()
+    expect(onSectionChange).toHaveBeenCalledExactlyOnceWith('plugins')
+
+    hookState.channels = report()
+    expect(byClass(render(), 'channels-empty-state')).toHaveLength(0)
   })
 
   it('leaves out the page and falls back to 账号 when the preload has no channel API', () => {
@@ -1243,15 +1302,14 @@ describe('local ledger and registry copy (SPEC 026)', () => {
   })
 })
 
-describe('插件市场 view (SPEC 026 §4 / SPEC 030 §2.4)', () => {
+describe('插件 page: market and installed records (SPEC 026 §4 / SPEC 030 §2.4 / SPEC 031 §2.2)', () => {
   beforeEach(() => {
     hookState.channels = manageReport()
   })
 
+  /** SPEC 031 §2.2 — the market is its own page now, so it is rendered on its own. */
   function openManage() {
-    const open = buttonByLabel(renderPanel(), '插件市场')!
-    open.props.onClick()
-    return renderPanel()
+    return renderPlugins()
   }
 
   const rowNames = (nodes: readonly ReactElement<any>[]) => byClass(nodes, 'channel-catalog-row')
@@ -1265,6 +1323,9 @@ describe('插件市场 view (SPEC 026 §4 / SPEC 030 §2.4)', () => {
     const tabs = byClass(nodes, 'channel-tab')
     expect(tabs.map((node) => textOf(node.props.children).trim())).toEqual(['插件市场', '已安装 (2)'])
     expect(tabs.map((node) => node.props['aria-selected'])).toEqual([true, false])
+    // The page repeats neither the title nor a back arrow: the settings header owns both.
+    expect(byClass(nodes, 'channels-manage-title')).toHaveLength(0)
+    expect(textOf(nodes)).not.toContain('返回')
 
     const rows = byClass(nodes, 'channel-catalog-row')
     expect(rowNames(nodes)).toEqual(['DeepSeek', '阿里云代金券', '示例钱包', '不兼容渠道'])
@@ -1291,7 +1352,7 @@ describe('插件市场 view (SPEC 026 §4 / SPEC 030 §2.4)', () => {
 
   it('switches to 已安装 with the local records, the source pill and 卸载', () => {
     byClass(openManage(), 'channel-tab')[1].props.onClick()
-    const nodes = renderPanel()
+    const nodes = renderPlugins()
     expect(byClass(nodes, 'channel-tab').map((node) => node.props['aria-selected'])).toEqual([false, true])
 
     const rows = byClass(nodes, 'channel-catalog-row')
@@ -1306,7 +1367,7 @@ describe('插件市场 view (SPEC 026 §4 / SPEC 030 §2.4)', () => {
     expect(textOf(rows[0].props.children)).toContain('读取官方余额接口里的充值余额与赠金。')
 
     byClass(nodes, 'channel-tab')[0].props.onClick()
-    expect(rowNames(renderPanel())).toEqual(['DeepSeek', '阿里云代金券', '示例钱包', '不兼容渠道'])
+    expect(rowNames(renderPlugins())).toEqual(['DeepSeek', '阿里云代金券', '示例钱包', '不兼容渠道'])
   })
 
   it('gives every source the one quiet pill and warns that a local rule never self-updates', () => {
@@ -1320,7 +1381,7 @@ describe('插件市场 view (SPEC 026 §4 / SPEC 030 §2.4)', () => {
       ]
     })
     byClass(openManage(), 'channel-tab')[1].props.onClick()
-    const sources = byClass(renderPanel(), 'channel-catalog-source')
+    const sources = byClass(renderPlugins(), 'channel-catalog-source')
     expect(sources.map((node) => textOf(node.props.children))).toEqual(['内置', '内置', '本地'])
     const local = sources.filter((node) => node.props['data-source'] === 'local')
     expect(local).toHaveLength(1)
@@ -1335,19 +1396,19 @@ describe('插件市场 view (SPEC 026 §4 / SPEC 030 §2.4)', () => {
     expect(searchInput(nodes).props.placeholder).toBe('搜索插件名称或简介...')
 
     searchInput(nodes).props.onChange({ currentTarget: { value: '示例钱包' } })
-    expect(rowNames(renderPanel())).toEqual(['示例钱包'])
+    expect(rowNames(renderPlugins())).toEqual(['示例钱包'])
 
-    searchInput(renderPanel()).props.onChange({ currentTarget: { value: 'BROKEN' } })
-    expect(rowNames(renderPanel())).toEqual(['不兼容渠道'])
+    searchInput(renderPlugins()).props.onChange({ currentTarget: { value: 'BROKEN' } })
+    expect(rowNames(renderPlugins())).toEqual(['不兼容渠道'])
 
-    searchInput(renderPanel()).props.onChange({ currentTarget: { value: '代金券余额' } })
-    expect(rowNames(renderPanel())).toEqual(['阿里云代金券'])
+    searchInput(renderPlugins()).props.onChange({ currentTarget: { value: '代金券余额' } })
+    expect(rowNames(renderPlugins())).toEqual(['阿里云代金券'])
 
-    searchInput(renderPanel()).props.onChange({ currentTarget: { value: '  ' } })
-    expect(rowNames(renderPanel())).toEqual(['DeepSeek', '阿里云代金券', '示例钱包', '不兼容渠道'])
+    searchInput(renderPlugins()).props.onChange({ currentTarget: { value: '  ' } })
+    expect(rowNames(renderPlugins())).toEqual(['DeepSeek', '阿里云代金券', '示例钱包', '不兼容渠道'])
 
-    searchInput(renderPanel()).props.onChange({ currentTarget: { value: 'zzz' } })
-    const empty = renderPanel()
+    searchInput(renderPlugins()).props.onChange({ currentTarget: { value: 'zzz' } })
+    const empty = renderPlugins()
     expect(rowNames(empty)).toEqual([])
     expect(textOf(empty)).toContain('没有匹配的插件')
   })
@@ -1355,8 +1416,8 @@ describe('插件市场 view (SPEC 026 §4 / SPEC 030 §2.4)', () => {
   it('never hides an installed row from the search, and keeps the filter across tabs', () => {
     const nodes = openManage()
     searchInput(nodes).props.onChange({ currentTarget: { value: 'deepseek' } })
-    byClass(renderPanel(), 'channel-tab')[1].props.onClick()
-    const installed = renderPanel()
+    byClass(renderPlugins(), 'channel-tab')[1].props.onClick()
+    const installed = renderPlugins()
     expect(rowNames(installed)).toEqual(['DeepSeek'])
     expect(searchInput(installed).props.value).toBe('deepseek')
   })
@@ -1379,7 +1440,7 @@ describe('插件市场 view (SPEC 026 §4 / SPEC 030 §2.4)', () => {
       .find((node) => node.type === 'button' && textOf(node.props.children).trim() === '安装')!
     install.props.onClick()
 
-    const dialog = dialogOf(renderPanel())
+    const dialog = dialogOf(renderPlugins())
     const text = textOf(dialog.props.children)
     expect(text).toContain('权限')
     expect(text).toContain('仅读取本机 OpenCode 用量')
@@ -1404,21 +1465,20 @@ describe('插件市场 view (SPEC 026 §4 / SPEC 030 §2.4)', () => {
         status: 'ok', updatedCount: 2, lastError: null, failureCount: 0
       }
     }))
-    buttonByLabel(renderPanel(), '检查更新')!.props.onClick()
+    buttonByLabel(renderPlugins(), '检查更新')!.props.onClick()
     await flush()
     expect(hookState.registry.checkUpdates).toHaveBeenCalledTimes(1)
-    expect(textOf(renderPanel())).toContain('已更新 2 个渠道')
+    expect(textOf(renderPlugins())).toContain('已更新 2 个渠道')
 
     hookState.registry.checkUpdates.mockResolvedValueOnce(null)
-    buttonByLabel(renderPanel(), '检查更新')!.props.onClick()
+    buttonByLabel(renderPlugins(), '检查更新')!.props.onClick()
     await flush()
-    expect(textOf(renderPanel())).toContain('暂时无法检查更新，仍可使用已安装的渠道')
+    expect(textOf(renderPlugins())).toContain('暂时无法检查更新，仍可使用已安装的渠道')
   })
 
   it('shows the exact request and credential in the install dialog and re-asks on registry_entry_changed', async () => {
-    buttonByLabel(renderPanel(), '插件市场')!.props.onClick()
-    buttonByLabel(renderPanel(), '安装')!.props.onClick()
-    const dialog = renderPanel().find((node) => node.props?.role === 'dialog')!
+    buttonByLabel(renderPlugins(), '安装')!.props.onClick()
+    const dialog = renderPlugins().find((node) => node.props?.role === 'dialog')!
     const dialogText = textOf(dialog.props.children)
     expect(dialogText).toContain('示例钱包')
     expect(dialogText).toContain('v1.2.0')
@@ -1441,7 +1501,7 @@ describe('插件市场 view (SPEC 026 §4 / SPEC 030 §2.4)', () => {
       hookState.channels = moved
       return moved
     })
-    buttonByLabel(renderPanel(), '确认安装')!.props.onClick()
+    buttonByLabel(renderPlugins(), '确认安装')!.props.onClick()
     await flush()
     expect(hookState.registry.install).toHaveBeenCalledWith({
       channelId: 'wallet-demo',
@@ -1449,7 +1509,7 @@ describe('插件市场 view (SPEC 026 §4 / SPEC 030 §2.4)', () => {
       expectedGrantFingerprint: 'f'.repeat(64)
     })
     expect(hookState.registry.reload).toHaveBeenCalledTimes(1)
-    const refreshed = renderPanel()
+    const refreshed = renderPlugins()
     expect(textOf(refreshed)).toContain('渠道版本或权限已更新，请重新确认')
     expect(textOf(refreshed.find((node) => node.props?.role === 'dialog')!.props.children)).toContain('v1.3.0')
   })
@@ -1459,9 +1519,8 @@ describe('插件市场 view (SPEC 026 §4 / SPEC 030 §2.4)', () => {
   }
 
   it('submits the version and permission it showed even when the catalog updates behind the dialog', async () => {
-    buttonByLabel(renderPanel(), '插件市场')!.props.onClick()
-    buttonByLabel(renderPanel(), '安装')!.props.onClick()
-    expect(textOf(dialogOf(renderPanel()).props.children)).toContain('v1.2.0')
+    buttonByLabel(renderPlugins(), '安装')!.props.onClick()
+    expect(textOf(dialogOf(renderPlugins()).props.children)).toContain('v1.2.0')
 
     // A background check accepts a newer directory while the dialog is open.
     hookState.channels = manageReport({
@@ -1475,7 +1534,7 @@ describe('插件市场 view (SPEC 026 §4 / SPEC 030 §2.4)', () => {
           }
         : entry)
     })
-    const afterUpdate = renderPanel()
+    const afterUpdate = renderPlugins()
     const dialogText = textOf(dialogOf(afterUpdate).props.children)
     expect(dialogText).toContain('v1.2.0')
     expect(dialogText).toContain('https://wallet.example.com/balance')
@@ -1489,12 +1548,11 @@ describe('插件市场 view (SPEC 026 §4 / SPEC 030 §2.4)', () => {
       expectedSha256: 'c'.repeat(64),
       expectedGrantFingerprint: 'f'.repeat(64)
     })
-    expect(renderPanel().some((node) => node.props?.role === 'dialog')).toBe(false)
+    expect(renderPlugins().some((node) => node.props?.role === 'dialog')).toBe(false)
   })
 
   it('re-locks the refreshed row after registry_entry_changed and waits for a second click', async () => {
-    buttonByLabel(renderPanel(), '插件市场')!.props.onClick()
-    buttonByLabel(renderPanel(), '安装')!.props.onClick()
+    buttonByLabel(renderPlugins(), '安装')!.props.onClick()
 
     const moved = manageReport({
       catalog: manageReport().catalog.map((entry) => entry.id === 'wallet-demo'
@@ -1506,11 +1564,11 @@ describe('插件市场 view (SPEC 026 §4 / SPEC 030 §2.4)', () => {
       hookState.channels = moved
       return moved
     })
-    buttonByLabel(renderPanel(), '确认安装')!.props.onClick()
+    buttonByLabel(renderPlugins(), '确认安装')!.props.onClick()
     await flush()
     // The first click submitted only what it showed; nothing is installed silently.
     expect(hookState.registry.install).toHaveBeenCalledTimes(1)
-    const refreshed = renderPanel()
+    const refreshed = renderPlugins()
     expect(textOf(refreshed)).toContain('渠道版本或权限已更新，请重新确认')
     expect(textOf(dialogOf(refreshed).props.children)).toContain('v1.3.0')
 
@@ -1525,8 +1583,7 @@ describe('插件市场 view (SPEC 026 §4 / SPEC 030 §2.4)', () => {
   })
 
   it('never installs the old snapshot when the entry disappeared after registry_entry_changed', async () => {
-    buttonByLabel(renderPanel(), '插件市场')!.props.onClick()
-    buttonByLabel(renderPanel(), '安装')!.props.onClick()
+    buttonByLabel(renderPlugins(), '安装')!.props.onClick()
 
     const withoutEntry = manageReport({
       catalog: manageReport().catalog.filter((entry) => entry.id !== 'wallet-demo')
@@ -1536,29 +1593,37 @@ describe('插件市场 view (SPEC 026 §4 / SPEC 030 §2.4)', () => {
       hookState.channels = withoutEntry
       return withoutEntry
     })
-    buttonByLabel(renderPanel(), '确认安装')!.props.onClick()
+    buttonByLabel(renderPlugins(), '确认安装')!.props.onClick()
     await flush()
     expect(hookState.registry.install).toHaveBeenCalledTimes(1)
-    const nodes = renderPanel()
+    const nodes = renderPlugins()
     expect(nodes.some((node) => node.props?.role === 'dialog')).toBe(false)
     expect(textOf(nodes)).toContain('该渠道已不在插件市场中，无法安装。')
     expect(buttonByLabel(nodes, '确认安装')).toBeUndefined()
   })
 
   it('keeps both uninstall guards actionable', async () => {
-    buttonByLabel(renderPanel(), '插件市场')!.props.onClick()
     // 卸载 lives on the 已安装 tab, next to the record it removes.
-    byClass(renderPanel(), 'channel-tab')[1].props.onClick()
+    byClass(renderPlugins(), 'channel-tab')[1].props.onClick()
     hookState.registry.uninstall.mockRejectedValueOnce(new Error('channels: has_manual_instances'))
-    buttonByLabel(renderPanel(), '卸载')!.props.onClick()
+    buttonByLabel(renderPlugins(), '卸载')!.props.onClick()
     await flush()
     expect(hookState.registry.uninstall).toHaveBeenCalledWith({ channelId: 'deepseek' })
-    expect(textOf(renderPanel())).toContain('请先删除该渠道下的账号。')
+    expect(textOf(renderPlugins())).toContain('请先删除该渠道下的账号。')
 
     hookState.registry.uninstall.mockRejectedValueOnce(new Error('channels: has_env_instance'))
-    buttonByLabel(renderPanel(), '卸载')!.props.onClick()
+    buttonByLabel(renderPlugins(), '卸载')!.props.onClick()
     await flush()
-    expect(textOf(renderPanel())).toContain('检测到环境变量账号，请先移除对应环境变量并重启应用。')
+    expect(textOf(renderPlugins())).toContain('检测到环境变量账号，请先移除对应环境变量并重启应用。')
+  })
+
+  it('says 正在读取插件 while the first report is still loading', () => {
+    hookState.channels = null
+    const nodes = renderPlugins()
+    const loading = byClass(nodes, 'channels-loading')
+    expect(loading).toHaveLength(1)
+    expect(textOf(loading[0].props.children)).toBe('正在读取插件…')
+    expect(loading[0].props.role).toBe('status')
   })
 })
 
@@ -1664,26 +1729,6 @@ describe('local estimate form and presentation (SPEC 026 §4 / SPEC 029 §2.4)',
     expect(byClass(adding, 'channel-guide-url').map((node) => textOf(node.props.children)))
       .toEqual(['https://example.com/guide'])
     expect(openExternalUrl).not.toHaveBeenCalled()
-  })
-
-  it('blocks opening channel management while the account form has unsaved edits', () => {
-    hookState.channels = report({ states: [walletState()] })
-    const initial = renderPanel()
-    byClass(initial, 'channels-add')[0].props.onClick({ currentTarget: { focus: () => {} } })
-    const adding = renderPanel()
-    const displayName = adding.find((node) => node.type === 'input' && String(node.props.id).endsWith('-display-name'))!
-    displayName.props.onChange({ currentTarget: { value: '未保存草稿' } })
-    const dirtyPanel = renderPanel()
-
-    byClass(dirtyPanel, 'channels-manage')[0].props.onClick()
-    const blocked = renderPanel()
-    expect(byClass(blocked, 'channels-manage-head')).toHaveLength(0)
-    expect(textOf(blocked)).toContain('有尚未保存的更改，请先保存或取消。')
-
-    byClass(blocked, 'channel-form-actions')[0].props.children[0].props.onClick()
-    const clean = renderPanel()
-    byClass(clean, 'channels-manage')[0].props.onClick()
-    expect(byClass(renderPanel(), 'channels-manage-head')).toHaveLength(1)
   })
 })
 
