@@ -42,8 +42,8 @@ export function ChannelPluginsPanel({ onLockedChange }: {
   const [installing, setInstalling] = useState(false)
   const [uninstallingId, setUninstallingId] = useState<string | null>(null)
   const [actionError, setActionError] = useState('')
-  // Two tabs and one live filter over name/id/description.
-  const [marketTab, setMarketTab] = useState<ChannelMarketTab>('market')
+  // Two tabs (已安装 first by default) and one live filter over name/id/description/author/category.
+  const [marketTab, setMarketTab] = useState<ChannelMarketTab>('installed')
   const [search, setSearch] = useState('')
   const formId = useId()
 
@@ -148,12 +148,12 @@ export function ChannelPluginsPanel({ onLockedChange }: {
       <div className="channels-manage">
         <div className="channels-manage-head">
           <div className="channel-tabs segmented" role="tablist" aria-label="插件视图">
-            <button type="button" id={tabId('market')} role="tab" className="channel-tab"
-              aria-selected={marketTab === 'market'} aria-controls={panelId}
-              onClick={() => setMarketTab('market')}>插件市场</button>
             <button type="button" id={tabId('installed')} role="tab" className="channel-tab"
               aria-selected={marketTab === 'installed'} aria-controls={panelId}
               onClick={() => setMarketTab('installed')}>已安装 ({installedRows.length})</button>
+            <button type="button" id={tabId('market')} role="tab" className="channel-tab"
+              aria-selected={marketTab === 'market'} aria-controls={panelId}
+              onClick={() => setMarketTab('market')}>插件市场</button>
           </div>
           <div className="channels-manage-actions">
             <span className="channels-manage-status">{channelCheckText(report.registry?.lastCheckedAt)}</span>

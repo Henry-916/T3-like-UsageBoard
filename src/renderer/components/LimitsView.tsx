@@ -688,7 +688,7 @@ function ChannelAccountPill({ state, definition, interaction }: {
       onKeyDown={(event) => interaction.keyDown(event, key)}>
       {name}
       {warning}
-      <span className="sr-only">，外部渠道读取异常</span>
+      <span className="sr-only">，其他账号读取异常</span>
     </button>
   )
 }

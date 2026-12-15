@@ -957,22 +957,22 @@ describe('settings external channels page', () => {
     hookState.channels = report()
   })
 
-  it('places 外部渠道 and 插件 directly after 账号 in the 通用 group', () => {
+  it('places 其他账号 and 插件 directly after 账号 in the 通用 group', () => {
     const { render } = mountSettings('channels')
     const nodes = render()
     const nav = nodes.filter((node) => hasClass(node, 'settings-nav-item'))
     const labels = nav.map((node) => textOf(node.props.children).trim())
-    expect(labels.slice(0, 5)).toEqual(['账号', '外部渠道', '插件', '模型价格', '偏好设置'])
-    expect(labels[labels.indexOf('外部渠道') - 1]).toBe('账号')
+    expect(labels.slice(0, 5)).toEqual(['账号', '其他账号', '插件', '模型价格', '偏好设置'])
+    expect(labels[labels.indexOf('其他账号') - 1]).toBe('账号')
     const groups = nodes.filter((node) => hasClass(node, 'settings-nav-label'))
     expect(groups.map((node) => textOf(node.props.children))).toEqual(['通用', '自动化', '系统'])
-    expect(buttonByLabel(nodes, '外部渠道')!.props['aria-current']).toBe('page')
+    expect(buttonByLabel(nodes, '其他账号')!.props['aria-current']).toBe('page')
     expect(nodes.some((node) => node.type === ExternalChannelsPanel)).toBe(true)
     expect(byClass(nodes, 'settings-subtitle').map((node) => textOf(node.props.children)).join(''))
       .toBe('手动添加的账号凭据仅在本机加密保存。')
   })
 
-  it('gives 插件 its own header with no subtitle, no back arrow and the market tab first', () => {
+  it('gives 插件 its own header with no subtitle, no back arrow and the installed tab first', () => {
     hookState.channels = manageReport()
     const { render } = mountSettings('plugins')
     const nodes = render()
@@ -987,7 +987,7 @@ describe('settings external channels page', () => {
     expect(textOf(nodes)).not.toContain('返回')
     expect(nodes.some((node) => node.type === ChannelPluginsPanel)).toBe(true)
     const tabs = byClass(nodes, 'channel-tab')
-    expect(tabs.map((node) => textOf(node.props.children).trim())).toEqual(['插件市场', '已安装 (2)'])
+    expect(tabs.map((node) => textOf(node.props.children).trim())).toEqual(['已安装 (2)', '插件市场'])
     expect(tabs.map((node) => node.props['aria-selected'])).toEqual([true, false])
   })
 
@@ -1020,14 +1020,14 @@ describe('settings external channels page', () => {
     expect(onSectionChange).toHaveBeenCalledExactlyOnceWith('prices')
   })
 
-  it('hides 插件 and falls back to 外部渠道 — or 账号 — without the registry bridge', () => {
+  it('hides 插件 and falls back to 其他账号 — or 账号 — without the registry bridge', () => {
     hookState.registry = null
     const hidden = mountSettings('channels', shallowElements).render()
     const labels = hidden.filter((node) => hasClass(node, 'settings-nav-item'))
       .map((node) => textOf(node.props.children).trim())
-    expect(labels).toEqual(['账号', '外部渠道', '模型价格', '偏好设置', '自动唤醒', '自动重置', '执行记录', '关于与更新'])
+    expect(labels).toEqual(['账号', '其他账号', '模型价格', '偏好设置', '自动唤醒', '自动重置', '执行记录', '关于与更新'])
     const fallback = mountSettings('plugins', shallowElements).render()
-    expect(textOf(fallback.find((node) => node.type === 'h3')!.props.children)).toBe('外部渠道')
+    expect(textOf(fallback.find((node) => node.type === 'h3')!.props.children)).toBe('其他账号')
     expect(fallback.some((node) => node.type === ChannelPluginsPanel)).toBe(false)
 
     hookState.channelsAvailable = false
@@ -1044,7 +1044,7 @@ describe('settings external channels page', () => {
     expect(textOf(nodes)).not.toContain('插件市场')
     const empty = byClass(nodes, 'channels-empty-state')
     expect(empty).toHaveLength(1)
-    expect(textOf(empty[0].props.children)).toContain('尚未安装可用的外部渠道。')
+    expect(textOf(empty[0].props.children)).toContain('尚未安装可用的其他账号插件。')
     buttonByLabel(nodes, '前往插件安装')!.props.onClick()
     expect(onSectionChange).toHaveBeenCalledExactlyOnceWith('plugins')
 
@@ -1332,8 +1332,9 @@ describe('插件 page: market and installed records (SPEC 026 §4 / SPEC 030 §2
     hookState.channels = manageReport()
   })
 
-  /** SPEC 031 §2.2 — the market is its own page now, so it is rendered on its own. */
-  function openManage() {
+  /** Open the 插件市场 tab (second segmented tab; default is 已安装). */
+  function openMarket() {
+    byClass(renderPlugins(), 'channel-tab')[1].props.onClick()
     return renderPlugins()
   }
 
@@ -1343,14 +1344,18 @@ describe('插件 page: market and installed records (SPEC 026 §4 / SPEC 030 §2
   const searchInput = (nodes: readonly ReactElement<any>[]) =>
     nodes.find((node) => node.type === 'input' && hasClass(node, 'channels-search-input'))!
 
-  it('opens on 插件市场 with every catalog entry, its shipped icon and its introduction', () => {
-    const nodes = openManage()
-    const tabs = byClass(nodes, 'channel-tab')
-    expect(tabs.map((node) => textOf(node.props.children).trim())).toEqual(['插件市场', '已安装 (2)'])
-    expect(tabs.map((node) => node.props['aria-selected'])).toEqual([true, false])
+  it('opens on 已安装 by default and switches to 插件市场 with every catalog entry, icon and intro', () => {
+    const initial = renderPlugins()
+    const initialTabs = byClass(initial, 'channel-tab')
+    expect(initialTabs.map((node) => textOf(node.props.children).trim())).toEqual(['已安装 (2)', '插件市场'])
+    expect(initialTabs.map((node) => node.props['aria-selected'])).toEqual([true, false])
     // The page repeats neither the title nor a back arrow: the settings header owns both.
-    expect(byClass(nodes, 'channels-manage-title')).toHaveLength(0)
-    expect(textOf(nodes)).not.toContain('返回')
+    expect(byClass(initial, 'channels-manage-title')).toHaveLength(0)
+    expect(textOf(initial)).not.toContain('返回')
+
+    const nodes = openMarket()
+    const tabs = byClass(nodes, 'channel-tab')
+    expect(tabs.map((node) => node.props['aria-selected'])).toEqual([false, true])
 
     const rows = byClass(nodes, 'channel-catalog-row')
     expect(rowNames(nodes)).toEqual(['DeepSeek', '阿里云代金券', '示例钱包', '不兼容渠道'])
@@ -1375,15 +1380,21 @@ describe('插件 page: market and installed records (SPEC 026 §4 / SPEC 030 §2
     expect(textOf(nodes)).not.toContain('可用')
   })
 
-  it('shows the signed 外部渠道 type next to the name and the author after the version', () => {
-    const nodes = openManage()
+  it('shows the signed 其他账号 type next to the name and the author after the version', () => {
+    const installed = renderPlugins()
+    expect(byClass(installed, 'channel-catalog-category').map((node) => textOf(node.props.children)))
+      .toEqual(['其他账号', '其他账号'])
+    expect(byClass(installed, 'channel-catalog-author').map((node) => textOf(node.props.children)))
+      .toEqual(['Henry-916', 'Henry-916'])
+
+    const nodes = openMarket()
     // SPEC 032 §2.3 — the title line holds the name and, when the entry declares one, the type.
     const titles = byClass(nodes, 'channel-catalog-title')
     expect(titles).toHaveLength(4)
     expect(elements(titles[0].props.children).map((node) => textOf(node.props.children)))
-      .toEqual(['DeepSeek', '外部渠道'])
+      .toEqual(['DeepSeek', '其他账号'])
     expect(byClass(nodes, 'channel-catalog-category').map((node) => textOf(node.props.children)))
-      .toEqual(['外部渠道', '外部渠道', '外部渠道'])
+      .toEqual(['其他账号', '其他账号', '其他账号'])
     // An entry without a type renders the name alone: no empty pill, no guessed label.
     expect(elements(titles[3].props.children).map((node) => textOf(node.props.children)))
       .toEqual(['不兼容渠道'])
@@ -1394,28 +1405,21 @@ describe('插件 page: market and installed records (SPEC 026 §4 / SPEC 030 §2
     expect(elements(meta[0].props.children).map((node) => textOf(node.props.children)))
       .toEqual(['v1.0.0', 'Henry-916'])
     expect(textOf(nodes)).not.toContain('作者：')
-
-    byClass(renderPlugins(), 'channel-tab')[1].props.onClick()
-    const installed = renderPlugins()
-    expect(byClass(installed, 'channel-catalog-category').map((node) => textOf(node.props.children)))
-      .toEqual(['外部渠道', '外部渠道'])
-    expect(byClass(installed, 'channel-catalog-author').map((node) => textOf(node.props.children)))
-      .toEqual(['Henry-916', 'Henry-916'])
   })
 
   it('searches by author and by plugin type as well as by name or introduction', () => {
-    const nodes = openManage()
+    const nodes = openMarket()
     searchInput(nodes).props.onChange({ currentTarget: { value: 'henry-916' } })
     expect(rowNames(renderPlugins())).toEqual(['DeepSeek', '阿里云代金券'])
 
-    searchInput(renderPlugins()).props.onChange({ currentTarget: { value: '外部渠道' } })
+    searchInput(renderPlugins()).props.onChange({ currentTarget: { value: '其他账号' } })
     expect(rowNames(renderPlugins())).toEqual(['DeepSeek', '阿里云代金券', '示例钱包'])
 
     searchInput(renderPlugins()).props.onChange({ currentTarget: { value: 'wallet-team' } })
     expect(rowNames(renderPlugins())).toEqual(['示例钱包'])
 
     // The filter still reaches the installed tab through the same author field.
-    byClass(renderPlugins(), 'channel-tab')[1].props.onClick()
+    byClass(renderPlugins(), 'channel-tab')[0].props.onClick()
     searchInput(renderPlugins()).props.onChange({ currentTarget: { value: 'henry-916' } })
     expect(rowNames(renderPlugins())).toEqual(['DeepSeek', '阿里云代金券'])
     searchInput(renderPlugins()).props.onChange({ currentTarget: { value: 'wallet-team' } })
@@ -1454,10 +1458,10 @@ describe('插件 page: market and installed records (SPEC 026 §4 / SPEC 030 §2
         }
       }]
     })
-    buttonByLabel(renderPlugins(), '安装')!.props.onClick()
+    buttonByLabel(openMarket(), '安装')!.props.onClick()
     const text = textOf(renderPlugins().find((node) => node.props?.role === 'dialog')!.props.children)
     expect(text).toContain('类型')
-    expect(text).toContain('外部渠道')
+    expect(text).toContain('其他账号')
     expect(text).toContain('作者')
     expect(text).toContain('Henry-916')
     expect(text).toContain('请求地址')
@@ -1466,10 +1470,9 @@ describe('插件 page: market and installed records (SPEC 026 §4 / SPEC 030 §2
     expect(text).toContain('apiKey')
   })
 
-  it('switches to 已安装 with the local records, the source pill and 卸载', () => {
-    byClass(openManage(), 'channel-tab')[1].props.onClick()
+  it('shows 已安装 with the local records, the source pill and 卸载, then switches to 插件市场', () => {
     const nodes = renderPlugins()
-    expect(byClass(nodes, 'channel-tab').map((node) => node.props['aria-selected'])).toEqual([false, true])
+    expect(byClass(nodes, 'channel-tab').map((node) => node.props['aria-selected'])).toEqual([true, false])
 
     const rows = byClass(nodes, 'channel-catalog-row')
     expect(rowNames(nodes)).toEqual(['DeepSeek', '阿里云代金券'])
@@ -1482,7 +1485,7 @@ describe('插件 page: market and installed records (SPEC 026 §4 / SPEC 030 §2
     // The introduction still follows the record through its catalog entry.
     expect(textOf(rows[0].props.children)).toContain('读取官方余额接口里的充值余额与赠金。')
 
-    byClass(nodes, 'channel-tab')[0].props.onClick()
+    byClass(nodes, 'channel-tab')[1].props.onClick()
     expect(rowNames(renderPlugins())).toEqual(['DeepSeek', '阿里云代金券', '示例钱包', '不兼容渠道'])
   })
 
@@ -1496,7 +1499,6 @@ describe('插件 page: market and installed records (SPEC 026 §4 / SPEC 030 §2
         }
       ]
     })
-    byClass(openManage(), 'channel-tab')[1].props.onClick()
     const sources = byClass(renderPlugins(), 'channel-catalog-source')
     expect(sources.map((node) => textOf(node.props.children))).toEqual(['内置', '内置', '本地'])
     const local = sources.filter((node) => node.props['data-source'] === 'local')
@@ -1508,7 +1510,7 @@ describe('插件 page: market and installed records (SPEC 026 §4 / SPEC 030 §2
   })
 
   it('filters by name, id or introduction and says 没有匹配的插件 when nothing is left', () => {
-    const nodes = openManage()
+    const nodes = openMarket()
     expect(searchInput(nodes).props.placeholder).toBe('搜索插件名称或简介...')
 
     searchInput(nodes).props.onChange({ currentTarget: { value: '示例钱包' } })
@@ -1530,9 +1532,9 @@ describe('插件 page: market and installed records (SPEC 026 §4 / SPEC 030 §2
   })
 
   it('never hides an installed row from the search, and keeps the filter across tabs', () => {
-    const nodes = openManage()
+    const nodes = openMarket()
     searchInput(nodes).props.onChange({ currentTarget: { value: 'deepseek' } })
-    byClass(renderPlugins(), 'channel-tab')[1].props.onClick()
+    byClass(renderPlugins(), 'channel-tab')[0].props.onClick()
     const installed = renderPlugins()
     expect(rowNames(installed)).toEqual(['DeepSeek'])
     expect(searchInput(installed).props.value).toBe('deepseek')
@@ -1549,7 +1551,7 @@ describe('插件 page: market and installed records (SPEC 026 §4 / SPEC 030 §2
         }
       ]
     })
-    const nodes = openManage()
+    const nodes = openMarket()
     const row = byClass(nodes, 'channel-catalog-row')
       .find((candidate) => textOf(elements(candidate.props.children)).includes('OpenCSG'))!
     const install = elements(row.props.children)
@@ -1572,7 +1574,7 @@ describe('插件 page: market and installed records (SPEC 026 §4 / SPEC 030 §2
         updatedCount: 0, lastError: null, failureCount: 0
       }
     })
-    const nodes = openManage()
+    const nodes = renderPlugins()
     expect(textOf(byClass(nodes, 'channels-manage-status')[0].props.children)).toBe('尚未检查')
 
     hookState.registry.checkUpdates.mockResolvedValueOnce(manageReport({
@@ -1593,7 +1595,7 @@ describe('插件 page: market and installed records (SPEC 026 §4 / SPEC 030 §2
   })
 
   it('shows the exact request and credential in the install dialog and re-asks on registry_entry_changed', async () => {
-    buttonByLabel(renderPlugins(), '安装')!.props.onClick()
+    buttonByLabel(openMarket(), '安装')!.props.onClick()
     const dialog = renderPlugins().find((node) => node.props?.role === 'dialog')!
     const dialogText = textOf(dialog.props.children)
     expect(dialogText).toContain('示例钱包')
@@ -1635,7 +1637,7 @@ describe('插件 page: market and installed records (SPEC 026 §4 / SPEC 030 §2
   }
 
   it('submits the version and permission it showed even when the catalog updates behind the dialog', async () => {
-    buttonByLabel(renderPlugins(), '安装')!.props.onClick()
+    buttonByLabel(openMarket(), '安装')!.props.onClick()
     expect(textOf(dialogOf(renderPlugins()).props.children)).toContain('v1.2.0')
 
     // A background check accepts a newer directory while the dialog is open.
@@ -1668,7 +1670,7 @@ describe('插件 page: market and installed records (SPEC 026 §4 / SPEC 030 §2
   })
 
   it('re-locks the refreshed row after registry_entry_changed and waits for a second click', async () => {
-    buttonByLabel(renderPlugins(), '安装')!.props.onClick()
+    buttonByLabel(openMarket(), '安装')!.props.onClick()
 
     const moved = manageReport({
       catalog: manageReport().catalog.map((entry) => entry.id === 'wallet-demo'
@@ -1699,7 +1701,7 @@ describe('插件 page: market and installed records (SPEC 026 §4 / SPEC 030 §2
   })
 
   it('never installs the old snapshot when the entry disappeared after registry_entry_changed', async () => {
-    buttonByLabel(renderPlugins(), '安装')!.props.onClick()
+    buttonByLabel(openMarket(), '安装')!.props.onClick()
 
     const withoutEntry = manageReport({
       catalog: manageReport().catalog.filter((entry) => entry.id !== 'wallet-demo')
@@ -1719,8 +1721,7 @@ describe('插件 page: market and installed records (SPEC 026 §4 / SPEC 030 §2
   })
 
   it('keeps both uninstall guards actionable', async () => {
-    // 卸载 lives on the 已安装 tab, next to the record it removes.
-    byClass(renderPlugins(), 'channel-tab')[1].props.onClick()
+    // 卸载 lives on the default 已安装 tab, next to the record it removes.
     hookState.registry.uninstall.mockRejectedValueOnce(new Error('channels: has_manual_instances'))
     buttonByLabel(renderPlugins(), '卸载')!.props.onClick()
     await flush()

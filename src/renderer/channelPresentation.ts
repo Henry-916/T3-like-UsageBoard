@@ -626,7 +626,7 @@ export function channelAuthor(entry: ChannelCatalogEntry | null | undefined): st
 }
 
 const channelCategoryLabels: Record<ChannelPluginCategory, string> = {
-  'external-channel': '外部渠道'
+  'external-channel': '其他账号'
 }
 
 /** SPEC 032 §2.3 — the pill next to the plugin name; `null` for an entry that declares no type. */

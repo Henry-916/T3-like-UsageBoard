@@ -628,14 +628,14 @@ export function ExternalChannelsPanel({ guardRef, onLockedChange, onOpenPlugins 
     )
   }
 
-  if (!report) return <p className="channels-loading" role="status">正在读取外部渠道…</p>
+  if (!report) return <p className="channels-loading" role="status">正在读取其他账号…</p>
 
   return (
     <div className="channels-page" aria-busy={saving}>
       {actionError && <p className="channels-alert" role="alert">{actionError}</p>}
       {groups.length === 0 && (
         <div className="channels-empty-state">
-          <p className="channels-loading">尚未安装可用的外部渠道。</p>
+          <p className="channels-loading">尚未安装可用的其他账号插件。</p>
           {onOpenPlugins && (
             <button type="button" className="action-button" onClick={onOpenPlugins}>前往插件安装</button>
           )}

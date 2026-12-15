@@ -17,7 +17,7 @@ import '../styles/settings.css'
 
 const sectionTitles = {
   accounts: '账号',
-  channels: '外部渠道',
+  channels: '其他账号',
   plugins: '插件',
   prices: '模型价格',
   preferences: '偏好设置',
