@@ -18,32 +18,6 @@ const keyFor = (name: string): string => name.trim().toLowerCase();
 const amount = (value: unknown): number | null =>
   typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 
-/** A custom tier keeps only a usable threshold; the ladder stays highest-first for `ratesAt()`. */
-function overrideTiers(price: PriceOverrides[string]): ModelRate["tiers"][number][] {
-  const seen = new Set<number>();
-  const tiers: ModelRate["tiers"][number][] = [];
-  for (const tier of price.tiers ?? []) {
-    const { threshold } = tier;
-    if (!Number.isSafeInteger(threshold) || threshold <= 0 || seen.has(threshold)) continue;
-    seen.add(threshold);
-    // An undeclared tier cache price bills exactly like the base price did.
-    const cacheRead = tier.cacheReadCostPerMillionTokens ?? price.cacheReadCostPerMillionTokens;
-    const cacheWrite = tier.cacheWriteCostPerMillionTokens ?? price.cacheWriteCostPerMillionTokens;
-    tiers.push({
-      threshold,
-      rates: {
-        standard: {
-          input: tier.inputCostPerMillionTokens / 1e6,
-          output: tier.outputCostPerMillionTokens / 1e6,
-          ...(cacheRead === undefined ? {} : { cacheRead: cacheRead / 1e6 }),
-          ...(cacheWrite === undefined ? {} : { cacheWrite: cacheWrite / 1e6, cacheWrite1h: cacheWrite / 1e6 }),
-        },
-      },
-    });
-  }
-  return tiers.sort((a, b) => b.threshold - a.threshold);
-}
-
 export function createOverrideRateTable(overrides: PriceOverrides): RateTable {
   const table = new Map<string, ModelRate>();
   for (const [name, price] of Object.entries(overrides)) {
@@ -60,7 +34,7 @@ export function createOverrideRateTable(overrides: PriceOverrides): RateTable {
           : { cacheRead: price.cacheReadCostPerMillionTokens / 1e6 }),
         ...(cacheWrite === undefined ? {} : { cacheWrite, cacheWrite1h: cacheWrite }),
       },
-      tiers: overrideTiers(price),
+      tiers: [],
       // A switched-off peak schedule stays stored but never bills or displays.
       multipliers: price.multipliersEnabled === false ? [] : price.multipliers ?? [],
     });

@@ -220,19 +220,11 @@ export function modelPriceKey(provider: UsageProviderKind, model: string): strin
 }
 
 const price = z.number().nonnegative()
-export const priceOverrideTierSchema = z.object({
-  threshold: z.number().int().positive(),
-  inputCostPerMillionTokens: price,
-  outputCostPerMillionTokens: price,
-  cacheReadCostPerMillionTokens: price.optional(),
-  cacheWriteCostPerMillionTokens: price.optional()
-})
 export const priceOverridesSchema = z.record(text, z.object({
   inputCostPerMillionTokens: price,
   outputCostPerMillionTokens: price,
   cacheReadCostPerMillionTokens: price.optional(),
   cacheWriteCostPerMillionTokens: price.optional(),
-  tiers: z.array(priceOverrideTierSchema).optional(),
   multipliers: z.array(rateMultiplierSchema).optional(),
   multipliersEnabled: z.boolean().optional()
 }))
@@ -260,7 +252,6 @@ export interface PricePreset {
   outputCostPerMillionTokens: number
   cacheReadCostPerMillionTokens?: number
   cacheWriteCostPerMillionTokens?: number
-  tiers?: UsageModelPriceTier[]
   multipliers?: RateMultiplier[]
 }
 export const displayCurrencySchema = z.enum(['USD', 'CNY'])
