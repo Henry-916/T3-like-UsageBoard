@@ -21,6 +21,18 @@ import {
 const HOUR_MS = 3_600_000;
 const SLOT_MS = 900_000;
 
+/**
+ * The model name as the source wrote it, keeping any `-high` / `-thinking`
+ * suffix: only the channel prefix is folded, because a relay may price the
+ * un-normalised id separately.
+ */
+function rawModelKey(raw: string): string {
+  const model = raw.trim();
+  const slash = model.indexOf("/");
+  if (slash <= 0) return model;
+  return `${model.slice(0, slash).toLowerCase()}/${model.slice(slash + 1)}`;
+}
+
 function createUsageWindow(query: UsageSummaryInput) {
   const format = new Intl.DateTimeFormat("en-CA", {
     timeZone: query.timeZone, year: "numeric", month: "2-digit", day: "2-digit",
@@ -131,7 +143,14 @@ function aggregateRecords(
   function accumulate(input: UsageRecord) {
     if (filterRecords && !window.includes(input.timestampMs)) return;
     const model = normalizeModelId(input.provider, input.model);
-    const record = { ...input, model };
+    const rawNormalized = rawModelKey(input.model);
+    const record = {
+      ...input,
+      model,
+      // Keep the un-normalised name for an exact catalog/override hit without
+      // touching the display id the buckets are keyed by.
+      ...(input.rateModel === undefined && rawNormalized !== model ? { rateModel: rawNormalized } : {}),
+    };
     const day = window.dayAt(record.timestampMs);
     const hourStart = query.resolution === "hour"
       ? new Date(window.start + Math.floor((record.timestampMs - window.start) / HOUR_MS) * HOUR_MS).toISOString()

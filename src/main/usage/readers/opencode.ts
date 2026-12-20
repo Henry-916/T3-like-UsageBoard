@@ -49,6 +49,14 @@ const PROJECTION = `json_object(
   'id', data -> '$.id', 'sessionID', data -> '$.sessionID'
 ) AS data`;
 
+/**
+ * The role filter the full scan applies in `projectPage`. Every point lookup a
+ * narrow read performs must use the same predicate, or a non-assistant row can
+ * claim an id / origin key the full read would never occupy.
+ */
+const ASSISTANT_ROLE_SQL = `CASE WHEN typeof(data) = 'text' AND json_valid(data)
+        THEN json_type(data, '$.role') IS NULL OR data ->> '$.role' = 'assistant' END`;
+
 function parseOpenCodeMessage(
   source: string,
   fallback: { id?: string; sessionId?: string; timestampMs?: number },
@@ -244,8 +252,7 @@ function projectPage(db: DatabaseSync, table: MessageTable, rowIds: readonly unk
     SELECT rowid AS row_id, id, session_id, ${PROJECTION}
     FROM ${table}
     WHERE rowid IN (${rowIds.map(() => "?").join(", ")})
-      AND CASE WHEN typeof(data) = 'text' AND json_valid(data)
-        THEN json_type(data, '$.role') IS NULL OR data ->> '$.role' = 'assistant' END
+      AND ${ASSISTANT_ROLE_SQL}
     ORDER BY rowid
   `).all(...rowIds.map((row) => Number(row))) as Row[];
 }
@@ -340,6 +347,7 @@ function lookupMessageClaims(state: WindowState, keys: Iterable<string>): void {
       FROM message
       WHERE id IN (${ids.map(() => "?").join(", ")})
         AND (time_created IS NULL OR time_created >= ?)
+        AND ${ASSISTANT_ROLE_SQL}
       ORDER BY rowid
     `).all(...ids, state.cutoffMs) as Row[];
     for (const row of rows) {
@@ -380,6 +388,7 @@ function originRow(state: WindowState, originSession: string, seq: number): Row 
     FROM session_message
     WHERE session_id = ? AND seq = ? AND type IN ('assistant', 'compaction')
       AND (time_created IS NULL OR time_created >= ?)
+      AND ${ASSISTANT_ROLE_SQL}
     ORDER BY rowid
   `).get(originSession, seq, state.cutoffMs) as Row | undefined;
 }
@@ -426,6 +435,7 @@ function forkCopySurvives(
     WHERE seq = ? AND rowid < ? AND session_id IN (${placeholders})
       AND type IN ('assistant', 'compaction')
       AND (time_created IS NULL OR time_created >= ?)
+      AND ${ASSISTANT_ROLE_SQL}
     ORDER BY rowid
   `).all(seq, rowId, ...sessions, state.cutoffMs) as Row[];
   for (const row of earlier) {

@@ -59,7 +59,7 @@ describe("loadPricePresets", () => {
     }));
     const presets = await loadPricePresets({ userData, bundledSnapshot: bundledSnapshot() });
     expect(presets.length).toBeGreaterThan(100);
-    const flash = presets.find(({ modelId }) => modelId === "deepseek/deepseek-v4.1-flash-1017");
+    const flash = presets.find(({ modelId }) => modelId === "deepseek/deepseek-v4.1-flash-1214");
     expect(flash).toMatchObject({
       providerLabel: "DeepSeek",
       inputCostPerMillionTokens: 0.15,
@@ -140,7 +140,7 @@ describe("loadPricePresets", () => {
       // The cache stores only the projected canonical ID, release metadata and rates.
       const cacheFile = await readFile(join(userData, "models-dev-cache.json"), "utf8");
       const cache = JSON.parse(cacheFile);
-      expect(cache.version).toBe(7);
+      expect(cache.version).toBe(8);
       expect(cache.adoption["deepseek/deepseek-v4.1-flash-1017"]).toBe(1);
       expect(cacheFile).not.toMatch(/Daybreak Red|SHOULD-NOT-BE-DECODED|SECRET-KEY|example\.invalid/);
       expect(cache.catalog.deepseek.models["deepseek-flash"].c).toBe("deepseek/deepseek-v4.1-flash-1017");;
@@ -191,7 +191,94 @@ describe("loadPricePresets", () => {
       expect(presets[0]?.multipliers).toHaveLength(1);
       expect(presets[0]?.multipliers?.[0]?.factor).toBe(2);
       const cache = JSON.parse(await readFile(join(userData, "models-dev-cache.json"), "utf8"));
-      expect(cache.version).toBe(7);
+      expect(cache.version).toBe(8);
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it("carries a long-context ladder on the preset, lowest band first", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(modelsDevResponse({
+      anthropic: {
+        models: {
+          "claude-ladder": {
+            canonical_id: "anthropic/claude-ladder",
+            cost: {
+              text: {
+                input: {
+                  price: 3,
+                  cache: { read: 0.3, write: { "5m": 3.75 } },
+                  overrides: [
+                    { when: { context: { gt: 200000 } }, price: 6, cache: { read: 0.6 } },
+                    { when: { context: { gt: 100000 } }, price: 4.5 },
+                  ],
+                },
+                output: {
+                  price: 15,
+                  overrides: [
+                    { when: { context: { gt: 100000 } }, price: 18 },
+                    { when: { context: { gt: 200000 } }, price: 22.5 },
+                  ],
+                },
+              },
+            },
+          },
+        },
+      },
+    }));
+
+    try {
+      const presets = await loadPresets();
+      const preset = presets.find(({ modelId }) => modelId === "anthropic/claude-ladder")!;
+      expect(preset).toMatchObject({
+        inputCostPerMillionTokens: 3, outputCostPerMillionTokens: 15,
+        cacheReadCostPerMillionTokens: 0.3, cacheWriteCostPerMillionTokens: 3.75,
+      });
+      // Each band restates its own prices; an undeclared one keeps the base price.
+      expect(preset.tiers).toEqual([
+        { threshold: 100000, inputCostPerMillionTokens: 4.5, outputCostPerMillionTokens: 18,
+          cacheReadCostPerMillionTokens: 0.3, cacheWriteCostPerMillionTokens: 3.75 },
+        { threshold: 200000, inputCostPerMillionTokens: 6, outputCostPerMillionTokens: 22.5,
+          cacheReadCostPerMillionTokens: 0.6, cacheWriteCostPerMillionTokens: 3.75 },
+      ]);
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it("keeps same-vendor variants apart when only the long-context ladder differs", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(modelsDevResponse({
+      deepseek: {
+        models: {
+          "ds-shared": {
+            canonical_id: "deepseek/ds-shared",
+            cost: { text: { input: { price: 1 }, output: { price: 2 } } },
+          },
+          "ds-shared-long": {
+            canonical_id: "deepseek/ds-shared",
+            cost: {
+              text: {
+                input: { price: 1, overrides: [{ when: { context: { gt: 128000 } }, price: 2 }] },
+                output: { price: 2 },
+              },
+            },
+          },
+        },
+      },
+    }));
+
+    try {
+      const presets = await loadPresets();
+      expect(presets.map(({ modelId }) => modelId)).toEqual(["deepseek/ds-shared", "deepseek/ds-shared-long"]);
+      const long = presets.find(({ modelId }) => modelId === "deepseek/ds-shared-long")!;
+      expect(long).toMatchObject({ canonicalId: "deepseek/ds-shared:ds-shared-long", derived: true });
+      expect(long.tiers).toEqual([
+        { threshold: 128000, inputCostPerMillionTokens: 2, outputCostPerMillionTokens: 2 },
+      ]);
+      // The flat sibling keeps no ladder and no alias to the tiered variant.
+      const flat = presets.find(({ modelId }) => modelId === "deepseek/ds-shared")!;
+      expect(flat).not.toHaveProperty("tiers");
+      expect(flat).not.toHaveProperty("aliases");
     } finally {
       fetchMock.mockRestore();
     }
@@ -480,7 +567,7 @@ it("collects Tier A + Tier B channels, collapses regional copies, keeps price va
       expect(ids).not.toContain("openai/text-embedding-3");
 
       const cache = JSON.parse(await readFile(join(userData, "models-dev-cache.json"), "utf8"));
-      expect(cache.version).toBe(7);
+      expect(cache.version).toBe(8);
       expect(cache.adoption["deepseek/deepseek-hot"]).toBe(5);
     } finally {
       fetchMock.mockRestore();

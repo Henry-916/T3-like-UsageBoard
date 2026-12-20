@@ -295,6 +295,56 @@ test('matches the full read for a session_message-only database', async () => {
     .toEqual(['opencode:compaction', 'opencode:null-in'])
 });
 
+test('ignores non-assistant rows that share an id or seq with assistant rows', async () => {
+  const path = join(dir, 'roles.db')
+  const db = new DatabaseSync(path)
+  const dataWithRole = (role: string, timestampMs: number) => JSON.stringify({
+    role,
+    model: { modelID: 'test', providerID: 'CPA' },
+    cost: 0.1,
+    tokens: { ...tokens },
+    time: { created: timestampMs },
+  })
+  try {
+    // No unique (session, seq) index: a prompt row and an assistant row can share
+    // one lineage slot, which is exactly what the role filter must disambiguate.
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE message(
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER, data TEXT NOT NULL
+      );
+      CREATE INDEX message_time_created_idx ON message(time_created);
+      CREATE TABLE session_message(
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL,
+        seq INTEGER NOT NULL, time_created INTEGER, data TEXT NOT NULL
+      );
+      CREATE INDEX session_message_time_created_idx ON session_message(time_created);
+      CREATE TABLE session_v2(
+        id TEXT PRIMARY KEY, fork_session_id TEXT, time_created INTEGER, fork_boundary TEXT
+      );
+    `)
+    const insertMessageRow = db.prepare('INSERT INTO message VALUES (?, ?, ?, ?)')
+    const insertSessionRow = db.prepare('INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?)')
+    // Same id in both tables, but the `message` row is a user prompt.
+    insertMessageRow.run('prompt', 'root', 9000, dataWithRole('user', 9000))
+    insertSessionRow.run('prompt', 'session', 'assistant', 1, 9000, dataWithRole('assistant', 9000))
+    // The same seq holds a user row before the assistant origin row it copied.
+    insertSessionRow.run('origin-user', 'root2', 'assistant', 5, 2000, dataWithRole('user', 2000))
+    insertSessionRow.run('origin', 'root2', 'assistant', 5, 2000, dataWithRole('assistant', 2000))
+    insertFork(db, 'fork2', 'root2', 12_000, 'origin')
+    insertSessionRow.run('copy', 'fork2', 'assistant', 5, 9000, dataWithRole('assistant', 9000))
+  } finally {
+    db.close()
+  }
+  const { full, expected, narrow } = await expectParity(path, 8000, 1000)
+  expect(narrow.complete).toBe(false)
+  // The legal assistant row survives its same-id prompt row, while the fork copy
+  // stays suppressed by the retained origin it was copied from.
+  expect(expected.map((record) => record.dedupeKey)).toEqual(['opencode:prompt'])
+  // The full read sees the same rows: the user prompt rows are invisible to both.
+  expect(full.records.map((record) => record.dedupeKey)).toEqual(['opencode:prompt', 'opencode:origin'])
+});
+
 test('matches the full read on DST-shifted day boundaries and hour anchors', async () => {
   const path = join(dir, 'dst.db')
   const db = createDatabase(path)

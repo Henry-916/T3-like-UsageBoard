@@ -1,14 +1,24 @@
+import { EventEmitter } from 'node:events'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import type { Worker } from 'node:worker_threads'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { resetModelsDevState, buildModelsDevSnapshot } from '../src/main/usage/modelsDev'
 import { createUsageService } from '../src/main/usage/service'
+import {
+  createUsageClient, USAGE_BACKGROUND_IDLE_DRAIN_MS, USAGE_IDLE_DRAIN_MS
+} from '../src/main/usage/client'
+import type { UsageClientOptions } from '../src/main/usage/client'
 import { readConfig, writeConfig } from '../src/main/configStore'
 import type { ScanCacheEntry } from '../src/main/usage/scanCache'
 import type { UsageProviderKind } from '../src/shared/types'
 import { buildRateDocument } from './helpers/rateDocument'
+
+vi.mock('electron', () => ({ net: { fetch: vi.fn() } }))
+// The real `?nodeWorker` module needs a worker thread; client tests inject a fake.
+vi.mock('../src/main/usage/worker?nodeWorker', () => ({ default: vi.fn() }))
 
 /** Parks the real Claude reader so a summary can be held mid-scan. */
 const claudeGate = vi.hoisted(() => ({
@@ -451,5 +461,83 @@ describe('usage worker drain message', () => {
     )
     // The ack is the persistence point: the shard is on disk by then.
     expect(await shardRecords(userData, 'claude')).toHaveLength(1)
+  })
+})
+
+describe('usage client background drain', () => {
+  class FakeWorker extends EventEmitter {
+    readonly messages: any[] = []
+    terminated = false
+
+    postMessage(message: unknown): void {
+      this.messages.push(message)
+    }
+
+    unref(): void {}
+
+    async terminate(): Promise<number> {
+      this.terminated = true
+      this.emit('exit', 0)
+      return 0
+    }
+
+    get drains(): any[] {
+      return this.messages.filter(message => message.type === 'drain')
+    }
+  }
+
+  function createClient(overrides: Partial<UsageClientOptions> = {}) {
+    const workers: FakeWorker[] = []
+    const startWorker = vi.fn(() => {
+      const worker = new FakeWorker()
+      workers.push(worker)
+      return worker as unknown as Worker
+    })
+    const client = createUsageClient('user-data', 'bundled.json', { startWorker, ...overrides })
+    return { client, workers, startWorker }
+  }
+
+  beforeEach(() => { vi.useFakeTimers() })
+  afterEach(() => { vi.useRealTimers() })
+
+  it('drains a worker woken only by a hidden background request after backgroundIdleDrainMs', async () => {
+    const { client, workers } = createClient()
+    expect(USAGE_BACKGROUND_IDLE_DRAIN_MS).toBe(45_000)
+    const pending = client.getSummary(query)
+    await vi.advanceTimersByTimeAsync(0)
+    const worker = workers[0]
+    expect(worker).toBeDefined()
+    const request = worker.messages.find(message => message.type === 'summary')
+    worker.emit('message', { id: request.id, summary: { readAt: '2026-11-24T00:00:00.000Z', buckets: [], sources: [] } })
+    await pending
+
+    await vi.advanceTimersByTimeAsync(USAGE_BACKGROUND_IDLE_DRAIN_MS - 1)
+    expect(worker.drains).toHaveLength(0)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(worker.drains).toHaveLength(1)
+    const drain = worker.drains[0]
+    worker.emit('message', { id: drain.id, drained: true, generation: drain.generation })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(worker.terminated).toBe(true)
+    client.stop()
+  })
+
+  it('keeps idleDrainMs after a visible main panel is hidden to tray', async () => {
+    const { client, workers } = createClient()
+    client.setMainVisible(true)
+    await vi.advanceTimersByTimeAsync(0)
+    const worker = workers[0]
+    const warmup = worker.messages.find(message => message.type === 'warmup')
+    worker.emit('message', { id: warmup.id, warmed: true })
+    await vi.advanceTimersByTimeAsync(0)
+    client.setMainVisible(false)
+
+    await vi.advanceTimersByTimeAsync(USAGE_BACKGROUND_IDLE_DRAIN_MS)
+    expect(worker.drains).toHaveLength(0)
+    await vi.advanceTimersByTimeAsync(USAGE_IDLE_DRAIN_MS - USAGE_BACKGROUND_IDLE_DRAIN_MS - 1)
+    expect(worker.drains).toHaveLength(0)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(worker.drains).toHaveLength(1)
+    client.stop()
   })
 })

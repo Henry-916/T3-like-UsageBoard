@@ -57,9 +57,10 @@ describe("loadOpenCodePricing", () => {
       expect(obj?.standard).toEqual({
         input: 1e-6, output: 5e-6, cacheRead: 0, cacheWrite: 2e-6, cacheWrite1h: 2e-6,
       });
-      // Flat tiers that declare no cache price stay undeclared; billing falls back to the tier input.
+      // A real context ladder wins over the legacy `context_over_200k` shortcut,
+      // and the tier inherits the flat standard cache prices.
       expect(obj?.tiers.map(({ threshold, rates }) => [threshold, rates.standard.input, rates.standard.cacheRead]))
-        .toEqual([[300_000, 3e-6, undefined], [200_000, 2e-6, undefined]]);
+        .toEqual([[300_000, 3e-6, 0]]);
       const array = userRates.get("gateway/array");
       expect(array?.standard.cacheRead).toBe(1e-6);
       expect(array?.tiers.map(({ threshold }) => threshold)).toEqual([400_000, 272_000]);
@@ -93,8 +94,38 @@ describe("loadOpenCodePricing", () => {
     expect(await get({ ...env, OPENCODE_CONFIG_DIR: custom, OPENCODE_CONFIG: explicit })).toBe(7e-6);
   });
 
-  it("ignores local models.json and opencode.db catalogs entirely", async () => {
-    await put(join(home, ".cache", "opencode", "models.json"), JSON.stringify({
+  it("projects v2 cost.text, TTL write tables and peak multipliers", async () => {
+    await put(join(home, ".config", "opencode", "opencode.json"), JSON.stringify({
+      provider: {
+        CPA: {
+          models: {
+            "v2-model": {
+              cost: {
+                text: {
+                  input: { price: 3, cache: { read: 0.3, write: { "5m": 3.75, "1h": 6 } } },
+                  output: { price: 15 },
+                },
+                multipliers: [{ when: { service_tier: { equals: "priority" } }, factor: 2 }],
+              },
+            },
+            "flat-write": { cost: { input: 1, output: 5, cache: { write: { "5m": 1.2, "1h": 2 } } } },
+          },
+        },
+      },
+    }));
+    const { userRates } = await loadOpenCodePricing({ home, env: {} });
+    const v2 = userRates.get("cpa/v2-model");
+    expect(v2?.standard).toMatchObject({
+      input: 3e-6, output: 15e-6, cacheRead: 0.3e-6, cacheWrite: 3.75e-6, cacheWrite1h: 6e-6,
+    });
+    expect(v2?.multipliers).toEqual([{ when: { service_tier: { equals: "priority" } }, factor: 2 }]);
+    // A v1 row keeps its 1h write price instead of collapsing to the 5m one.
+    expect(userRates.get("cpa/flat-write")?.standard).toMatchObject({
+      cacheWrite: 1.2e-6, cacheWrite1h: 2e-6,
+    });
+  });
+
+  it("ignores local models.json and opencode.db catalogs entirely", async () => {    await put(join(home, ".cache", "opencode", "models.json"), JSON.stringify({
       "Alibaba-CN": { models: { "deepseek-v4.1-flash-1017": { cost: { input: 9, output: 9 } } } },
     }));
     const pricing = await loadOpenCodePricing({ home, env: {} });

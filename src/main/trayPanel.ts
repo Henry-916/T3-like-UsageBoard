@@ -19,8 +19,8 @@ export function createTrayPanel({ iconPath, rendererUrl, showMain }: Options) {
   let ready = false
   let lastBlurAt = -Infinity
   let blurTimer: ReturnType<typeof setTimeout> | undefined
-  let eviction: ReturnType<typeof setTimeout> | undefined
   let stopped = false
+  const pendingBroadcasts = new Map<string, unknown[]>()
   // Switching writes credentials and restarts the provider app, which may steal focus.
   let switching = false
 
@@ -54,18 +54,19 @@ export function createTrayPanel({ iconPath, rendererUrl, showMain }: Options) {
     const window = panel
     if (!window || window.isDestroyed()) return
     if (window.isVisible()) window.hide()
-    if (eviction !== undefined) return
-    eviction = setTimeout(() => {
-      eviction = undefined
-      if (panel === window && !requested && !window.isDestroyed() && !window.isVisible()) window.destroy()
-    }, 30_000)
   }
 
   function show(): void {
     if (!requested || !ready || !panel) return
+    const window = panel
     applyBounds()
-    panel.show()
-    panel.focus()
+    window.show()
+    window.focus()
+    if (!pendingBroadcasts.size) return
+    const pending = [...pendingBroadcasts]
+    pendingBroadcasts.clear()
+    if (window.isDestroyed() || window.webContents.isDestroyed()) return
+    for (const [channel, args] of pending) window.webContents.send(channel, ...args)
   }
 
   function createWindow(): void {
@@ -110,8 +111,7 @@ export function createTrayPanel({ iconPath, rendererUrl, showMain }: Options) {
     window.on('closed', () => {
       if (panel !== window) return
       clearTimeout(blurTimer)
-      clearTimeout(eviction)
-      eviction = undefined
+      pendingBroadcasts.clear()
       screen.removeListener('display-metrics-changed', applyBounds)
       screen.removeListener('display-removed', applyBounds)
       panel = undefined
@@ -150,8 +150,6 @@ export function createTrayPanel({ iconPath, rendererUrl, showMain }: Options) {
       anchor = bounds
       fallbackPoint = screen.getCursorScreenPoint()
       requested = true
-      clearTimeout(eviction)
-      eviction = undefined
       if (panel) show()
       else createWindow()
     },
@@ -160,7 +158,7 @@ export function createTrayPanel({ iconPath, rendererUrl, showMain }: Options) {
       stopped = true
       requested = false
       clearTimeout(blurTimer)
-      clearTimeout(eviction)
+      pendingBroadcasts.clear()
       if (panel && !panel.isDestroyed()) panel.destroy()
     },
     openMain(): void {
@@ -180,7 +178,13 @@ export function createTrayPanel({ iconPath, rendererUrl, showMain }: Options) {
       applyBounds()
     },
     send(channel: string, ...args: unknown[]): void {
-      if (panel && !panel.isDestroyed() && !panel.webContents.isDestroyed()) panel.webContents.send(channel, ...args)
+      if (!panel || panel.isDestroyed() || panel.webContents.isDestroyed()) return
+      if (!panel.isVisible() &&
+        (channel === usageChannels.limitsUpdated || channel === usageChannels.channelsUpdated)) {
+        pendingBroadcasts.set(channel, args)
+        return
+      }
+      panel.webContents.send(channel, ...args)
     }
   }
 }

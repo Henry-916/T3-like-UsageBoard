@@ -274,4 +274,29 @@ describe('usage overview presentation', () => {
       untilTime: lateEnd.toISOString()
     })
   })
+
+  it('keeps the 24h window exactly 24 hours long and always containing now', () => {
+    const samples = [
+      new Date(2026, 11, 14, 10, 21, 35, 500),
+      // Spring-forward night and the repeated hour of a fall-back night: wall-clock
+      // fields alone would rebuild the wrong hour there.
+      new Date(2026, 2, 29, 3, 0, 0, 0),
+      new Date(2026, 9, 25, 1, 30, 0, 0),
+      new Date(2026, 11, 31, 23, 59, 59, 999)
+    ]
+    for (const now of samples) {
+      const query = makeUsageQuery('24h', now)
+      const since = Date.parse(query.sinceTime!)
+      const until = Date.parse(query.untilTime!)
+      expect(query.resolution).toBe('hour')
+      // Exactly 24 clock hours, never 23 or 25 around a DST change.
+      expect(until - since).toBe(86_400_000)
+      expect(since).toBeLessThanOrEqual(now.getTime())
+      expect(now.getTime()).toBeLessThan(until)
+      // The window ends at the next top of the hour from `now`.
+      expect(until - now.getTime()).toBe(
+        3_600_000 - (now.getMinutes() * 60_000 + now.getSeconds() * 1000 + now.getMilliseconds())
+      )
+    }
+  })
 })

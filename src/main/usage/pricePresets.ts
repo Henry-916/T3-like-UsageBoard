@@ -1,4 +1,4 @@
-import type { PricePreset, RateMultiplier } from "../../shared/types";
+import type { PricePreset, RateMultiplier, UsageModelPriceTier } from "../../shared/types";
 import { sameMultipliers, timeScheduleMultipliers } from "../../shared/pricingMultipliers";
 import { loadModelsDevSnapshot, snapshotRate } from "./modelsDev";
 import type { ModelsDevSnapshot } from "./modelsDev";
@@ -34,10 +34,26 @@ interface ExtractedCost {
   output: number;
   cacheRead?: number;
   cacheWrite?: number;
+  tiers?: UsageModelPriceTier[];
   multipliers?: RateMultiplier[];
 }
 
 const perMillion = (value: number): number => Number((value * 1e6).toPrecision(10));
+
+/** The ladder is published lowest-first so a preset re-imports in reading order. */
+function extractedTiers(rate: ModelRate): UsageModelPriceTier[] {
+  return [...rate.tiers]
+    .sort((a, b) => a.threshold - b.threshold)
+    .map(({ threshold, rates }) => ({
+      threshold,
+      inputCostPerMillionTokens: perMillion(rates.standard.input),
+      outputCostPerMillionTokens: perMillion(rates.standard.output),
+      ...(rates.standard.cacheRead === undefined
+        ? {} : { cacheReadCostPerMillionTokens: perMillion(rates.standard.cacheRead) }),
+      ...(rates.standard.cacheWrite === undefined
+        ? {} : { cacheWriteCostPerMillionTokens: perMillion(rates.standard.cacheWrite) }),
+    }));
+}
 
 function extractedCost(rate: ModelRate): ExtractedCost {
   const multipliers = timeScheduleMultipliers(rate.multipliers);
@@ -46,6 +62,7 @@ function extractedCost(rate: ModelRate): ExtractedCost {
     output: perMillion(rate.standard.output),
     ...(rate.standard.cacheRead === undefined ? {} : { cacheRead: perMillion(rate.standard.cacheRead) }),
     ...(rate.standard.cacheWrite === undefined ? {} : { cacheWrite: perMillion(rate.standard.cacheWrite) }),
+    ...(rate.tiers.length ? { tiers: extractedTiers(rate) } : {}),
     ...(multipliers.length ? { multipliers } : {}),
   };
 }
@@ -278,6 +295,7 @@ function makePreset(
     outputCostPerMillionTokens: candidate.cost.output,
     ...(candidate.cost.cacheRead === undefined ? {} : { cacheReadCostPerMillionTokens: candidate.cost.cacheRead }),
     ...(candidate.cost.cacheWrite === undefined ? {} : { cacheWriteCostPerMillionTokens: candidate.cost.cacheWrite }),
+    ...(candidate.cost.tiers?.length ? { tiers: candidate.cost.tiers } : {}),
     ...(candidate.cost.multipliers === undefined ? {} : { multipliers: candidate.cost.multipliers }),
   };
 }
@@ -287,11 +305,25 @@ function addAlias(preset: PricePreset, alias: string) {
   (preset.aliases ??= []).push(alias);
 }
 
+/** Only a fully identical ladder counts as the same price, band for band. */
+function sameTiers(left: readonly UsageModelPriceTier[] = [], right: readonly UsageModelPriceTier[] = []): boolean {
+  return left.length === right.length && left.every((tier, index) => {
+    const other = right[index];
+    return other !== undefined &&
+      tier.threshold === other.threshold &&
+      tier.inputCostPerMillionTokens === other.inputCostPerMillionTokens &&
+      tier.outputCostPerMillionTokens === other.outputCostPerMillionTokens &&
+      tier.cacheReadCostPerMillionTokens === other.cacheReadCostPerMillionTokens &&
+      tier.cacheWriteCostPerMillionTokens === other.cacheWriteCostPerMillionTokens;
+  });
+}
+
 function sameCost(preset: PricePreset, cost: ExtractedCost): boolean {
   return preset.inputCostPerMillionTokens === cost.input &&
     preset.outputCostPerMillionTokens === cost.output &&
     preset.cacheReadCostPerMillionTokens === cost.cacheRead &&
     preset.cacheWriteCostPerMillionTokens === cost.cacheWrite &&
+    sameTiers(preset.tiers, cost.tiers) &&
     sameMultipliers(preset.multipliers ?? [], cost.multipliers ?? []);
 }
 

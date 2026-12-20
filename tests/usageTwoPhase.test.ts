@@ -611,6 +611,40 @@ describe('on-demand window refresh', { timeout: 20_000 }, () => {
     await expect(readFile(join(userData, 'scan-cache-opencode.json'), 'utf8')).rejects.toThrow()
   })
 
+  it('narrows the foreground after a window-only OpenCode refresh so a wider range rescans', async () => {
+    const { home, userData, options } = await fixture()
+    const { state, reader } = makeReader()
+    const older = record('older', Date.parse('2026-10-27T11:00:00Z'))
+    const recent = record('recent', Date.parse('2026-11-22T11:00:00Z'))
+    // A real narrow read only returns rows from its window onwards.
+    state.records = (_file, windowStartMs) =>
+      [older, recent].filter(row => windowStartMs === undefined || row.timestampMs >= windowStartMs)
+    const service = createUsageService({ ...options, openCodeReader: reader })
+
+    const wide = await service.getSummaryPanel(thirtyDayQuery, { refresh: true, twoPhase: true })
+    expect(state.narrowCalls).toHaveLength(1)
+    expect(state.narrowCalls[0].windowStartMs).toBe(Date.parse('2026-10-26T00:00:00Z'))
+    expect(openCodeRecords(wide.summary)).toBe(2)
+
+    // A 7d model-detail refresh re-reads only the 7d window into the same overlay.
+    await writeFile(join(home, 'opencode-data', 'opencode.db'), 'sqlite-placeholder-narrowed')
+    const refreshed = await service.getSummaryPanel(sevenDayQuery, {
+      refresh: true, refreshProvider: 'opencode', twoPhase: true,
+    })
+    expect(state.narrowCalls).toHaveLength(2)
+    expect(state.narrowCalls[1].windowStartMs).toBe(Date.parse('2026-11-18T00:00:00Z'))
+    expect(openCodeRecords(refreshed.summary)).toBe(1)
+
+    // The refreshed overlay no longer owns day 8–30, so 30d must rescan that range
+    // instead of answering from an OpenCode set that only covers 7 days.
+    const again = await service.getSummaryPanel(thirtyDayQuery)
+    expect(state.narrowCalls).toHaveLength(3)
+    expect(state.narrowCalls[2].windowStartMs).toBe(Date.parse('2026-10-26T00:00:00Z'))
+    expect(openCodeRecords(again.summary)).toBe(2)
+    await service.drain()
+    await expect(readFile(join(userData, 'scan-cache-opencode.json'), 'utf8')).rejects.toThrow()
+  })
+
   it('refreshes another provider into the overlay and commits its shard', async () => {
     const { home, userData, options } = await fixture()
     const claudeDir = await addClaudeAccount(

@@ -1,6 +1,5 @@
-import {
-  customUsdToCnyRateSchema, displayCurrencySchema, uiPreferencesSchema,
-  type DisplayCurrency, type UsageProviderKind, type UsageSummary, type UsageSummaryInput
+import type {
+  DisplayCurrency, UsageProviderKind, UsageSummary, UsageSummaryInput
 } from '../shared/types'
 import { ranges, type UsageRange, type UsageView } from './usagePresentation'
 
@@ -86,15 +85,37 @@ export function writeCachedUsageSummary(range: UsageRange, query: UsageSummaryIn
   if (!writeObject(summaryKey, store)) writeObject(summaryKey, { [range]: entry })
 }
 
-const uiHintFields = uiPreferencesSchema.shape
+const VALID_WINDOWS = new Set<UsageRange>(['24h', '7d', '30d', '90d'])
+const VALID_TABS = new Set<UsageView>(['cost', 'tokens', 'limits'])
+const VALID_PROVIDERS = new Set<UsageProviderKind>(['antigravity', 'opencode', 'codex', 'claude'])
+const VALID_CURRENCIES = new Set<DisplayCurrency>(['USD', 'CNY'])
+
+function parseHiddenProviders(value: unknown): UsageProviderKind[] | undefined {
+  if (!Array.isArray(value) || value.length > 4) return undefined
+  const providers: UsageProviderKind[] = []
+  for (const item of value) {
+    if (typeof item !== 'string' || !VALID_PROVIDERS.has(item as UsageProviderKind)) return undefined
+    providers.push(item as UsageProviderKind)
+  }
+  return providers
+}
+
+function parseCustomUsdToCnyRate(value: unknown): number | null | undefined {
+  if (value === null) return null
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 1000
+    ? value : undefined
+}
 
 function validateUiHints(value: Record<string, unknown>): CachedUiHints {
   const hints: CachedUiHints = {}
-  const window = uiHintFields.window.safeParse(value.window).data
-  const tab = uiHintFields.tab.safeParse(value.tab).data
-  const hiddenProviders = uiHintFields.hiddenProviders.safeParse(value.hiddenProviders).data
-  const currency = displayCurrencySchema.safeParse(value.currency).data
-  const manualRate = customUsdToCnyRateSchema.nullable().safeParse(value.customUsdToCnyRate).data
+  const window = typeof value.window === 'string' && VALID_WINDOWS.has(value.window as UsageRange)
+    ? value.window as UsageRange : undefined
+  const tab = typeof value.tab === 'string' && VALID_TABS.has(value.tab as UsageView)
+    ? value.tab as UsageView : undefined
+  const hiddenProviders = parseHiddenProviders(value.hiddenProviders)
+  const currency = typeof value.currency === 'string' && VALID_CURRENCIES.has(value.currency as DisplayCurrency)
+    ? value.currency as DisplayCurrency : undefined
+  const manualRate = parseCustomUsdToCnyRate(value.customUsdToCnyRate)
   const exchangeRate = value.exchangeRateUsdToCny
   if (window !== undefined) hints.window = window
   if (tab !== undefined) hints.tab = tab

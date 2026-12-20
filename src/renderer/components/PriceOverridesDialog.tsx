@@ -1,8 +1,8 @@
 import { ChevronDown, Clock, Plus, X } from 'lucide-react'
-import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { Fragment, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { describePeakSchedules, peakScheduleHeading, timeScheduleMultipliers } from '../../shared/pricingMultipliers'
-import type { PriceOverrides, PricePreset, PricingSettings, RateMultiplier } from '../../shared/types'
+import type { PriceOverrides, PricePreset, PricingSettings, RateMultiplier, UsageModelPriceTier } from '../../shared/types'
 import '../styles/priceModelPicker.css'
 import { UsageDialog } from './UsageDialog'
 
@@ -13,11 +13,17 @@ export const priceFields = [
   ['cacheWriteCostPerMillionTokens', '缓存创建']
 ] as const
 export type PriceKey = (typeof priceFields)[number][0]
+export type PriceTierDraft = {
+  id: number
+  threshold: string
+  rates: Partial<Record<PriceKey, string>>
+}
 export type PriceRow = {
   id: number
   model: string
   rates: Partial<Record<PriceKey, string>>
   isNew?: boolean
+  tiers?: PriceTierDraft[]
   multipliers?: RateMultiplier[]
   multipliersEnabled?: boolean
 }
@@ -383,16 +389,41 @@ function allowedModelNames(models: readonly string[]): Map<string, string> {
   return new Map(availableModels(models).map((model) => [model.toLowerCase(), model]))
 }
 
+const PRICE_PATTERN = /^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i
+
+/** Saved and preset ladders are edited lowest-first, one draft per band. */
+function tierDrafts(tiers: readonly UsageModelPriceTier[] | undefined): PriceTierDraft[] | undefined {
+  if (!tiers?.length) return undefined
+  return [...tiers]
+    .sort((a, b) => a.threshold - b.threshold)
+    .map((tier, id) => ({
+      id,
+      threshold: String(tier.threshold),
+      rates: Object.fromEntries(priceFields.flatMap(([key]) =>
+        tier[key] === undefined ? [] : [[key, String(tier[key])]]))
+    }))
+}
+
+function nextTierId(tiers: readonly PriceTierDraft[] | undefined): number {
+  return (tiers ?? []).reduce((max, tier) => Math.max(max, tier.id), 0) + 1
+}
+
+function tierHasContent(tier: PriceTierDraft): boolean {
+  return tier.threshold.trim() !== '' || priceFields.some(([key]) => (tier.rates[key] ?? '').trim() !== '')
+}
+
 function initialRows(settings: PricingSettings, initialModel?: string): PriceRow[] {
   const models = Object.keys(settings.priceOverrides).sort()
   const rows: PriceRow[] = models.map((model, id) => {
     const saved = settings.priceOverrides[model]
     const peaks = timeScheduleMultipliers(saved?.multipliers)
+    const tiers = tierDrafts(saved?.tiers)
     return {
       id,
       model,
       rates: Object.fromEntries(priceFields.flatMap(([key]) =>
         saved?.[key] === undefined ? [] : [[key, String(saved[key])]])),
+      ...(tiers ? { tiers } : {}),
       ...(peaks.length
         ? { multipliers: peaks, multipliersEnabled: saved?.multipliersEnabled !== false }
         : {})
@@ -409,8 +440,49 @@ function cloneRows(rows: readonly PriceRow[]): PriceRow[] {
   return rows.map((row) => ({
     ...row,
     rates: { ...row.rates },
+    ...(row.tiers
+      ? { tiers: row.tiers.map((tier) => ({ ...tier, rates: { ...tier.rates } })) } : {}),
     ...(row.multipliers ? { multipliers: row.multipliers.map((entry) => ({ ...entry })) } : {})
   }))
+}
+
+type ParsedTiers =
+  | { tiers: NonNullable<PriceOverrides[string]['tiers']>; error?: never }
+  | { error: string; tiers?: never }
+
+/** One draft per context band; a wholly blank draft is just an unfinished row. */
+function parseTierDrafts(drafts: readonly PriceTierDraft[] | undefined, model: string): ParsedTiers {
+  const tiers: NonNullable<PriceOverrides[string]['tiers']> = []
+  const seen = new Set<number>()
+  for (const draft of drafts ?? []) {
+    if (!tierHasContent(draft)) continue
+    const raw = draft.threshold.trim()
+    const threshold = Number(raw)
+    if (!/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(threshold)) {
+      return { error: `${model} 的阶梯阈值必须是正整数。` }
+    }
+    if (seen.has(threshold)) return { error: `${model} 的阶梯阈值 ${threshold} 重复。` }
+    seen.add(threshold)
+    const rates: Partial<Record<PriceKey, number>> = {}
+    for (const [key, label] of priceFields) {
+      const value = draft.rates[key]?.trim()
+      if (!value) continue
+      if (!PRICE_PATTERN.test(value) || !Number.isFinite(Number(value))) {
+        return { error: `${model} 的阶梯${label}单价必须是非负数字。` }
+      }
+      rates[key] = Number(value)
+    }
+    if (rates.inputCostPerMillionTokens === undefined || rates.outputCostPerMillionTokens === undefined) {
+      return { error: `请为 ${model} 的阶梯同时填写输入和输出单价。` }
+    }
+    tiers.push({
+      ...rates,
+      threshold,
+      inputCostPerMillionTokens: rates.inputCostPerMillionTokens,
+      outputCostPerMillionTokens: rates.outputCostPerMillionTokens
+    })
+  }
+  return { tiers: tiers.sort((a, b) => a.threshold - b.threshold) }
 }
 
 export function parseRows(
@@ -425,7 +497,8 @@ export function parseRows(
   for (const row of rows) {
     const typed = row.model.trim()
     const hasRates = Object.values(row.rates).some((value) => (value ?? '').trim() !== '')
-    if (!hasRates && !typed) continue
+    const hasTiers = (row.tiers ?? []).some(tierHasContent)
+    if (!hasRates && !hasTiers && !typed) continue
     if (!typed) return { error: '请输入模型 ID。' }
     if (typed === '__proto__') return { error: '模型 ID 无效。' }
     // A brand-new row may only price a model the usage records show; saved rows
@@ -435,12 +508,12 @@ export function parseRows(
     if (!model) return { error: `模型 ${typed} 未在用量记录中出现，请从下拉列表选择。` }
     if (seen.has(model.toLowerCase())) return { error: `模型 ${model} 重复。` }
     seen.add(model.toLowerCase())
-    if (!hasRates) continue
+    if (!hasRates && !hasTiers) continue
     const rates: Partial<Record<PriceKey, number>> = {}
     for (const [key, label] of priceFields) {
       const raw = row.rates[key]?.trim()
       if (!raw) continue
-      if (!/^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(raw) || !Number.isFinite(Number(raw))) {
+      if (!PRICE_PATTERN.test(raw) || !Number.isFinite(Number(raw))) {
         return { error: `${model} 的${label}单价必须是非负数字。` }
       }
       rates[key] = Number(raw)
@@ -448,11 +521,14 @@ export function parseRows(
     if (rates.inputCostPerMillionTokens === undefined || rates.outputCostPerMillionTokens === undefined) {
       return { error: `请为 ${model} 同时填写输入和输出单价。` }
     }
+    const parsedTiers = parseTierDrafts(row.tiers, model)
+    if (parsedTiers.error !== undefined) return { error: parsedTiers.error }
     const multipliers = row.multipliers ?? []
     overrides.set(model, {
       ...rates,
       inputCostPerMillionTokens: rates.inputCostPerMillionTokens,
       outputCostPerMillionTokens: rates.outputCostPerMillionTokens,
+      ...(parsedTiers.tiers.length ? { tiers: parsedTiers.tiers } : {}),
       ...(multipliers.length
         ? { multipliers, multipliersEnabled: row.multipliersEnabled !== false }
         : {})
@@ -474,6 +550,10 @@ export function applyPresetToRow(row: PriceRow, preset: PricePreset): PriceRow {
         ? '' : String(preset.cacheWriteCostPerMillionTokens)
     }
   }
+  const tiers = tierDrafts(preset.tiers)
+  // A flat preset replaces the whole ladder, exactly like a flat peak schedule.
+  if (tiers) next.tiers = tiers
+  else delete next.tiers
   const peaks = timeScheduleMultipliers(preset.multipliers)
   if (peaks.length) {
     next.multipliers = peaks
@@ -660,6 +740,7 @@ function PriceOverridesView({ initialModel, models, unpricedModels, windowModelT
   const [modelPicker, setModelPicker] = useState<{ rowId: number } | null>(null)
   const [modelActive, setModelActive] = useState(0)
   const [modelTip, setModelTip] = useState<PresetTip | null>(null)
+  const [expandedTierRows, setExpandedTierRows] = useState<readonly number[]>([])
   const nextId = useRef(0)
   const baseline = useRef<{ rows: PriceRow[]; nextId: number } | null>(null)
   const savingRef = useRef(false)
@@ -1024,10 +1105,35 @@ function PriceOverridesView({ initialModel, models, unpricedModels, windowModelT
     if (pickerRowId === row.id) closePicker(false)
     if (modelPicker?.rowId === row.id) hideModelPicker()
     if (peakTip?.rowId === row.id) setPeakTip(null)
+    setExpandedTierRows((ids) => ids.filter((id) => id !== row.id))
     setSavedHint(false)
     setRows((list) => list?.filter(({ id }) => row.id !== id) ?? null)
     if (!row.isNew) setChanged(true)
     setError('')
+  }
+  function toggleTiers(row: PriceRow) {
+    setExpandedTierRows((ids) => ids.includes(row.id)
+      ? ids.filter((id) => id !== row.id)
+      : [...ids, row.id])
+  }
+  function addTier(row: PriceRow) {
+    edit(row.id, (item) => {
+      const tiers = item.tiers ?? []
+      return {
+        ...item,
+        // A first band defaults to the usual long-context break point; later ones stay blank.
+        tiers: [...tiers, { id: nextTierId(tiers), threshold: tiers.length ? '' : '200000', rates: {} }]
+      }
+    })
+  }
+  function editTier(rowId: number, tierId: number, update: (tier: PriceTierDraft) => PriceTierDraft) {
+    edit(rowId, (item) => ({
+      ...item,
+      tiers: (item.tiers ?? []).map((tier) => tier.id === tierId ? update(tier) : tier)
+    }))
+  }
+  function removeTier(row: PriceRow, tierId: number) {
+    edit(row.id, (item) => ({ ...item, tiers: (item.tiers ?? []).filter((tier) => tier.id !== tierId) }))
   }
   function togglePeak(row: PriceRow, button: HTMLButtonElement) {
     edit(row.id, (item) => ({ ...item, multipliersEnabled: item.multipliersEnabled === false }))
@@ -1208,68 +1314,110 @@ function PriceOverridesView({ initialModel, models, unpricedModels, windowModelT
                       const pickingModelHere = modelPicker?.rowId === row.id
                       const enabled = row.multipliersEnabled !== false
                       const peaks = timeScheduleMultipliers(row.multipliers)
+                      const tiers = row.tiers ?? []
+                      const tiersOpen = expandedTierRows.includes(row.id)
                       return (
-                        <tr key={row.id}>
-                          <td>
-                            <div className="price-model-line">
-                              {row.isNew ? (
-                                <div className="price-model-combobox" onBlur={(event) => {
-                                  const next = event.relatedTarget as Node | null
-                                  if (next && (event.currentTarget.contains(next) ||
-                                      modelMenu.current?.contains(next))) return
-                                  blurModelRow(row)
-                                }}>
-                                  <input className="price-field price-model-input" aria-label="模型 ID"
-                                    role="combobox" aria-autocomplete="list" aria-expanded={pickingModelHere}
-                                    aria-controls={modelListId}
-                                    aria-activedescendant={pickingModelHere && modelCandidates.length > 0
-                                      ? modelOptionId(activeModelIndex) : undefined}
-                                    autoComplete="off"
-                                    placeholder="模型 ID" value={row.model} spellCheck={false} disabled={saving}
-                                    ref={(node) => {
-                                      if (node) modelInputs.current.set(row.id, node)
-                                      else modelInputs.current.delete(row.id)
-                                      if (node && focusRow.current === row.id && !row.model) { node.focus(); focusRow.current = null }
-                                    }}
-                                    onFocus={() => {
-                                      if (!restoringModelFocus.current && modelPicker?.rowId !== row.id) openModelPicker(row)
-                                    }}
-                                    onChange={(event) => changeModel(row, event.target.value)}
-                                    onKeyDown={(event) => onModelKeyDown(event, row)} />
-                                </div>
-                              ) : (
-                                <span className="price-model-name wrap-anywhere">{row.model}</span>
-                              )}
-                              {peaks.length ? (
-                                <button type="button" role="switch" aria-checked={enabled}
-                                  className="price-peak-pill" disabled={saving}
-                                  onPointerEnter={(event) => showRowPeakTip(row, event.currentTarget)}
-                                  onPointerLeave={() => setPeakTip(null)}
-                                  onFocus={(event) => showRowPeakTip(row, event.currentTarget)}
-                                  onBlur={() => setPeakTip(null)}
-                                  onClick={(event) => togglePeak(row, event.currentTarget)}>
-                                  <Clock size={11} aria-hidden="true" />峰谷
+                        <Fragment key={row.id}>
+                          <tr>
+                            <td>
+                              <div className="price-model-line">
+                                {row.isNew ? (
+                                  <div className="price-model-combobox" onBlur={(event) => {
+                                    const next = event.relatedTarget as Node | null
+                                    if (next && (event.currentTarget.contains(next) ||
+                                        modelMenu.current?.contains(next))) return
+                                    blurModelRow(row)
+                                  }}>
+                                    <input className="price-field price-model-input" aria-label="模型 ID"
+                                      role="combobox" aria-autocomplete="list" aria-expanded={pickingModelHere}
+                                      aria-controls={modelListId}
+                                      aria-activedescendant={pickingModelHere && modelCandidates.length > 0
+                                        ? modelOptionId(activeModelIndex) : undefined}
+                                      autoComplete="off"
+                                      placeholder="模型 ID" value={row.model} spellCheck={false} disabled={saving}
+                                      ref={(node) => {
+                                        if (node) modelInputs.current.set(row.id, node)
+                                        else modelInputs.current.delete(row.id)
+                                        if (node && focusRow.current === row.id && !row.model) { node.focus(); focusRow.current = null }
+                                      }}
+                                      onFocus={() => {
+                                        if (!restoringModelFocus.current && modelPicker?.rowId !== row.id) openModelPicker(row)
+                                      }}
+                                      onChange={(event) => changeModel(row, event.target.value)}
+                                      onKeyDown={(event) => onModelKeyDown(event, row)} />
+                                  </div>
+                                ) : (
+                                  <span className="price-model-name wrap-anywhere">{row.model}</span>
+                                )}
+                                <button type="button" className="price-tier-pill" aria-expanded={tiersOpen}
+                                  disabled={saving} onClick={() => toggleTiers(row)}>
+                                  {tiers.length ? `阶梯 ${tiers.length}` : '阶梯'}
                                 </button>
-                              ) : null}
-                            </div>
-                          </td>
-                          {priceFields.map(([key, label], index) => (
-                            <td key={key}><input className="price-field" aria-label={`${model} ${label}单价`}
-                              placeholder={index < 2 ? '—' : '可选'} inputMode="decimal" disabled={saving} value={row.rates[key] ?? ''}
-                              ref={(node) => { if (node && index === 0 && focusRow.current === row.id) { node.focus(); focusRow.current = null } }}
-                              onChange={(event) => edit(row.id, (item) => ({ ...item, rates: { ...item.rates, [key]: event.target.value } }))} /></td>
-                          ))}
-                          <td>
-                            <button type="button" className="price-preset-trigger" disabled={saving || presets.length === 0}
-                              aria-haspopup="listbox" aria-controls={presetMenuId} aria-expanded={pickingHere}
-                              onClick={(event) => openPicker(row, event.currentTarget)}>
-                              <span>选择预设</span>
-                              <ChevronDown size={13} aria-hidden="true" />
-                            </button>
-                          </td>
-                          <td><button type="button" className="icon-button" aria-label={`移除 ${model}`} title={`移除 ${model}`}
-                            disabled={saving} onClick={() => removeRow(row)}><X size={15} aria-hidden="true" /></button></td>
-                        </tr>
+                                {peaks.length ? (
+                                  <button type="button" role="switch" aria-checked={enabled}
+                                    className="price-peak-pill" disabled={saving}
+                                    onPointerEnter={(event) => showRowPeakTip(row, event.currentTarget)}
+                                    onPointerLeave={() => setPeakTip(null)}
+                                    onFocus={(event) => showRowPeakTip(row, event.currentTarget)}
+                                    onBlur={() => setPeakTip(null)}
+                                    onClick={(event) => togglePeak(row, event.currentTarget)}>
+                                    <Clock size={11} aria-hidden="true" />峰谷
+                                  </button>
+                                ) : null}
+                              </div>
+                            </td>
+                            {priceFields.map(([key, label], index) => (
+                              <td key={key}><input className="price-field" aria-label={`${model} ${label}单价`}
+                                placeholder={index < 2 ? '—' : '可选'} inputMode="decimal" disabled={saving} value={row.rates[key] ?? ''}
+                                ref={(node) => { if (node && index === 0 && focusRow.current === row.id) { node.focus(); focusRow.current = null } }}
+                                onChange={(event) => edit(row.id, (item) => ({ ...item, rates: { ...item.rates, [key]: event.target.value } }))} /></td>
+                            ))}
+                            <td>
+                              <button type="button" className="price-preset-trigger" disabled={saving || presets.length === 0}
+                                aria-haspopup="listbox" aria-controls={presetMenuId} aria-expanded={pickingHere}
+                                onClick={(event) => openPicker(row, event.currentTarget)}>
+                                <span>选择预设</span>
+                                <ChevronDown size={13} aria-hidden="true" />
+                              </button>
+                            </td>
+                            <td><button type="button" className="icon-button" aria-label={`移除 ${model}`} title={`移除 ${model}`}
+                              disabled={saving} onClick={() => removeRow(row)}><X size={15} aria-hidden="true" /></button></td>
+                          </tr>
+                          {tiersOpen && (
+                            <tr className="price-tier-subrow">
+                              <td colSpan={7}>
+                                <div className="price-tier-list">
+                                  {tiers.map((tier) => (
+                                    <div className="price-tier-line" key={tier.id}>
+                                      <label className="price-tier-threshold">
+                                        <span className="price-tier-prefix" aria-hidden="true">&gt;</span>
+                                        <input className="price-field" aria-label={`${model} 阶梯阈值`}
+                                          placeholder="200000" inputMode="numeric" autoComplete="off" spellCheck={false}
+                                          disabled={saving} value={tier.threshold}
+                                          onChange={(event) => editTier(row.id, tier.id,
+                                            (draft) => ({ ...draft, threshold: event.target.value }))} />
+                                      </label>
+                                      {priceFields.map(([key, label]) => (
+                                        <input className="price-field" key={key} aria-label={`${model} 阶梯${label}单价`}
+                                          placeholder={label} inputMode="decimal" disabled={saving}
+                                          value={tier.rates[key] ?? ''}
+                                          onChange={(event) => editTier(row.id, tier.id, (draft) => ({
+                                            ...draft, rates: { ...draft.rates, [key]: event.target.value }
+                                          }))} />
+                                      ))}
+                                      <button type="button" className="icon-button" aria-label={`移除 ${model} 阶梯`}
+                                        title={`移除 ${model} 阶梯`} disabled={saving}
+                                        onClick={() => removeTier(row, tier.id)}><X size={15} aria-hidden="true" /></button>
+                                    </div>
+                                  ))}
+                                </div>
+                                <button type="button" className="price-tier-add" disabled={saving} onClick={() => addTier(row)}>
+                                  <Plus size={12} aria-hidden="true" />添加阶梯
+                                </button>
+                              </td>
+                            </tr>
+                          )}
+                        </Fragment>
                       )
                     })}
                   </tbody>

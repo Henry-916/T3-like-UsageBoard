@@ -148,6 +148,70 @@ describe('pricing multipliers', () => {
     expect(multiplierFactor(rules, Date.parse('2027-02-01T00:00:00Z'))).toBe(1)
   })
 
+  it('supports exclusive and exact date bounds', () => {
+    const after = normalizeMultipliers([{ when: { date: { gt: '2026-11-26' } }, factor: 1.4 }])
+    expect(multiplierFactor(after, Date.parse('2026-11-26T23:59:00Z'))).toBe(1)
+    expect(multiplierFactor(after, Date.parse('2026-11-27T00:00:00Z'))).toBe(1.4)
+    const exact = normalizeMultipliers([{ when: { date: { equals: '2026-11-27' } }, factor: 1.1 }])
+    expect(multiplierFactor(exact, Date.parse('2026-11-27T12:00:00Z'))).toBe(1.1)
+    expect(multiplierFactor(exact, Date.parse('2026-11-28T12:00:00Z'))).toBe(1)
+    // A date window we cannot read must never widen into "always".
+    expect(normalizeMultipliers([{ when: { date: { around: '2026-11-27' } }, factor: 2 }])).toEqual([])
+    expect(normalizeMultipliers([{ when: { date: {} }, factor: 2 }])).toEqual([])
+  })
+
+  it('treats a three-valued AND as undecided until every part settles', () => {
+    const rules = normalizeMultipliers([{
+      when: { all: [{ utc_hours: { gte: '14:00' } }, { service_tier: { equals: 'priority' } }] },
+      factor: 2
+    }])
+    // The tier is unknown here, so the conjunction cannot be assumed to apply.
+    expect(multiplierFactor(rules, Date.parse('2026-11-27T15:00:00Z'))).toBe(1)
+    expect(multiplierFactor(rules, Date.parse('2026-11-27T15:00:00Z'), 'priority')).toBe(2)
+    expect(multiplierFactor(rules, Date.parse('2026-11-27T13:00:00Z'), 'priority')).toBe(1)
+  })
+
+  it('keeps malformed bounds instead of silently widening the rule', () => {
+    expect(normalizeMultipliers([{ when: { utc_hours: { gte: '24:00' } }, factor: 2 }])).toEqual([])
+    expect(normalizeMultipliers([{ when: { utc_hours: { gte: 'noon' } }, factor: 2 }])).toEqual([])
+    expect(normalizeMultipliers([{ when: { utc_hours: { lt: '99:99' } }, factor: 2 }])).toEqual([])
+    // An unevaluable conjunct must void the whole `all`.
+    expect(normalizeMultipliers([{
+      when: { all: [{ utc_hours: { gte: '01:00' } }, { not: { holiday: { equals: 'CN' } } }] },
+      factor: 2
+    }])).toEqual([])
+    // Negating a union that dropped a branch would turn it into a surcharge.
+    expect(normalizeMultipliers([{
+      when: { not: { any: [{ region: { in: ['us'] } }, { utc_hours: { gte: '14:00' } }] } },
+      factor: 2
+    }])).toEqual([])
+  })
+
+  it('folds an object factor.text into a scalar only when every side agrees', () => {
+    const factorOf = (text: unknown) => normalizeMultipliers([{
+      when: { utc_hours: { gte: '14:00' } }, factor: { text }
+    }])[0]?.factor
+    expect(factorOf({ input: 0.5, output: 0.5 })).toBe(0.5)
+    expect(factorOf({ input: { price: 0.5 }, output: { price: 0.5 } })).toBe(0.5)
+    // Different input and output multipliers cannot collapse into one scalar.
+    expect(factorOf({ input: 2, output: 3 })).toBeUndefined()
+    // A cache rate pointing the other way is a different schedule, not a scalar.
+    expect(factorOf({ input: { price: 0.5, cache: { read: 2 } }, output: { price: 0.5 } })).toBeUndefined()
+    expect(factorOf({ input: { price: 0.5, cache: { read: 0.25, write: 0.5 } }, output: { price: 0.5 } })).toBe(0.5)
+  })
+
+  it('never stacks an ultrafast rule on the priority rule of the same model', () => {
+    const stacked = normalizeMultipliers([
+      { when: { service_tier: { equals: 'priority' } }, factor: 2 },
+      { when: { service_tier: { equals: 'ultrafast' } }, factor: 3 }
+    ])
+    expect(multiplierFactor(stacked, reference, 'ultrafast')).toBe(3)
+    expect(multiplierFactor(stacked, reference, 'priority')).toBe(2)
+    // Without an explicit ultrafast rule the priority surcharge still applies.
+    const priorityOnly = normalizeMultipliers([{ when: { service_tier: { equals: 'priority' } }, factor: 2 }])
+    expect(multiplierFactor(priorityOnly, reference, 'ultrafast')).toBe(2)
+  })
+
   it('scales only declared token rates and keeps a missing cache price missing', () => {
     expect(scaleTokenRates({ input: 1, output: 2 }, 2)).toEqual({ input: 2, output: 4 })
     expect(scaleTokenRates({ input: 1, output: 2, cacheRead: 0.5, cacheWrite: 3, cacheWrite1h: 6 }, 2))

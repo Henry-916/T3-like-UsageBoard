@@ -59,6 +59,8 @@ function equal(a: Counters, b: Counters) {
 export async function readCodexFile(filePath: string): Promise<UsageRecord[]> {
   const records: UsageRecord[] = [];
   const occurrences = new Map<string, number>();
+  // A response id repeated inside one file is the same billed request.
+  const seenResponseIds = new Set<string>();
   // Official rollout names retain their thread ID when moved into archived_sessions.
   const namedSession = /^rollout-.+-([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})\.jsonl$/i
     .exec(basename(filePath))?.[1]?.toLowerCase();
@@ -91,6 +93,10 @@ export async function readCodexFile(filePath: string): Promise<UsageRecord[]> {
 
   function isForkCopy(timestampMs: number) {
     if (forkAnchor === null) return false;
+    // A row older than the anchor is copied ancestor history. Keep the anchor
+    // where it is: rewinding it to a copied timestamp would let the next, still
+    // older ancestor row fall outside the burst and be billed twice.
+    if (timestampMs < forkAnchor) return true;
     // Copied ancestor history is restamped within a burst; it isn't billed again.
     if (timestampMs - forkAnchor < 1000) {
       forkAnchor = timestampMs;
@@ -161,9 +167,11 @@ export async function readCodexFile(filePath: string): Promise<UsageRecord[]> {
       return;
     }
     if (payload.type === "thread_settings_applied") {
-      sawThreadSettings = true;
       const settings = asObject(payload.thread_settings);
-      if (settings) {
+      // A partial event without a tier says nothing about the tier, so it must
+      // not silently reset an established fast/ultrafast turn to standard.
+      if (settings && settings.service_tier !== undefined) {
+        sawThreadSettings = true;
         const tier = settings.service_tier;
         speed = tier === "ultrafast" ? tier : tier === "fast" || tier === "priority" ? "fast" : "standard";
       }
@@ -187,6 +195,10 @@ export async function readCodexFile(filePath: string): Promise<UsageRecord[]> {
       if (!usage || isForkCopy(timestampMs)) return;
       const responseId = payload.response_id;
       if (typeof responseId === "string" && responseId !== "") {
+        // The same request logged twice must not be billed twice, and it must
+        // not advance the baseline a second time either.
+        if (seenResponseIds.has(responseId)) return;
+        seenResponseIds.add(responseId);
         ledgerActive = true;
         for (const request of pending) {
           baseline = advance(baseline, request.usage);
@@ -244,6 +256,8 @@ export async function readCodexFile(filePath: string): Promise<UsageRecord[]> {
       if (restarted && start === sequenceStart) {
         baseline = previous;
         baselineAt = previousAt;
+        // The rolled-back snapshot also restores the requests it had absorbed.
+        pending = unreported;
         return;
       }
       const lowered = previous && fields.some((key) => cumulative[key] < previous[key]);

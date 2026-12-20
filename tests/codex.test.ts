@@ -143,6 +143,52 @@ test("carries model but only marks native OpenAI turns with their own model for 
   expect(records[2]).not.toHaveProperty("unresolvedServiceTierTurnId");
 });
 
+test("counts a repeated response ID once and keeps the ledger reconciling", async () => {
+  const records = await read([
+    meta(), context("model"),
+    event(at(2), "token_usage_record", { usage: tokens(4, 4), response_id: "response" }),
+    // The same billed request logged twice: neither a second record nor a second
+    // baseline advance.
+    event(at(3), "token_usage_record", { usage: tokens(4, 4), response_id: "response" }),
+    context("model"),
+    snapshot(5, tokens(1, 1), tokens(5, 5)),
+  ]);
+  expect(records.map((record) => [record.timestampMs, record.totals.uncachedInputTokens]))
+    .toEqual([[Date.parse(at(2)), 4], [Date.parse(at(5)), 1]]);
+  expect(new Set(records.map((record) => record.dedupeKey)).size).toBe(2);
+});
+
+test("suppresses every ancestor fork record older than the anchor, not just the first", async () => {
+  const records = await read([
+    event(at(10), "session_meta", { id: "session", forked_from_id: "parent" }), context("model"),
+    // Copied history restamped more than a second apart, all before the fork.
+    snapshot(1, tokens(2, 2), tokens(2, 2)),
+    snapshot(3, tokens(2, 2), tokens(4, 4)),
+    snapshot(5, tokens(2, 2), tokens(6, 6)),
+    snapshot(7, tokens(2, 2), tokens(8, 8)),
+    // The first turn this fork actually ran.
+    snapshot(12, tokens(2, 2), tokens(10, 10)),
+  ]);
+  expect(records.map((record) => [record.timestampMs, record.totals.uncachedInputTokens]))
+    .toEqual([[Date.parse(at(12)), 2]]);
+});
+
+test("keeps an established service tier when a settings event omits it", async () => {
+  const records = await read([
+    meta(), context("model"),
+    event(at(1), "event_msg", {
+      type: "thread_settings_applied", thread_settings: { service_tier: "fast" },
+    }),
+    // A partial update without a tier must not reset the turn back to standard.
+    event(at(2), "event_msg", {
+      type: "thread_settings_applied", thread_settings: { model: "model" },
+    }),
+    snapshot(3, tokens(1, 1), tokens(1, 1)),
+  ]);
+  expect(records).toHaveLength(1);
+  expect(records[0]?.speed).toBe("fast");
+});
+
 test("suppresses fork copies, bridges anonymous requests and honors identified ledger entries", async () => {
   const records = await read([
     meta({ forked_from_id: "parent" }), context("model"),

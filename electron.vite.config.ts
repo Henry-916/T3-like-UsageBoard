@@ -6,6 +6,28 @@ import { defineConfig } from 'electron-vite'
 // Some Electron-based IDE terminals set this for their Node subprocesses.
 delete process.env.ELECTRON_RUN_AS_NODE
 
+/**
+ * The renderer never executes zod schemas at runtime, yet it imports pure
+ * constants/helpers (`totalTokens`, `modelPriceKey`, `accountProviderOrder`)
+ * from shared files that also define top-level schemas. This tiny build-only
+ * stub keeps schema declarations constructible without bundling zod and fails
+ * loudly if renderer code ever tries to parse a schema.
+ */
+const zodStubId = '\0renderer-zod-stub'
+const zodStubSource = `
+const unsupported = () => { throw new Error('zod schemas must not be parsed in renderer') }
+const stub = new Proxy(() => {}, {
+  apply() { return stub },
+  get(_target, prop) {
+    if (prop === 'then') return undefined
+    if (prop === 'parse' || prop === 'safeParse' || prop === 'parseAsync' || prop === 'safeParseAsync') return unsupported
+    return stub
+  }
+})
+export const z = stub
+export default stub
+`
+
 export default defineConfig({
   main: {
     build: {
@@ -30,7 +52,30 @@ export default defineConfig({
   },
   preload: {},
   renderer: {
+    build: {
+      minify: 'esbuild',
+      rollupOptions: {
+        treeshake: {
+          moduleSideEffects(id) {
+            return !/shared[\\/](?:types|channelTypes|limitsTypes|automationTypes)\.ts$/.test(id)
+          }
+        }
+      }
+    },
     plugins: [
+      {
+        name: 'renderer-zod-stub',
+        apply: 'build',
+        enforce: 'pre',
+        resolveId(source: string) {
+          if (source === 'zod') return zodStubId
+          return null
+        },
+        load(id: string) {
+          if (id === zodStubId) return zodStubSource
+          return null
+        }
+      },
       react(),
       tailwindcss(),
       {

@@ -10,9 +10,11 @@ import type { RateTable } from "./pricing";
 
 export const MODELS_DEV_URL = "https://models.dev/experimental/v2.0/api.json?type=all";
 export const MODELS_DEV_FALLBACK_URL = "https://models.dev/api.json";
-export const MODELS_DEV_SNAPSHOT_VERSION = 7;
+export const MODELS_DEV_SNAPSHOT_VERSION = 8;
 
 const TTL_MS = 24 * 60 * 60 * 1000;
+/** A degraded (v1) snapshot is re-checked hourly instead of being pinned for a day. */
+const FALLBACK_TTL_MS = 60 * 60 * 1000;
 const TIMEOUT_MS = 15_000;
 const RETRY_MS = 60_000;
 
@@ -130,7 +132,10 @@ function fromSnapshotRate(row: SnapshotRate): ModelRate {
   });
   return {
     standard: tokenRates(row),
-    tiers: (row.t ?? []).map((tier) => ({ threshold: tier.n, rates: { standard: tokenRates(tier) } })),
+    // Descending order keeps `tiers.find()` on the highest matching threshold.
+    tiers: [...(row.t ?? [])]
+      .sort((a, b) => b.n - a.n)
+      .map((tier) => ({ threshold: tier.n, rates: { standard: tokenRates(tier) } })),
     multipliers: normalizeMultipliers(row.m),
   };
 }
@@ -147,11 +152,21 @@ export function buildModelsDevSnapshot(
   const root = object(document);
   if (!root) return null;
   const rows: SnapshotRate[] = [];
-  const keys: Record<string, number> = Object.create(null);
+  const rowIndex = new Map<string, number>();
+  const exactKeys = new Map<string, number>();
+  /** Provider-qualified aliases compete for one slot; two different rows void it. */
+  const aliasKeys = new Map<string, number | null>();
+  const bareExact = new Map<string, number | null>();
+  const bareCanonical = new Map<string, number | null>();
   const catalog: ModelsDevSnapshot["catalog"] = Object.create(null);
-  const bare = new Map<string, number | null>();
   const adoption: Record<string, number> = Object.create(null);
   let priced = 0;
+
+  const claim = (target: Map<string, number | null>, key: string, index: number) => {
+    const held = target.get(key);
+    if (held === undefined) target.set(key, index);
+    else if (held !== index) target.set(key, null);
+  };
 
   for (const [rawProviderId, rawProvider] of Object.entries(root)) {
     const providerId = text(rawProviderId)?.toLowerCase();
@@ -170,23 +185,23 @@ export function buildModelsDevSnapshot(
       const rate = readModelRate(model.cost);
       if (!rate) continue;
       const id = text(model.id)?.toLowerCase();
-      const index = rows.length;
-      rows.push(toSnapshotRate(rate));
-      priced++;
-      // Exact provider keys always win over a generated canonical alias.
-      keys[`${providerId}/${modelId}`] = index;
-      if (id) keys[`${providerId}/${id}`] = index;
-      if (canonical && canonical.owner === providerId) {
-        const key = `${providerId}/${canonical.slug}`;
-        if (!(key in keys)) keys[key] = index;
+      // Aliases that resolve to identical prices share one row instead of voiding each other.
+      const snapshotRate = toSnapshotRate(rate);
+      const rowKey = JSON.stringify(snapshotRate);
+      let index = rowIndex.get(rowKey);
+      if (index === undefined) {
+        index = rows.length;
+        rows.push(snapshotRate);
+        rowIndex.set(rowKey, index);
       }
+      priced++;
+      // Exact provider keys are recorded during the walk; aliases fill the gaps after it.
+      exactKeys.set(`${providerId}/${modelId}`, index);
+      if (id && id !== modelId) claim(aliasKeys, `${providerId}/${id}`, index);
+      if (canonical?.owner === providerId) claim(aliasKeys, `${providerId}/${canonical.slug}`, index);
       if (FIRST_PARTY_PROVIDERS.has(providerId)) {
-        for (const bareKey of [modelId, canonical?.owner === providerId ? canonical.slug : undefined]) {
-          if (!bareKey) continue;
-          const held = bare.get(bareKey);
-          if (held === undefined) bare.set(bareKey, index);
-          else if (held !== index) bare.set(bareKey, null);
-        }
+        claim(bareExact, modelId, index);
+        if (canonical?.owner === providerId) claim(bareCanonical, canonical.slug, index);
       }
       if (PRESET_PROVIDER_IDS.has(providerId)) {
         const entry: SnapshotCatalogModel = {};
@@ -201,9 +216,12 @@ export function buildModelsDevSnapshot(
     }
   }
 
-  for (const [key, index] of bare) {
-    if (index !== null) keys[key] = index;
-  }
+  const keys: Record<string, number> = Object.create(null);
+  for (const [key, index] of exactKeys) keys[key] = index;
+  for (const [key, index] of aliasKeys) if (index !== null && !(key in keys)) keys[key] = index;
+  for (const [key, index] of bareCanonical) if (index !== null && !(key in keys)) keys[key] = index;
+  // An exact first-party id always beats a same-vendor canonical alias.
+  for (const [key, index] of bareExact) if (index !== null) keys[key] = index;
   if (!priced) return null;
   return {
     version: MODELS_DEV_SNAPSHOT_VERSION,
@@ -334,7 +352,8 @@ async function download(etag?: string): Promise<{ snapshot: ModelsDevSnapshot } 
     const snapshot = buildModelsDevSnapshot(document, {
       source: url,
       fetchedAt: new Date().toISOString(),
-      ...(result.etag ? { etag: result.etag } : {}),
+      // A degraded feed's ETag must never be replayed against the v2 endpoint.
+      ...(index === 0 && result.etag ? { etag: result.etag } : {}),
     });
     if (snapshot) return { snapshot };
   }
@@ -354,7 +373,13 @@ const unsaved = new Map<string, ModelsDevSnapshot>();
 
 function isFresh(snapshot: ModelsDevSnapshot, at: number): boolean {
   const age = at - Date.parse(snapshot.fetchedAt);
-  return age >= 0 && age < TTL_MS;
+  const ttl = snapshot.source === MODELS_DEV_FALLBACK_URL ? FALLBACK_TTL_MS : TTL_MS;
+  return age >= 0 && age < ttl;
+}
+
+/** Only a main-source ETag may drive a conditional request. */
+function conditionalEtag(snapshot: ModelsDevSnapshot | null): string | undefined {
+  return snapshot?.source === MODELS_DEV_URL ? snapshot.etag : undefined;
 }
 
 /** Keep a refreshed snapshot when the write fails instead of pretending it landed. */
@@ -409,7 +434,7 @@ export async function loadModelsDevSnapshot({
     recent.set(cachePath, cached);
     if (isFresh(cached, now())) return cached;
     if (!pending.has(cachePath) && now() >= (retryAfter.get(cachePath) ?? 0)) {
-      void refresh(cachePath, cached.etag, now);
+      void refresh(cachePath, conditionalEtag(cached), now);
     }
     return cached;
   }
@@ -420,7 +445,7 @@ export async function loadModelsDevSnapshot({
     fromBundle.add(cachePath);
   }
   if (!pending.has(cachePath) && now() >= (retryAfter.get(cachePath) ?? 0)) {
-    void refresh(cachePath, bundled?.etag, now);
+    void refresh(cachePath, conditionalEtag(bundled), now);
   }
   return bundled;
 }

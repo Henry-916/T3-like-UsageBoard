@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
-import { stopAntigravityForSwitch, stopCodexForSwitch, type WindowsSwitchProcessRunner } from '../src/main/accounts/windowsSwitchProcesses'
+import {
+  resolveWindowsLaunchCommand, stopAntigravityForSwitch, stopCodexForSwitch,
+  type WindowsSwitchProcessRunner
+} from '../src/main/accounts/windowsSwitchProcesses'
 
 type ProcessList = Awaited<ReturnType<WindowsSwitchProcessRunner['query']>>
 const local = 'C:\\Users\\fixture\\AppData\\Local'
@@ -97,5 +100,27 @@ describe('Windows switch process control', () => {
     expect(runner.killTree).toHaveBeenCalledExactlyOnceWith(1)
     expect(runner.launch).toHaveBeenCalledTimes(1)
     expect(runner.query).toHaveBeenCalledTimes(3)
+  })
+
+  it('detaches parameterless GUI relaunches through explorer.exe', () => {
+    const antigravity = `${local}\\Programs\\antigravity\\Antigravity.exe`
+    const codex = `${local}\\Programs\\Codex\\Codex.exe`
+    for (const executable of [antigravity, codex]) {
+      const command = resolveWindowsLaunchCommand(executable, [])
+      expect(command.executable).toMatch(/\\explorer\.exe$/i)
+      expect(command.args).toEqual([executable])
+    }
+  })
+
+  it('keeps parameterized and explorer launches unchanged', () => {
+    const executable = `${local}\\Programs\\antigravity\\Antigravity.exe`
+    expect(resolveWindowsLaunchCommand(executable, ['--flag'])).toEqual({
+      executable, args: ['--flag']
+    })
+    const explorer = 'C:\\Windows\\explorer.exe'
+    expect(resolveWindowsLaunchCommand(explorer, [])).toEqual({ executable: explorer, args: [] })
+    expect(resolveWindowsLaunchCommand(explorer, ['shell:AppsFolder\\OpenAI.CodexFixture_abc!App'])).toEqual({
+      executable: explorer, args: ['shell:AppsFolder\\OpenAI.CodexFixture_abc!App']
+    })
   })
 })

@@ -2,7 +2,6 @@ import type {
   AnyChannelDefinition, ChannelCatalogEntry, ChannelCurrency, ChannelDefinition, ChannelIssue,
   ChannelInstanceState, ChannelPluginCategory, ChannelsReport, LocalLedgerInstanceConfig, QuotaMetric
 } from '../shared/channelTypes'
-import { isLocalUsageLedgerDefinition } from '../shared/channelTypes'
 
 /**
  * SPEC 025 §2.5 — renderer-side projections for external channels.
@@ -27,7 +26,7 @@ export type LocalLedgerChannelDefinition = Extract<AnyChannelDefinition, { kind:
 export function isLocalChannelDefinition(
   definition: AnyChannelDefinition
 ): definition is LocalLedgerChannelDefinition {
-  return isLocalUsageLedgerDefinition(definition)
+  return 'kind' in definition && definition.kind === 'local_usage_ledger'
 }
 
 /* --------------------------------------------------------------------------------------------

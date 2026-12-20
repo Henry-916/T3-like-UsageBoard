@@ -9,6 +9,11 @@ import type { UsageWorkerFetchAnswer, UsageWorkerFetchRequest, UsageWorkerMessag
 
 /** A hidden main window with no usage request for this long lets the worker drain. */
 export const USAGE_IDLE_DRAIN_MS = 5 * 60 * 1000
+/**
+ * A worker woken only by background requests while the main window stays
+ * hidden drains this fast, so it never lingers until the next 5-minute poll.
+ */
+export const USAGE_BACKGROUND_IDLE_DRAIN_MS = 45_000
 /** A drain that cannot confirm in time keeps the worker: a shard write is never killed. */
 export const USAGE_DRAIN_TIMEOUT_MS = 30 * 1000
 /**
@@ -35,6 +40,7 @@ export interface UsageClientOptions {
   /** Test seam for the `./worker?nodeWorker` factory. */
   startWorker?: (workerData: UsageWorkerData) => Worker
   idleDrainMs?: number
+  backgroundIdleDrainMs?: number
   drainTimeoutMs?: number
   drainRetryMs?: number
 }
@@ -51,6 +57,7 @@ type DrainOutcome = 'drained' | 'cancelled' | 'timeout'
 
 export function createUsageClient(userData: string, bundledSnapshot: string, options: UsageClientOptions = {}) {
   const idleDrainMs = options.idleDrainMs ?? USAGE_IDLE_DRAIN_MS
+  const backgroundIdleDrainMs = options.backgroundIdleDrainMs ?? USAGE_BACKGROUND_IDLE_DRAIN_MS
   const drainTimeoutMs = options.drainTimeoutMs ?? USAGE_DRAIN_TIMEOUT_MS
   const drainRetryMs = options.drainRetryMs ?? USAGE_DRAIN_RETRY_MS
   const factory = options.startWorker ?? ((data: UsageWorkerData) =>
@@ -72,6 +79,8 @@ export function createUsageClient(userData: string, bundledSnapshot: string, opt
   /** Bumped for every started worker; a drain echoes it back with its ack. */
   let generation = 0
   let visible = false
+  /** The live worker was started while hidden for background requests only. */
+  let backgroundOnly = false
   /** Generation whose warmup was requested; each new generation warms once. */
   let warmedGeneration = 0
   let activeRequests = 0
@@ -129,6 +138,7 @@ export function createUsageClient(userData: string, bundledSnapshot: string, opt
       closed = true
       if (worker !== instance) return
       worker = undefined
+      backgroundOnly = false
       failDrains()
       rejectPending()
     }
@@ -181,7 +191,9 @@ export function createUsageClient(userData: string, bundledSnapshot: string, opt
         continue
       }
       if (worker) return worker
-      return (worker = start())
+      const instance = start()
+      backgroundOnly = !visible
+      return (worker = instance)
     }
   }
 
@@ -189,16 +201,17 @@ export function createUsageClient(userData: string, bundledSnapshot: string, opt
    * Re-arm the idle window: only a hidden window with no request in flight is
    * ever drained, and a drain already running owns the next step.
    */
-  function settleIdle(delay = idleDrainMs): void {
+  function settleIdle(delay?: number): void {
     if (idleTimer !== undefined) {
       clearTimeout(idleTimer)
       idleTimer = undefined
     }
     if (visible || stopped || terminating || draining || activeRequests > 0 || !worker) return
+    const drainDelay = delay ?? (backgroundOnly ? backgroundIdleDrainMs : idleDrainMs)
     idleTimer = setTimeout(() => {
       idleTimer = undefined
       void drainAndRecycle()
-    }, delay)
+    }, drainDelay)
     unref(idleTimer)
   }
 
@@ -224,6 +237,7 @@ export function createUsageClient(userData: string, bundledSnapshot: string, opt
 
   async function terminate(instance: Worker): Promise<void> {
     worker = undefined
+    backgroundOnly = false
     failDrains()
     rejectPending()
     try {
@@ -260,7 +274,7 @@ export function createUsageClient(userData: string, bundledSnapshot: string, opt
     } finally {
       draining = undefined
     }
-    if (outcome === 'timeout') settleIdle(drainRetryMs)
+    if (outcome === 'timeout') settleIdle(backgroundOnly ? backgroundIdleDrainMs : drainRetryMs)
     else if (outcome === 'cancelled') settleIdle()
   }
 
@@ -370,12 +384,16 @@ export function createUsageClient(userData: string, bundledSnapshot: string, opt
      */
     setMainVisible(next: boolean): void {
       if (stopped || next === visible) {
-        if (next && !stopped) void warm()
+        if (next && !stopped) {
+          backgroundOnly = false
+          void warm()
+        }
         return
       }
       visible = next
       activityEpoch++
       if (next) {
+        backgroundOnly = false
         if (idleTimer !== undefined) {
           clearTimeout(idleTimer)
           idleTimer = undefined
@@ -394,6 +412,7 @@ export function createUsageClient(userData: string, bundledSnapshot: string, opt
       }
       const instance = worker
       worker = undefined
+      backgroundOnly = false
       failDrains()
       rejectPending()
       if (instance) {

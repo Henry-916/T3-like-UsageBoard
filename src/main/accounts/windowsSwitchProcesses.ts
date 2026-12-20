@@ -28,6 +28,24 @@ const fallbackCodexAppId = 'OpenAI.Codex_2p2nqsd0c76g0!App'
 const run = promisify(execFile)
 const system = (executable: string) => win32.join(process.env.SystemRoot ?? 'C:\\Windows', executable)
 
+export interface WindowsLaunchCommand {
+  executable: string
+  args: string[]
+}
+
+/**
+ * A parameterless GUI relaunch goes through the shell so the restarted app is
+ * parented by explorer.exe instead of this app's process tree. Explorer itself
+ * and every parameterized launch keep their original command line.
+ */
+export function resolveWindowsLaunchCommand(executable: string, args: string[]): WindowsLaunchCommand {
+  const isExplorer = win32.basename(executable).toLowerCase() === 'explorer.exe'
+  if (args.length === 0 && !isExplorer) {
+    return { executable: system('explorer.exe'), args: [executable] }
+  }
+  return { executable, args }
+}
+
 async function powershell(script: string): Promise<string> {
   const command = `$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); ${script}`
   const { stdout } = await run(system('System32\\WindowsPowerShell\\v1.0\\powershell.exe'),
@@ -56,8 +74,9 @@ const windowsRunner: WindowsSwitchProcessRunner = {
     return await powershell("(Get-StartApps | Where-Object AppID -like 'OpenAI.Codex*!App' | Select-Object -First 1).AppID") || undefined
   },
   async launch(executable, args) {
+    const command = resolveWindowsLaunchCommand(executable, args)
     await new Promise<void>((resolve, reject) => {
-      const child = spawn(executable, args, { detached: true, stdio: 'ignore', windowsHide: true })
+      const child = spawn(command.executable, command.args, { detached: true, stdio: 'ignore', windowsHide: true })
       child.once('error', reject)
       child.once('spawn', () => { child.unref(); resolve() })
     })

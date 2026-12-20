@@ -21,6 +21,11 @@ function isModel(model: unknown): model is string {
   return typeof model === "string" && model !== "" && model !== "<synthetic>";
 }
 
+/** An empty or blank id is no id at all: `":".concat` would collide unrelated rows. */
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim() !== "" ? value : null;
+}
+
 function parseClaudeRecord(value: unknown): UsageRecord[] {
   const record = asObject(value);
   if (record?.type !== "assistant") return [];
@@ -30,8 +35,8 @@ function parseClaudeRecord(value: unknown): UsageRecord[] {
   const timestampMs = parseTimestampMs(record.timestamp);
   if (!usage || !isModel(model) || timestampMs === null) return [];
 
-  const messageId = typeof message?.id === "string" ? message.id : null;
-  const requestId = typeof record.requestId === "string" ? record.requestId : null;
+  const messageId = nonEmptyString(message?.id);
+  const requestId = nonEmptyString(record.requestId);
   const dedupeKey =
     messageId === null && requestId === null ? null : `${messageId ?? ""}:${requestId ?? ""}`;
   const cost = record.costUSD;
@@ -42,7 +47,8 @@ function parseClaudeRecord(value: unknown): UsageRecord[] {
     sessionId: typeof record.sessionId === "string" ? record.sessionId : "",
     ...tokens(usage),
     speed: usage.speed === "fast" ? "fast" : "standard",
-    reportedCostUsd: typeof cost === "number" && Number.isFinite(cost) ? cost : null,
+    // A negative report is not a price: keep it unknown instead of lowering totals.
+    reportedCostUsd: typeof cost === "number" && Number.isFinite(cost) && cost >= 0 ? cost : null,
     dedupeKey,
   };
 

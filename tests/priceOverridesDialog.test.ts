@@ -1,6 +1,7 @@
 import { isValidElement, type ReactElement, type ReactNode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { filterPricePresets, filterModelCandidates, parseRows, applyPresetToRow, PriceOverridesDialog, PriceOverridesPanel } from '../src/renderer/components/PriceOverridesDialog'
+import type { PriceRow, PriceTierDraft } from '../src/renderer/components/PriceOverridesDialog'
 import { UsageDialog } from '../src/renderer/components/UsageDialog'
 import type { PricePreset, PricingSettings } from '../src/shared/types'
 
@@ -86,6 +87,8 @@ type TestProps = {
   tabIndex?: number
   value?: string
   list?: string
+  colSpan?: number
+  inputMode?: string
   style?: Record<string, unknown>
   ref?: { current: unknown } | ((node: unknown) => void)
   onChange?: (event: { target: { value: string } }) => void
@@ -1572,5 +1575,147 @@ describe('PriceOverridesPanel inside the settings window', () => {
     })
     expect(body.closest).toHaveBeenCalledWith('.settings-content')
     expect(body.addEventListener.mock.calls.some(([type]) => type === 'scroll')).toBe(true)
+  })
+})
+
+describe('PriceOverridesDialog custom tiers', () => {
+  const tiers = [
+    { threshold: 200000, inputCostPerMillionTokens: 6, outputCostPerMillionTokens: 12, cacheReadCostPerMillionTokens: 0.6 },
+    { threshold: 100000, inputCostPerMillionTokens: 4, outputCostPerMillionTokens: 8, cacheWriteCostPerMillionTokens: 4 }
+  ]
+
+  function tierRow(model: string, drafts: PriceTierDraft[], rates = {
+    inputCostPerMillionTokens: '1', outputCostPerMillionTokens: '2'
+  }): PriceRow {
+    return { id: 0, model, rates, tiers: drafts }
+  }
+
+  it('imports a preset ladder lowest-first and clears it for a flat preset', () => {
+    const row = applyPresetToRow({ id: 1, model: 'custom/deepseek', rates: {} }, { ...presets[0]!, tiers })
+    expect(row.tiers).toEqual([
+      { id: 0, threshold: '100000',
+        rates: { inputCostPerMillionTokens: '4', outputCostPerMillionTokens: '8', cacheWriteCostPerMillionTokens: '4' } },
+      { id: 1, threshold: '200000',
+        rates: { inputCostPerMillionTokens: '6', outputCostPerMillionTokens: '12', cacheReadCostPerMillionTokens: '0.6' } }
+    ])
+    expect(applyPresetToRow(row, presets[1]!)).toEqual({
+      id: 1, model: 'custom/deepseek',
+      rates: {
+        inputCostPerMillionTokens: '3', outputCostPerMillionTokens: '4',
+        cacheReadCostPerMillionTokens: '', cacheWriteCostPerMillionTokens: ''
+      }
+    })
+  })
+
+  it('validates tier drafts and saves only complete bands, ascending by threshold', () => {
+    expect(parseRows([tierRow('custom/deepseek', [{ id: 0, threshold: '12k', rates: { inputCostPerMillionTokens: '3', outputCostPerMillionTokens: '4' } }])]))
+      .toEqual({ error: 'custom/deepseek 的阶梯阈值必须是正整数。' })
+    expect(parseRows([tierRow('custom/deepseek', [{ id: 0, threshold: '1.5', rates: { inputCostPerMillionTokens: '3', outputCostPerMillionTokens: '4' } }])]))
+      .toEqual({ error: 'custom/deepseek 的阶梯阈值必须是正整数。' })
+    expect(parseRows([tierRow('custom/deepseek', [
+      { id: 0, threshold: '100000', rates: { inputCostPerMillionTokens: '3', outputCostPerMillionTokens: '4' } },
+      { id: 1, threshold: '100000', rates: { inputCostPerMillionTokens: '5', outputCostPerMillionTokens: '6' } }
+    ])])).toEqual({ error: 'custom/deepseek 的阶梯阈值 100000 重复。' })
+    expect(parseRows([tierRow('custom/deepseek', [{ id: 0, threshold: '100000', rates: { inputCostPerMillionTokens: '3' } }])]))
+      .toEqual({ error: '请为 custom/deepseek 的阶梯同时填写输入和输出单价。' })
+    expect(parseRows([tierRow('custom/deepseek', [{
+      id: 0, threshold: '100000',
+      rates: { inputCostPerMillionTokens: '3', outputCostPerMillionTokens: '4', cacheReadCostPerMillionTokens: 'n/a' }
+    }])])).toEqual({ error: 'custom/deepseek 的阶梯缓存读取单价必须是非负数字。' })
+
+    // A blank draft is skipped, the bands are stored ascending, and a flat row carries no `tiers`.
+    expect(parseRows([tierRow('custom/deepseek', [
+      { id: 0, threshold: '200000', rates: { inputCostPerMillionTokens: '6', outputCostPerMillionTokens: '12' } },
+      { id: 1, threshold: '', rates: {} },
+      { id: 2, threshold: '100000', rates: { inputCostPerMillionTokens: '4', outputCostPerMillionTokens: '8', cacheReadCostPerMillionTokens: '0.4' } }
+    ])])).toEqual({
+      settings: {
+        priceOverrides: {
+          'custom/deepseek': {
+            inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 2,
+            tiers: [
+              { threshold: 100000, inputCostPerMillionTokens: 4, outputCostPerMillionTokens: 8, cacheReadCostPerMillionTokens: 0.4 },
+              { threshold: 200000, inputCostPerMillionTokens: 6, outputCostPerMillionTokens: 12 }
+            ]
+          }
+        }
+      }
+    })
+    expect(parseRows([tierRow('custom/deepseek', [])])).toEqual({
+      settings: { priceOverrides: { 'custom/deepseek': { inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 2 } } }
+    })
+  })
+
+  it('expands a tier editor under its row and saves the ladder without touching the seven columns', async () => {
+    const save = mockApi(Promise.resolve(presets), {
+      priceOverrides: {
+        'custom/deepseek': {
+          inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 2,
+          tiers: [{ threshold: 200000, inputCostPerMillionTokens: 3, outputCostPerMillionTokens: 4 }]
+        },
+        'custom/flat': { inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 2 }
+      }
+    })
+    renderPanel()
+    await Promise.resolve()
+    let nodes = renderPanel()
+    expect(nodes.filter(({ type }) => type === 'col')).toHaveLength(7)
+    expect(nodes.filter(({ type }) => type === 'th')).toHaveLength(7)
+    const pills = () => nodes.filter(({ props }) => props.className === 'price-tier-pill')
+    expect(pills().map(({ props }) => props.children)).toEqual(['阶梯 1', '阶梯'])
+    expect(pills().map(({ props }) => props['aria-expanded'])).toEqual([false, false])
+    expect(nodes.some(({ props }) => props.className === 'price-tier-subrow')).toBe(false)
+    expect(footerButton(nodes, '保存').props.disabled).toBe(true)
+
+    pills()[0]!.props.onClick!({ currentTarget: {} as HTMLButtonElement })
+    nodes = renderPanel()
+    expect(pills()[0]!.props['aria-expanded']).toBe(true)
+    expect(pills()[1]!.props['aria-expanded']).toBe(false)
+    const cell = elements(nodes.find(({ props }) => props.className === 'price-tier-subrow')!.props.children)[0]!
+    expect(cell.type).toBe('td')
+    expect(cell.props.colSpan).toBe(7)
+    const field = (label: string) => nodes.filter(({ props }) => props['aria-label'] === label)
+    expect(field('custom/deepseek 阶梯阈值')[0]!.props)
+      .toMatchObject({ value: '200000', placeholder: '200000', inputMode: 'numeric' })
+    expect(field('custom/deepseek 阶梯输入单价').map(({ props }) => [props.value, props.placeholder, props.inputMode]))
+      .toEqual([['3', '输入', 'decimal']])
+    expect(field('custom/deepseek 阶梯输出单价').map(({ props }) => props.value)).toEqual(['4'])
+    expect(nodes.filter(({ props }) => props['aria-label'] === '移除 custom/deepseek 阶梯')).toHaveLength(1)
+    // Expanding the editor alone is not an unsaved change.
+    expect(footerButton(nodes, '保存').props.disabled).toBe(true)
+
+    nodes.find(({ type, props }) => type === 'button' && props.className === 'price-tier-add')!
+      .props.onClick!({ currentTarget: {} as HTMLButtonElement })
+    nodes = renderPanel()
+    expect(pills()[0]!.props.children).toBe('阶梯 2')
+    expect(field('custom/deepseek 阶梯阈值').map(({ props }) => props.value)).toEqual(['200000', ''])
+    // A new band is a real change the form will save.
+    expect(footerButton(nodes, '保存').props.disabled).toBe(false)
+
+    field('custom/deepseek 阶梯阈值')[1]!.props.onChange!({ target: { value: '300000' } })
+    nodes = renderPanel()
+    field('custom/deepseek 阶梯输入单价')[1]!.props.onChange!({ target: { value: '5' } })
+    nodes = renderPanel()
+    field('custom/deepseek 阶梯输出单价')[1]!.props.onChange!({ target: { value: '6' } })
+    nodes = renderPanel()
+    footerButton(nodes, '保存').props.onClick!({ currentTarget: {} as HTMLButtonElement })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(save).toHaveBeenCalledOnce()
+    expect(save.mock.calls[0]![0]).toEqual({
+      priceOverrides: {
+        'custom/deepseek': {
+          inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 2,
+          tiers: [
+            { threshold: 200000, inputCostPerMillionTokens: 3, outputCostPerMillionTokens: 4 },
+            { threshold: 300000, inputCostPerMillionTokens: 5, outputCostPerMillionTokens: 6 }
+          ]
+        },
+        'custom/flat': { inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 2 }
+      }
+    })
+    nodes = renderPanel()
+    expect(nodes.filter(({ type }) => type === 'col')).toHaveLength(7)
+    expect(nodes.filter(({ type }) => type === 'th')).toHaveLength(7)
   })
 })

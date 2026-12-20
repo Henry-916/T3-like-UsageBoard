@@ -135,6 +135,20 @@ async function readShard(userData: string, provider: UsageProviderKind): Promise
   return { found: true, valid: true, entries }
 }
 
+/**
+ * Read one provider shard only. Another provider's shard (especially a huge
+ * Antigravity shard) is never opened by this path.
+ */
+export async function readProviderScanCache(
+  userData: string,
+  provider: UsageProviderKind
+): Promise<{ entries: Map<string, ScanCacheEntry>; valid: boolean }> {
+  const shard = await readShard(userData, provider)
+  const entries = new Map<string, ScanCacheEntry>()
+  for (const [key, entry] of shard.entries) entries.set(key, entry)
+  return { entries, valid: shard.found && shard.valid }
+}
+
 /** Import a v4 monolith only for providers that have no shard yet. */
 async function readLegacy(userData: string): Promise<[string, ScanCacheEntry][] | undefined> {
   let raw: unknown

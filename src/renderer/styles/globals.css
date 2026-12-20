@@ -5,7 +5,7 @@
   src: url("../assets/fonts/SourceHanSerifSC-VF.otf.woff2") format("woff2");
   font-weight: 200 900;
   font-style: normal;
-  font-display: block;
+  font-display: swap;
 }
 
 @theme static {
@@ -640,6 +640,52 @@ button:disabled { cursor: default; }
 }
 .price-peak-pill[aria-checked="false"] { color: var(--color-subtle); opacity: .62; }
 .price-peak-pill:disabled { opacity: .45; }
+.price-tier-pill {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 3px;
+  height: 21px;
+  padding: 0 7px;
+  border: 1px solid #ffffff29;
+  border-radius: 999px;
+  background: var(--control);
+  color: var(--color-ink);
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+}
+.price-tier-pill:hover:not(:disabled) { background: var(--control-active); border-color: #ffffff45; }
+.price-tier-pill[aria-expanded="true"] { border-color: #ffffff52; background: #2b2b30; }
+.price-tier-pill:disabled { opacity: .45; }
+.price-tier-subrow > td { padding-top: 0; }
+.price-tier-list { display: flex; flex-direction: column; gap: 6px; }
+.price-tier-line {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) repeat(4, minmax(0, 1fr)) 28px;
+  align-items: center;
+  gap: 6px;
+}
+.price-tier-threshold { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.price-tier-prefix { flex: none; color: var(--color-subtle); font-size: 12px; font-variant-numeric: tabular-nums; }
+.price-tier-threshold .price-field { min-width: 0; }
+.price-tier-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 24px;
+  margin-top: 6px;
+  padding: 0 8px;
+  border: 1px solid #ffffff29;
+  border-radius: 5px;
+  background: var(--control);
+  color: var(--color-subtle);
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+}
+.price-tier-add:hover:not(:disabled) { color: var(--color-ink); background: var(--control-active); }
+.price-tier-add:disabled { opacity: .45; }
 .price-peak-tip {
   position: fixed;
   z-index: 30;

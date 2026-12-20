@@ -14,7 +14,7 @@ export interface WindowsCredential {
  */
 export const WINDOWS_CREDENTIAL_REQUEST_TIMEOUT_MS = 15_000
 /** Tray-idle reclaim: a helper with no request for this long releases its PowerShell process. */
-export const WINDOWS_CREDENTIAL_IDLE_TIMEOUT_MS = 5 * 60_000
+export const WINDOWS_CREDENTIAL_IDLE_TIMEOUT_MS = 45_000
 const HELPER_CLOSE_GRACE_MS = 2_000
 /** A generation that buffers more than this without a frame boundary is desynchronized. */
 const MAX_FRAME_CHARS = 1_048_576

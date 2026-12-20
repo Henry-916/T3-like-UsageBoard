@@ -191,6 +191,41 @@ test("keeps the first dimensions and the largest channel values across an append
   }
 });
 
+test("keeps rows with empty message and request ids apart instead of merging them", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "usage-claude-"));
+  try {
+    const file = join(dir, "claude.jsonl");
+    const anonymous = (input: number) => JSON.stringify({
+      type: "assistant", timestamp, sessionId: "session", requestId: "",
+      message: { id: "", model: "claude-executor", usage: { input_tokens: input, output_tokens: 1 } },
+    });
+    await writeFile(file, `${anonymous(10)}\n${anonymous(20)}\n`);
+    const records = await readClaudeFile(file);
+    // `":"` would make two unrelated anonymous rows one merged record.
+    expect(records.map((record) => record.dedupeKey)).toEqual([null, null]);
+    expect(records.map((record) => record.totals.uncachedInputTokens)).toEqual([10, 20]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("drops a negative reported cost instead of lowering the totals", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "usage-claude-"));
+  try {
+    const file = join(dir, "claude.jsonl");
+    const priced = (id: string, costUSD: number) => JSON.stringify({
+      type: "assistant", timestamp, sessionId: "session", requestId: `req-${id}`, costUSD,
+      message: { id, model: "claude-executor", usage: { input_tokens: 10, output_tokens: 1 } },
+    });
+    await writeFile(file, [priced("negative", -1), priced("zero", 0), priced("positive", 0.25)]
+      .join("\n"));
+    const records = await readClaudeFile(file);
+    expect(records.map((record) => record.reportedCostUsd)).toEqual([null, 0, 0.25]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("rereads the whole file when the committed region was truncated", async () => {
   const dir = await mkdtemp(join(tmpdir(), "usage-claude-"));
   try {

@@ -131,9 +131,29 @@ export function project(source: string, shape: Shape, jsonc: boolean): unknown {
   return result;
 }
 
+/** A nested condition tree: validated at every depth, decoded as plain JSON. */
+const condition: Shape = {};
+const conditionValue: Shape = { union: ["string", "number", condition] };
+condition.entries = conditionValue;
+condition.items = conditionValue;
+
+const writeTable: Shape = {
+  union: ["number", { fields: { "5m": "number", "30m": "number", "1h": "number", "12h": "number" } }],
+};
+const cacheShape: Shape = {
+  fields: {
+    read: "number", write: writeTable,
+    explicit: { fields: { read: "number", write: writeTable } },
+  },
+};
+const factorShape: Shape = { union: ["number", { fields: { text: "number" } }] };
+const multiplierList: Shape = { items: { fields: { when: condition, factor: factorShape } } };
+const overrideShape: Shape = { fields: { when: condition, price: "number", cache: cacheShape } };
+const textSide: Shape = { fields: { price: "number", cache: cacheShape, overrides: { items: overrideShape } } };
+
 const amounts: Record<string, Shape> = {
   input: "number", output: "number", cache_read: "number", cache_write: "number",
-  cache: { fields: { read: "number", write: "number" } },
+  cache: cacheShape,
 };
 const tier: Shape = {
   fields: {
@@ -142,7 +162,14 @@ const tier: Shape = {
 };
 const cost: Shape = {
   items: tier,
-  fields: { ...amounts, tiers: { items: tier }, context_over_200k: { fields: amounts } },
+  fields: {
+    ...amounts,
+    tiers: { items: tier },
+    context_over_200k: { fields: amounts },
+    // A hand-written v2 block keeps its 1h write prices and peak multipliers.
+    text: { fields: { input: textSide, output: textSide, multipliers: multiplierList } },
+    multipliers: multiplierList,
+  },
 };
 const providers: Shape = { entries: { fields: { models: { entries: { fields: { id: "string", cost } } } } } };
 const config: Shape = { fields: { provider: providers, providers } };

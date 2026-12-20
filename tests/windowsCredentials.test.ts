@@ -364,7 +364,8 @@ describe.skipIf(process.platform !== 'win32')('Antigravity credential helper tra
     expect(children[0].killed).toBe(true)
   })
 
-  it('reclaims an idle helper after five minutes without a request', async () => {
+  it('reclaims an idle helper after 45 seconds without a request', async () => {
+    expect(WINDOWS_CREDENTIAL_IDLE_TIMEOUT_MS).toBe(45_000)
     vi.useFakeTimers()
     await readAntigravityCredential()
     expect(children[0].killed).toBe(false)

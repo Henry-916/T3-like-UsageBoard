@@ -6,7 +6,8 @@ import { describe, expect, it } from "vitest";
 import { buildModelsDevSnapshot, type SnapshotRate } from "../src/main/usage/modelsDev";
 
 // A purely synthetic catalog: the shapes matter (read-only, declared write, flat
-// array, context tier), the numbers do not describe any real vendor.
+// array, context tier, v1 ladder, partial v2 ladder), the numbers do not
+// describe any real vendor.
 const catalog = {
   deepseek: {
     models: {
@@ -16,6 +17,18 @@ const catalog = {
         release_date: "2026-01-01",
         modalities: { output: ["text"] },
         cost: { text: { input: { price: 10, cache: { read: 1 } }, output: { price: 20 } } },
+      },
+      "v1-tiers": {
+        id: "v1-tiers",
+        canonical_id: "deepseek/v1-tiers",
+        cost: {
+          input: 10,
+          output: 20,
+          cache_read: 1,
+          cache_write: 2,
+          context_over_200k: { input: 15, output: 30 },
+          tiers: [{ tier: { type: "context", size: 300000 }, input: 30, output: 60 }],
+        },
       },
     },
   },
@@ -44,6 +57,29 @@ const catalog = {
           },
         },
       },
+      // A ladder whose upper band moves one side only, plus a regional special
+      // that must never become a global context tier.
+      "v2-ladder": {
+        id: "v2-ladder",
+        canonical_id: "anthropic/v2-ladder",
+        cost: {
+          text: {
+            input: {
+              price: 3,
+              cache: { read: 0.3, write: { "5m": 3.75, "1h": 6 } },
+              overrides: [
+                // Only restates the 5m write price; 1h must survive the merge.
+                { when: { context: { gt: 100000 } }, price: 6, cache: { write: { "5m": 7 } } },
+                { when: { region: { in: ["us"] } }, price: 99 },
+              ],
+            },
+            output: {
+              price: 15,
+              overrides: [{ when: { context: { gt: 200000 } }, price: 30 }],
+            },
+          },
+        },
+      },
     },
   },
   openai: {
@@ -55,9 +91,33 @@ const catalog = {
         modalities: { output: ["text"] },
         cost: [{ input: 40, output: 80, cache: { read: 10 } }],
       },
+      "object-factor": {
+        id: "object-factor",
+        canonical_id: "openai/object-factor",
+        cost: {
+          text: { input: { price: 1 }, output: { price: 2 } },
+          multipliers: [
+            { when: { utc_hours: { gte: "14:00" } }, factor: { text: { input: 0.5, output: 0.5 } } },
+            { when: { region: { in: ["eu"] } }, factor: 2 },
+          ],
+        },
+      },
+      // Two aliases of one canonical id at the same price share a row; a
+      // differently priced variant must not void the shared canonical key.
+      "gpt-alias-a": { id: "gpt-alias-a", canonical_id: "openai/gpt-shared", cost: cost(5, 10) },
+      "gpt-alias-b": { id: "gpt-alias-b", canonical_id: "openai/gpt-shared", cost: cost(5, 10) },
+      "gpt-variant": { id: "gpt-variant", canonical_id: "openai/gpt-shared", cost: cost(9, 18) },
+      // An exact first-party id must never be overridden by another model's
+      // canonical slug of the same name.
+      "gpt-pointer": { id: "gpt-pointer", canonical_id: "openai/gpt-target", cost: cost(3, 6) },
+      "gpt-target": { id: "gpt-target", canonical_id: "openai/gpt-elsewhere", cost: cost(2, 4) },
     },
   },
 };
+
+function cost(input: number, output: number) {
+  return { text: { input: { price: input }, output: { price: output } } };
+}
 
 function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical);
@@ -88,7 +148,7 @@ function legacyRate(row: SnapshotRate) {
 }
 
 describe("bundled snapshot generator", () => {
-  it("generates the same v7 rows as the runtime builder from a stubbed catalogue", async () => {
+  it("generates the same v8 rows as the runtime builder from a stubbed catalogue", async () => {
     const root = await mkdtemp(join(tmpdir(), "models-dev-generator-"));
     try {
       const scriptDir = join(root, "scripts");
@@ -120,11 +180,12 @@ describe("bundled snapshot generator", () => {
       // Same input: the script and the runtime parser must agree on everything,
       // including key derivation, adoption and preset catalog metadata.
       expect(canonical(generated)).toEqual(canonical(runtime));
-      expect(generated.version).toBe(7);
+      expect(generated.version).toBe(8);
       expect(Number.isFinite(Date.parse(generated.fetchedAt))).toBe(true);
       expect(generated.fetchedAt).toBe(runtime.fetchedAt);
 
       const row = (key: string): SnapshotRate => generated.rates.rows[generated.rates.keys[key]];
+      const index = (key: string): number | undefined => generated.rates.keys[key];
 
       // v7 stores only declared cache prices.
       expect(row("deepseek/read-only")).toEqual({ i: 10, o: 20, r: 1 });
@@ -133,6 +194,36 @@ describe("bundled snapshot generator", () => {
       expect(row("anthropic/write-declared").t?.[0]).toMatchObject({
         n: 200000, i: 60, o: 300, r: 6, w: 75, w1: 120,
       });
+
+      // A v1 ladder keeps its flat cache fields and ignores the legacy
+      // `context_over_200k` shortcut once a real context tier exists.
+      expect(row("deepseek/v1-tiers")).toEqual({
+        i: 10, o: 20, r: 1, w: 2, w1: 2,
+        t: [{ n: 300000, i: 30, o: 60, r: 1, w: 2, w1: 2 }],
+      });
+
+      // A v2 ladder inherits the neighbouring band and drops the regional special;
+      // a band that only restates 5m keeps the inherited 1h write price.
+      expect(row("anthropic/v2-ladder").t).toEqual([
+        { n: 200000, i: 6, o: 30, r: 0.3, w: 3.75, w1: 6 },
+        { n: 100000, i: 6, o: 15, r: 0.3, w: 7, w1: 6 },
+      ]);
+
+      // An object `factor.text` folds to a scalar; an unevaluable rule is dropped.
+      expect(row("openai/object-factor").m).toEqual([
+        { when: { utc_hours: { gte: "14:00" } }, factor: 0.5 },
+      ]);
+
+      // Identical prices share one row instead of voiding each other's alias.
+      expect(index("openai/gpt-alias-a")).toBe(index("openai/gpt-alias-b"));
+      // The shared canonical slug is ambiguous across price variants, so no bare
+      // shorthand is published for it.
+      expect(index("gpt-shared")).toBeUndefined();
+      expect(index("openai/gpt-shared")).toBeUndefined();
+      // An exact first-party id beats another model's canonical alias.
+      expect(index("gpt-target")).toBe(index("openai/gpt-target"));
+      expect(row("gpt-target")).toMatchObject({ i: 2, o: 4 });
+      expect(index("gpt-pointer")).toBe(index("openai/gpt-pointer"));
 
       // Same input under the old v6 fallback: the effective cache rates are
       // unchanged, so this is a storage/display change, not a billing change.

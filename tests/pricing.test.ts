@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildModelsDevSnapshot, loadModelsDevSnapshot, parseModelsDevSnapshot, resetModelsDevState, waitForModelsDevRefresh } from "../src/main/usage/modelsDev";
+import { aggregateUsage } from "../src/main/usage/aggregation";
 import { buildRateTable, createOverrideRateTable, describeRecordRate, loadPricing, lookupRate, priceUsage } from "../src/main/usage/pricing";
 import { describeMultiplierRules } from "../src/shared/pricingMultipliers";
 import { EMPTY_TOTALS } from "../src/shared/types";
@@ -228,6 +229,80 @@ describe("priceUsage", () => {
   });
 });
 
+describe("custom override tiers", () => {
+  const overrides = createOverrideRateTable({
+    "claude-test": {
+      inputCostPerMillionTokens: 4, outputCostPerMillionTokens: 1,
+      cacheReadCostPerMillionTokens: 0.5, cacheWriteCostPerMillionTokens: 2,
+      tiers: [
+        { threshold: 200_000, inputCostPerMillionTokens: 16, outputCostPerMillionTokens: 4, cacheReadCostPerMillionTokens: 1 },
+        { threshold: 1000, inputCostPerMillionTokens: 8, outputCostPerMillionTokens: 2 },
+        // A repeated threshold keeps the band that was declared first.
+        { threshold: 1000, inputCostPerMillionTokens: 99, outputCostPerMillionTokens: 99 },
+        { threshold: 0, inputCostPerMillionTokens: 99, outputCostPerMillionTokens: 99 },
+        { threshold: 1.5, inputCostPerMillionTokens: 99, outputCostPerMillionTokens: 99 },
+      ],
+    },
+  });
+
+  it("bills a custom ladder by the highest crossed threshold and inherits the base cache prices", () => {
+    const rate = overrides.get("claude-test")!;
+    // Stored highest-first so `ratesAt()` keeps the band the prompt actually crossed.
+    expect(rate.tiers.map(({ threshold }) => threshold)).toEqual([200_000, 1000]);
+    expect(rate.tiers[0]!.rates.standard).toMatchObject({
+      input: 16e-6, output: 4e-6, cacheRead: 1e-6, cacheWrite: 2e-6, cacheWrite1h: 2e-6,
+    });
+    // The first band declares no cache prices, so it inherits both base prices.
+    expect(rate.tiers[1]!.rates.standard).toMatchObject({
+      input: 8e-6, output: 2e-6, cacheRead: 0.5e-6, cacheWrite: 2e-6, cacheWrite1h: 2e-6,
+    });
+
+    // 200_001 prompt tokens cross both bands and bill entirely at the 200k prices.
+    const high = priceUsage(table, record("claude-test", {
+      totals: { ...EMPTY_TOTALS, uncachedInputTokens: 200_001, outputTokens: 5 },
+    }), overrides);
+    expect(high.categoryCostUsd?.input).toBeCloseTo(200_001 * 16e-6, 12);
+    expect(high.categoryCostUsd?.output).toBeCloseTo(5 * 4e-6, 12);
+
+    // Between 1k and 200k only the first band applies, with its inherited cache read.
+    const mid = priceUsage(table, record("claude-test", {
+      totals: { ...EMPTY_TOTALS, uncachedInputTokens: 1_500, cachedInputTokens: 500 },
+    }), overrides);
+    expect(mid.categoryCostUsd?.input).toBeCloseTo(1_500 * 8e-6, 12);
+    expect(mid.categoryCostUsd?.cacheRead).toBeCloseTo(500 * 0.5e-6, 12);
+
+    // Below every threshold the base prices still bill.
+    expect(priceUsage(table, record("claude-test"), overrides).categoryCostUsd?.input).toBeCloseTo(10 * 4e-6, 12);
+
+    // With neither a tier nor a base cache price, the band bills at its own input price.
+    const bare = createOverrideRateTable({
+      "claude-test": {
+        inputCostPerMillionTokens: 4, outputCostPerMillionTokens: 1,
+        tiers: [{ threshold: 1000, inputCostPerMillionTokens: 8, outputCostPerMillionTokens: 2 }],
+      },
+    });
+    expect(bare.get("claude-test")?.tiers[0]?.rates.standard).not.toHaveProperty("cacheRead");
+    expect(bare.get("claude-test")?.tiers[0]?.rates.standard).not.toHaveProperty("cacheWrite");
+    expect(priceUsage(table, record("claude-test", {
+      totals: { ...EMPTY_TOTALS, uncachedInputTokens: 1_000, cachedInputTokens: 500 },
+    }), bare).categoryCostUsd?.cacheRead).toBeCloseTo(500 * 8e-6, 12);
+  });
+
+  it("describes the custom ladder for the model dialog", () => {
+    const described = describeRecordRate(table, record("claude-test"), overrides)!;
+    expect(described).toMatchObject({
+      custom: true, inputCostPerMillionTokens: 4, outputCostPerMillionTokens: 1,
+      cacheReadCostPerMillionTokens: 0.5, cacheWriteCostPerMillionTokens: 2,
+    });
+    expect(described.tiers).toEqual([
+      { threshold: 200_000, inputCostPerMillionTokens: 16, outputCostPerMillionTokens: 4,
+        cacheReadCostPerMillionTokens: 1, cacheWriteCostPerMillionTokens: 2 },
+      { threshold: 1000, inputCostPerMillionTokens: 8, outputCostPerMillionTokens: 2,
+        cacheReadCostPerMillionTokens: 0.5, cacheWriteCostPerMillionTokens: 2 },
+    ]);
+  });
+});
+
 describe("snapshot cache fields", () => {
   it("stores only cache prices the catalog declared and drops older versions", () => {
     const built = buildModelsDevSnapshot({
@@ -247,7 +322,7 @@ describe("snapshot cache fields", () => {
         },
       },
     }, { source: "test", fetchedAt: new Date().toISOString() })!;
-    expect(built.version).toBe(7);
+    expect(built.version).toBe(8);
     expect(built.rates.rows[0]).toEqual({ i: 0.15, o: 0.6, r: 0.003 });
     expect(built.rates.rows[0]).not.toHaveProperty("w");
     expect(built.rates.rows[1]).toMatchObject({ w: 3.75, w1: 6 });
@@ -258,8 +333,141 @@ describe("snapshot cache fields", () => {
   });
 });
 
-const dirs: string[] = [];
-async function directory(): Promise<string> {
+describe("ladder parsing", () => {
+  const built = (document: Record<string, unknown>) =>
+    buildRateTable(buildModelsDevSnapshot(document, { source: "test", fetchedAt: new Date().toISOString() })!);
+
+  it("reads flat cache fields, prefers a real context ladder over context_over_200k, and skips dirty cache values", () => {
+    const table = built({
+      deepseek: {
+        models: {
+          "ds-tiered": {
+            cost: {
+              input: 10, output: 20,
+              // A dirty value must not block the flat fallback field.
+              cache: { read: "n/a" }, cache_read: 1, cache_write: 2,
+              context_over_200k: { input: 15, output: 30 },
+              tiers: [{ tier: { type: "context", size: 300000 }, input: 30, output: 60 }],
+            },
+          },
+        },
+      },
+    });
+    const rate = lookupRate(table, "deepseek/ds-tiered")!;
+    expect(rate.standard).toMatchObject({ input: 10e-6, output: 20e-6, cacheRead: 1e-6, cacheWrite: 2e-6, cacheWrite1h: 2e-6 });
+    // The legacy 200k shortcut would shadow the declared 300k band.
+    expect(rate.tiers.map(({ threshold }) => threshold)).toEqual([300_000]);
+    // The tier declares no cache price of its own and inherits the standard one.
+    expect(rate.tiers[0]?.rates.standard).toMatchObject({ input: 30e-6, cacheRead: 1e-6, cacheWrite: 2e-6 });
+  });
+
+  it("walks a v2 ladder band by band and ignores region-scoped overrides", () => {
+    const table = built({
+      anthropic: {
+        models: {
+          ladder: {
+            cost: {
+              text: {
+                input: { price: 3, overrides: [{ when: { context: { gt: 100000 } }, price: 6 }] },
+                output: {
+                  price: 15,
+                  overrides: [
+                    { when: { context: { gt: 200000 }, region: { in: ["us"] } }, price: 99 },
+                    { when: { context: { gt: 200000 } }, price: 30 },
+                  ],
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    const totals = { ...EMPTY_TOTALS, uncachedInputTokens: 150_000 };
+    const mid = priceUsage(table, record("anthropic/ladder", { totals }));
+    expect(mid.categoryCostUsd?.input).toBeCloseTo(150_000 * 6e-6, 12);
+    const high = priceUsage(table, record("anthropic/ladder", {
+      totals: { ...EMPTY_TOTALS, uncachedInputTokens: 200_001, outputTokens: 1 },
+    }));
+    // The 200k band only restates the output price and inherits the 100k input price.
+    expect(high.categoryCostUsd?.input).toBeCloseTo(200_001 * 6e-6, 12);
+    expect(high.categoryCostUsd?.output).toBeCloseTo(30e-6, 12);
+    const described = describeRecordRate(table, record("anthropic/ladder"))!;
+    expect(described.tiers?.map(({ threshold, inputCostPerMillionTokens, outputCostPerMillionTokens }) =>
+      [threshold, inputCostPerMillionTokens, outputCostPerMillionTokens]))
+      .toEqual([[200_000, 6, 30], [100_000, 6, 15]]);
+  });
+
+  it("strips a [1m] marker before qualified and snapshot-date lookups", () => {
+    for (const model of ["anthropic/claude-opus-5-5[1m]", "anthropic/claude-opus-5-5-20261001[1m]"]) {
+      const priced = priceUsage(table, record(model));
+      expect(priced.costSource).toBe("modelPriced");
+      expect(priced.costUsd).toBeCloseTo(50e-6, 12);
+    }
+    expect(priceUsage(table, record(" CLAUDE-TEST[1m]")).costUsd).toBeCloseTo(114e-6, 12);
+  });
+
+  it("bills the un-normalised model name before the de-suffixed one", () => {
+    const relay = built({
+      kilo: {
+        models: { "deepseek/deepseek-v3.2-thinking": { cost: cost(1, 2) } },
+      },
+      // A first-party vendor publishes bare shorthands.
+      deepseek: {
+        models: { "solo-agent": { cost: cost(3, 6) } },
+      },
+    });
+    // `-thinking` is an effort suffix; only the raw name is priced here.
+    expect(priceUsage(relay, record("kilo/deepseek/deepseek-v3.2", {
+      rateModel: "kilo/deepseek/deepseek-v3.2-thinking",
+    })).costSource).toBe("modelPriced");
+    // `-agent` names an independent model rather than an effort level.
+    expect(priceUsage(relay, record("solo", { rateModel: "solo-agent" })).costSource).toBe("modelPriced");
+
+    // The aggregation wires the raw name in without touching the display id.
+    const buckets = aggregateUsage([{
+      ...record("kilo/deepseek/deepseek-v3.2-thinking"),
+      provider: "opencode", sessionId: "synthetic", dedupeKey: null,
+    }], {
+      sinceDay: "2026-11-01", untilDay: "2026-11-30", timeZone: "UTC",
+    }, {
+      rates: relay,
+      status: { status: "cached", source: "test", fetchedAt: null, knownModels: relay.size },
+    }, {});
+    expect(buckets).toHaveLength(1);
+    expect(buckets[0]).toMatchObject({ model: "kilo/deepseek/deepseek-v3.2", costSource: "modelPriced" });
+    expect(buckets[0]?.costUsd).toBeCloseTo(priceUsage(relay, record("kilo/deepseek/deepseek-v3.2", {
+      rateModel: "kilo/deepseek/deepseek-v3.2-thinking",
+    })).costUsd, 12);
+  });
+
+  it("scales cache savings with a provider-reported total", () => {
+    const list = priceUsage(table, record("claude-test"));
+    const reported = priceUsage(table, record("claude-test", { reportedCostUsd: 1 }));
+    expect(reported.costUsd).toBe(1);
+    expect(reported.cacheSavingsUsd).toBeCloseTo(list.cacheSavingsUsd / list.costUsd, 12);
+  });
+
+  it("keeps a first-party bare id when a same-price alias and a variant share the canonical id", () => {
+    const built = buildModelsDevSnapshot({
+      openai: {
+        models: {
+          "gpt-alias-a": { canonical_id: "openai/gpt-shared", cost: cost(5, 10) },
+          "gpt-alias-b": { canonical_id: "openai/gpt-shared", cost: cost(5, 10) },
+          "gpt-variant": { canonical_id: "openai/gpt-shared", cost: cost(9, 18) },
+        },
+      },
+    }, { source: "test", fetchedAt: new Date().toISOString() })!;
+    const bare = buildRateTable(built);
+    // Identical prices share one row, so they never void each other's alias.
+    expect(built.rates.keys["openai/gpt-alias-a"]).toBe(built.rates.keys["openai/gpt-alias-b"]);
+    expect(lookupRate(bare, "gpt-alias-a")).toBeDefined();
+    expect(lookupRate(bare, "gpt-variant")?.standard.input).toBeCloseTo(9e-6, 12);
+    // The ambiguous canonical slug publishes no shorthand at all.
+    expect(lookupRate(bare, "gpt-shared")).toBeUndefined();
+  });
+});
+
+const dirs: string[] = [];async function directory(): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "usage-rates-"));
   dirs.push(dir);
   return dir;
@@ -275,26 +483,28 @@ afterEach(async () => {
 const cacheSnapshot = (fetchedAt: string) => ({ ...snapshot, fetchedAt });
 
 describe("bundled snapshot", () => {
-  it("ships version 7 with declared-only cache prices and first-party peak schedules", async () => {
+  it("ships version 8 with declared-only cache prices and first-party peak schedules", async () => {
     const parsed = parseModelsDevSnapshot(JSON.parse(
       await readFile(resolve("resources/models-dev-snapshot.json"), "utf8"),
     ));
-    expect(parsed?.version).toBe(7);
+    expect(parsed?.version).toBe(8);
     const bundled = buildRateTable(parsed!);
-    const deepseek = lookupRate(bundled, "deepseek/deepseek-v4.1-flash-1017");
+    const deepseek = lookupRate(bundled, "deepseek/deepseek-v4-flash");
     expect(deepseek?.standard.input).toBeGreaterThan(0);
     expect(deepseek?.standard.cacheRead).toBeGreaterThan(0);
-    // Neither deepseek nor openai/gpt-5 declares a cache-write price; the snapshot must not fake one.
+    // Neither deepseek nor a plain openai chat model declares a cache-write
+    // price; the snapshot must not fake one.
     expect(deepseek?.standard).not.toHaveProperty("cacheWrite");
-    expect(lookupRate(bundled, "openai/gpt-5")?.standard).not.toHaveProperty("cacheWrite");
+    expect(lookupRate(bundled, "openai/gpt-4.1")?.standard).not.toHaveProperty("cacheWrite");
     for (const [key, index] of Object.entries(parsed!.rates.keys)) {
       if (key.startsWith("deepseek/")) expect(parsed!.rates.rows[index]).not.toHaveProperty("w");
     }
-    expect(lookupRate(bundled, "anthropic/claude-sonnet-4-5")?.standard.cacheWrite).toBeGreaterThan(0);
+    expect(lookupRate(bundled, "anthropic/claude-sonnet-5")?.standard.cacheWrite).toBeGreaterThan(0);
     expect(lookupRate(bundled, "alibaba-cn/qwen3.8-flash")?.standard.cacheWrite).toBeGreaterThan(0);
     expect(deepseek?.multipliers.length).toBeGreaterThan(0);
     expect(lookupRate(bundled, "alibaba-cn/deepseek-v4.1-flash-1017")).toBeDefined();
-    expect(lookupRate(bundled, "gpt-5")).toBeDefined();
+    // A first-party bare shorthand still resolves next to the qualified id.
+    expect(lookupRate(bundled, "gpt-6.2-sol")).toBeDefined();
   });
 });
 
@@ -310,10 +520,10 @@ describe("loadPricing", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("ignores a version 6 cache and answers from the version 7 bundle", async () => {
+  it("ignores a version 7 cache and answers from the version 8 bundle", async () => {
     const dir = await directory();
     await writeFile(join(dir, "models-dev-cache.json"), JSON.stringify({
-      ...snapshot, version: 6, fetchedAt: new Date().toISOString(),
+      ...snapshot, version: 7, fetchedAt: new Date().toISOString(),
     }));
     const bundled = join(dir, "models-dev-snapshot.json");
     await writeFile(bundled, JSON.stringify(cacheSnapshot(new Date().toISOString())));
@@ -339,7 +549,7 @@ describe("loadPricing", () => {
     await waitForModelsDevRefresh(dir);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const cache = JSON.parse(await readFile(join(dir, "models-dev-cache.json"), "utf8"));
-    expect(cache).toMatchObject({ version: 7, etag: '"v1"', source: "https://models.dev/experimental/v2.0/api.json?type=all" });
+    expect(cache).toMatchObject({ version: 8, etag: '"v1"', source: "https://models.dev/experimental/v2.0/api.json?type=all" });
   });
 
   it("deduplicates concurrent refreshes and revalidates with ETag", async () => {
@@ -351,13 +561,15 @@ describe("loadPricing", () => {
     await Promise.all([loadPricing(dir, bundled), loadPricing(dir, bundled)]);
     await waitForModelsDevRefresh(dir);
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect((await loadModelsDevSnapshot({ userData: dir, bundledSnapshot: bundled }))?.version).toBe(7);
+    expect((await loadModelsDevSnapshot({ userData: dir, bundledSnapshot: bundled }))?.version).toBe(8);
   });
 
   it("handles 304 Not Modified by refreshing fetchedAt without downloading", async () => {
     const dir = await directory();
     const stale = new Date(Date.now() - 25 * 3_600_000).toISOString();
-    await writeFile(join(dir, "models-dev-cache.json"), JSON.stringify({ ...cacheSnapshot(stale), etag: '"old"' }));
+    await writeFile(join(dir, "models-dev-cache.json"), JSON.stringify({
+      ...cacheSnapshot(stale), source: "https://models.dev/experimental/v2.0/api.json?type=all", etag: '"old"',
+    }));
     const fetchMock = vi.fn(async () => new Response(null, { status: 304, headers: { etag: '"old"' } }));
     vi.stubGlobal("fetch", fetchMock);
     await loadPricing(dir, join(dir, "missing"));
@@ -377,14 +589,34 @@ describe("loadPricing", () => {
       if (url === "https://models.dev/experimental/v2.0/api.json?type=all") {
         return new Response("not found", { status: 404 });
       }
-      return Response.json(document);
+      return Response.json(document, { headers: { etag: '"v1"' } });
     });
     vi.stubGlobal("fetch", fetchMock);
     await loadPricing(dir, bundled);
     await waitForModelsDevRefresh(dir);
     const cache = JSON.parse(await readFile(join(dir, "models-dev-cache.json"), "utf8"));
     expect(cache.source).toBe("https://models.dev/api.json");
+    // The v1 feed's ETag is never stored: replaying it against v2 would 304 wrongly.
+    expect(cache).not.toHaveProperty("etag");
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("rechecks a degraded v1 snapshot within an hour and never replays its ETag", async () => {
+    const dir = await directory();
+    // Two hours old: expired for a v1 snapshot, still fresh for the 24h main cache.
+    await writeFile(join(dir, "models-dev-cache.json"), JSON.stringify({
+      ...snapshot, source: "https://models.dev/api.json", etag: '"v1"',
+      fetchedAt: new Date(Date.now() - 2 * 3_600_000).toISOString(),
+    }));
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => Response.json(document));
+    vi.stubGlobal("fetch", fetchMock);
+    const pricing = await loadPricing(dir, join(dir, "missing.json"));
+    expect(pricing.status.status).toBe("cached");
+    await waitForModelsDevRefresh(dir);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls.at(0)?.[1]?.headers).toBeUndefined();
+    const cache = JSON.parse(await readFile(join(dir, "models-dev-cache.json"), "utf8"));
+    expect(cache).toMatchObject({ version: 8, source: "https://models.dev/experimental/v2.0/api.json?type=all" });
   });
 
   it("uses a stale cache before the bundle on failure and is unavailable only with neither", async () => {

@@ -121,23 +121,45 @@ describe('tray panel focus protection', () => {
     expect(window.visible).toBe(false)
   })
 
-  it('toggles off immediately and recycles after 30 seconds only if still hidden', async () => {
+  it('toggles off immediately and keeps the hidden panel reusable past 30 seconds', async () => {
     const { tray, window } = await open()
     window.blur()
     tray.toggle(bounds)
     expect(window.visible).toBe(false)
-    vi.advanceTimersByTime(29_999)
-    tray.toggle(bounds)
-    vi.advanceTimersByTime(1)
-    expect(window.destroyed).toBe(false)
-    tray.hide()
     vi.advanceTimersByTime(30_000)
-    expect(window.destroyed).toBe(true)
+    expect(window.destroyed).toBe(false)
+    vi.advanceTimersByTime(5 * 60_000)
+    expect(window.destroyed).toBe(false)
     tray.toggle(bounds)
-    const replacement = mocks.windows.at(-1)!
-    expect(replacement.visible).toBe(false)
-    await Promise.resolve()
-    expect(replacement.visible).toBe(true)
+    expect(window.visible).toBe(true)
+    expect(mocks.windows).toHaveLength(1)
+    expect(mocks.windows.at(-1)).toBe(window)
+  })
+
+  it('folds hidden limits and channel updates and flushes the latest once on show', async () => {
+    const { tray, window } = await open()
+    window.blur()
+    tray.toggle(bounds)
+    expect(window.visible).toBe(false)
+    mocks.sent.mockClear()
+    tray.send(usageChannels.limitsUpdated, { limits: 1 })
+    tray.send(usageChannels.limitsUpdated, { limits: 2 })
+    tray.send(usageChannels.channelsUpdated, { channels: 1 })
+    tray.send(usageChannels.channelsUpdated, { channels: 2 })
+    tray.send(usageChannels.trayEscape)
+    expect(mocks.sent).toHaveBeenCalledTimes(1)
+    expect(mocks.sent).toHaveBeenCalledWith(usageChannels.trayEscape)
+    mocks.sent.mockClear()
+    tray.toggle(bounds)
+    expect(window.visible).toBe(true)
+    expect(mocks.sent.mock.calls).toEqual([
+      [usageChannels.limitsUpdated, { limits: 2 }],
+      [usageChannels.channelsUpdated, { channels: 2 }]
+    ])
+    // The folded values are consumed once; the next visible send goes straight through.
+    mocks.sent.mockClear()
+    tray.send(usageChannels.limitsUpdated, { limits: 3 })
+    expect(mocks.sent.mock.calls).toEqual([[usageChannels.limitsUpdated, { limits: 3 }]])
   })
 
   it('opens main immediately and cancels pending tray work at shutdown', async () => {

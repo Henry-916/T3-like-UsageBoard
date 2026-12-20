@@ -101,7 +101,7 @@ export type UtcDay = z.infer<typeof utcDaySchema>
 export interface RateCondition {
   utc_days?: { in: UtcDay[] }
   utc_hours?: { gte?: string; lt?: string }
-  date?: { gte?: string; lt?: string; in?: string[] }
+  date?: { gte?: string; gt?: string; lt?: string; equals?: string; in?: string[] }
   service_tier?: { equals?: string; in?: string[] }
   all?: RateCondition[]
   any?: RateCondition[]
@@ -113,7 +113,9 @@ export const rateConditionSchema: z.ZodType<RateCondition> = z.lazy(() => z.obje
   utc_hours: z.object({ gte: clock.optional(), lt: clock.optional() }).optional(),
   date: z.object({
     gte: z.string().trim().min(1).optional(),
+    gt: z.string().trim().min(1).optional(),
     lt: z.string().trim().min(1).optional(),
+    equals: z.string().trim().min(1).optional(),
     in: z.array(z.string().trim().min(1)).optional()
   }).optional(),
   service_tier: z.object({
@@ -218,11 +220,19 @@ export function modelPriceKey(provider: UsageProviderKind, model: string): strin
 }
 
 const price = z.number().nonnegative()
+export const priceOverrideTierSchema = z.object({
+  threshold: z.number().int().positive(),
+  inputCostPerMillionTokens: price,
+  outputCostPerMillionTokens: price,
+  cacheReadCostPerMillionTokens: price.optional(),
+  cacheWriteCostPerMillionTokens: price.optional()
+})
 export const priceOverridesSchema = z.record(text, z.object({
   inputCostPerMillionTokens: price,
   outputCostPerMillionTokens: price,
   cacheReadCostPerMillionTokens: price.optional(),
   cacheWriteCostPerMillionTokens: price.optional(),
+  tiers: z.array(priceOverrideTierSchema).optional(),
   multipliers: z.array(rateMultiplierSchema).optional(),
   multipliersEnabled: z.boolean().optional()
 }))
@@ -250,6 +260,7 @@ export interface PricePreset {
   outputCostPerMillionTokens: number
   cacheReadCostPerMillionTokens?: number
   cacheWriteCostPerMillionTokens?: number
+  tiers?: UsageModelPriceTier[]
   multipliers?: RateMultiplier[]
 }
 export const displayCurrencySchema = z.enum(['USD', 'CNY'])

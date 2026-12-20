@@ -33,7 +33,11 @@ export function makeUsageQuery(range: UsageRange, now = new Date()): UsageSummar
   const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
   if (range === '24h') {
     // Align to local clock hours: [H:00, H+1:00) for the current hour, spanning 24 clock hours.
-    const currentHourStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), now.getHours(), 0, 0, 0)
+    // Millisecond truncation, not wall-clock fields: on a DST fall-back a repeated
+    // 01:xx would otherwise rebuild the first 01:00 hour and lose the second one.
+    const currentHourStart = new Date(
+      now.getTime() - (now.getMinutes() * 60_000 + now.getSeconds() * 1000 + now.getMilliseconds())
+    )
     const end = new Date(currentHourStart.getTime() + 3_600_000)
     const start = new Date(end.getTime() - 86_400_000)
     return {

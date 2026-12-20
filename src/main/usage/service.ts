@@ -11,7 +11,7 @@ import { loadOpenCodePricing } from './opencodePricing'
 import { loadPricePresets } from './pricePresets'
 import { createOverrideRateTable, hasEffectiveRate, loadPricing } from './pricing'
 import type { OpenCodePriceTables, PricingResult, RateTable } from './pricing'
-import { fileFingerprint, readScanCache, writeProviderScanCache } from './scanCache'
+import { fileFingerprint, readProviderScanCache, readScanCache, writeProviderScanCache } from './scanCache'
 import type { ScanCacheEntry } from './scanCache'
 import { mergeAntigravityRecords, scanAntigravityDatabase } from './readers/antigravity'
 import * as claudeReader from './readers/claude'
@@ -643,6 +643,8 @@ export function createUsageService({
   let snapshot: ScanResult | undefined
   /** Account/path signature the current snapshot was accepted under. */
   let snapshotSignature: string | undefined
+  /** Cold single-provider refresh results, used by the immediately following exact-window read. */
+  const providerOnlySnapshots = new Map<UsageProviderKind, { result: ScanResult; configSignature: string }>()
   let fullScan: Promise<FullRefreshOutcome | undefined> | undefined
   const providerScans = new Map<UsageProviderKind, Promise<ScanOutput>>()
   // Incremented when a provider scan starts; a full scan preserves providers
@@ -751,18 +753,74 @@ export function createUsageService({
    */
   let providerCaches: Map<UsageProviderKind, Map<string, ScanCacheEntry>> | undefined
   let cacheInit: Promise<void> | undefined
+  const loadedProviderCaches = new Set<UsageProviderKind>()
+  const providerCacheInit = new Map<UsageProviderKind, Promise<void>>()
   let pendingLegacyMigration: ((latest: Map<string, ScanCacheEntry>) => Promise<void>) | undefined
   let migrationReady = false
+  function providerCacheMap(): Map<UsageProviderKind, Map<string, ScanCacheEntry>> {
+    if (!providerCaches) {
+      providerCaches = new Map()
+      for (const provider of providers) providerCaches.set(provider, new Map())
+    }
+    return providerCaches
+  }
   function ensureProviderCaches(): Promise<void> {
+    providerCacheMap()
     cacheInit ??= readScanCache(userData, {
       deferMigration: (migrate) => { pendingLegacyMigration = migrate },
     }).then((flat) => {
-      const caches = new Map<UsageProviderKind, Map<string, ScanCacheEntry>>()
-      for (const provider of providers) caches.set(provider, new Map())
-      for (const [key, entry] of flat) caches.get(entry.provider)?.set(key, entry)
-      providerCaches = caches
+      const caches = providerCacheMap()
+      for (const provider of providers) {
+        if (!caches.has(provider)) caches.set(provider, new Map())
+      }
+      for (const [key, entry] of flat) {
+        if (!loadedProviderCaches.has(entry.provider)) caches.get(entry.provider)?.set(key, entry)
+      }
+      for (const provider of providers) loadedProviderCaches.add(provider)
     })
     return cacheInit
+  }
+  async function legacyMonolithExists(): Promise<boolean> {
+    try {
+      await stat(join(userData, 'scan-cache.json'))
+      return true
+    } catch {
+      return false
+    }
+  }
+  /**
+   * Cold partial load: read only this provider's shard. The legacy monolith is
+   * consulted only when this shard is missing/corrupt, never on the happy path.
+   */
+  function ensureProviderCache(provider: UsageProviderKind): Promise<void> {
+    if (loadedProviderCaches.has(provider)) return Promise.resolve()
+    if (cacheInit) return cacheInit
+    const running = providerCacheInit.get(provider)
+    if (running) return running
+    const task = (async () => {
+      const caches = providerCacheMap()
+      const shard = await readProviderScanCache(userData, provider)
+      if (shard.valid) {
+        if (!loadedProviderCaches.has(provider)) {
+          caches.set(provider, shard.entries)
+          loadedProviderCaches.add(provider)
+        }
+        return
+      }
+      if (await legacyMonolithExists()) {
+        await ensureProviderCaches()
+        return
+      }
+      if (!loadedProviderCaches.has(provider)) {
+        caches.set(provider, new Map())
+        loadedProviderCaches.add(provider)
+      }
+    })()
+    providerCacheInit.set(provider, task)
+    void task.finally(() => {
+      if (providerCacheInit.get(provider) === task) providerCacheInit.delete(provider)
+    }).catch(() => undefined)
+    return task
   }
   function cacheFor(provider: UsageProviderKind): Map<string, ScanCacheEntry> {
     return providerCaches?.get(provider) ?? new Map()
@@ -1230,7 +1288,7 @@ export function createUsageService({
     const previous = onlyProvider ? snapshot : undefined
     const [context, , pricing] = await Promise.all([
       options.context ?? loadScanContext(),
-      ensureProviderCaches(),
+      onlyProvider ? ensureProviderCache(onlyProvider) : ensureProviderCaches(),
       loadPricing(userData, bundledSnapshot),
     ])
     // Four providers scan in parallel; assembly below restores canonical order.
@@ -1328,6 +1386,59 @@ export function createUsageService({
     }
   }
 
+  /**
+   * Cold single-provider refresh: scan only this provider, commit its shard and
+   * remember the result so the immediately following window read can reuse it.
+   * It never starts a full 4-provider scan or loads another provider's shard.
+   */
+  async function singleProviderSnapshot(provider: UsageProviderKind): Promise<ReadTarget> {
+    const runAttempt = async (context: ScanContext) => {
+      const start = ++scanSequence
+      const epoch = (providerEpoch.get(provider) ?? 0) + 1
+      providerEpoch.set(provider, epoch)
+      const task = scan({ onlyProvider: provider, context })
+      providerScans.set(provider, task)
+      try {
+        return { start, epoch, output: await task }
+      } finally {
+        if (providerScans.get(provider) === task) providerScans.delete(provider)
+      }
+    }
+
+    let attempt = await runAttempt(await loadScanContext())
+    const check = await loadScanContext()
+    if (check.signature !== attempt.output.configSignature) {
+      attempt = await runAttempt(check)
+    }
+    const { start, epoch, output } = attempt
+    // A newer full scan or newer scan for this provider already supersedes us.
+    if (lastFullApplied > start || (providerEpoch.get(provider) ?? 0) !== epoch) {
+      const current = snapshot ?? output.result
+      return { result: current, inventoryByProvider: current.byProvider, inventoryRevisions: current.revisions }
+    }
+    publishLegacyMigration()
+    const staged = output.staged.get(provider)
+    if (staged) commitProviderCache(provider, staged)
+    const view = output.views.get(provider)
+    if (view) acceptProviderView(provider, view)
+    const trimDay = output.trimDays.get(provider)
+    if (trimDay !== undefined) lastTrimDay.set(provider, trimDay)
+    providerApplied.set(provider, epoch)
+    if (snapshot) {
+      const merged = mergeProviderResult(output.result, provider)
+      snapshot = { ...merged, revisions: revisionKey() }
+      snapshotSignature = output.configSignature
+      providerOnlySnapshots.clear()
+      if (foreground && foreground.configSignature === output.configSignature) {
+        foreground = syncForegroundProvider(foreground, provider, output.result, snapshot.revisions)
+      }
+      return { result: snapshot, inventoryByProvider: snapshot.byProvider, inventoryRevisions: snapshot.revisions }
+    }
+    const result: ScanResult = { ...output.result, revisions: revisionKey() }
+    providerOnlySnapshots.set(provider, { result, configSignature: output.configSignature })
+    return { result, inventoryByProvider: result.byProvider, inventoryRevisions: result.revisions }
+  }
+
   /** A local refresh never waits for a background full scan. */
   async function refreshProviderSnapshot(provider: UsageProviderKind): Promise<ScanResult> {
     if (!snapshot) return refreshAll()
@@ -1364,6 +1475,7 @@ export function createUsageService({
     // Bind the revision signature to exactly the data accepted above.
     snapshot = { ...merged, revisions: revisionKey() }
     snapshotSignature = output.configSignature
+    providerOnlySnapshots.clear()
     providerApplied.set(provider, epoch)
     // A valid narrow overlay keeps answering the current window: fold the
     // refreshed provider into it so a model-detail refresh is visible at once.
@@ -1450,6 +1562,7 @@ export function createUsageService({
     // One immutable signature for this accepted snapshot.
     snapshot = { ...merged, revisions: revisionKey() }
     snapshotSignature = output.configSignature
+    providerOnlySnapshots.clear()
     // A complete retained-window pass replaces any narrow overlay.
     foreground = undefined
     return { result: snapshot, accepted }
@@ -1616,6 +1729,7 @@ export function createUsageService({
     // One immutable signature for this accepted snapshot.
     snapshot = { ...output.result, revisions: revisionKey() }
     snapshotSignature = output.configSignature
+    providerOnlySnapshots.clear()
     foreground = undefined
     return snapshot
   }
@@ -1769,6 +1883,10 @@ export function createUsageService({
     const next: ForegroundPhase = {
       ...phase,
       seq,
+      // Only `[windowStartMs, ...)` was re-read, so the overlay may no longer
+      // claim the wider past it inherited: a wider query must rescan instead of
+      // reading OpenCode's older days from this narrowed overlay.
+      windowStartMs: Math.max(phase.windowStartMs, windowStartMs),
       result,
       inventoryByProvider: inventory,
       inventoryRevisions: `${result.revisions}|${snapshot?.revisions ?? 'none'}`,
@@ -2103,14 +2221,34 @@ export function createUsageService({
           let read: ReadTarget
           try {
             if (refresh) {
-              const result = refreshProvider && snapshot
-                ? await refreshProviderSnapshot(refreshProvider)
-                : await refreshAll()
-              read = { result, inventoryByProvider: result.byProvider, inventoryRevisions: result.revisions }
+              if (refreshProvider && !snapshot) {
+                read = await singleProviderSnapshot(refreshProvider)
+              } else {
+                const result = refreshProvider && snapshot
+                  ? await refreshProviderSnapshot(refreshProvider)
+                  : await refreshAll()
+                read = { result, inventoryByProvider: result.byProvider, inventoryRevisions: result.revisions }
+              }
             } else {
+              let providerOnly: ReadTarget | undefined
+              if (refreshProvider && !snapshot) {
+                const held = providerOnlySnapshots.get(refreshProvider)
+                if (held) {
+                  const context = await loadScanContext()
+                  if (context.signature === held.configSignature) {
+                    providerOnly = {
+                      result: held.result,
+                      inventoryByProvider: held.result.byProvider,
+                      inventoryRevisions: held.result.revisions,
+                    }
+                  } else {
+                    providerOnlySnapshots.delete(refreshProvider)
+                  }
+                }
+              }
               // Detail never starts a scan; it joins a running task or reads the
               // accepted disk cache.
-              read = await readWithoutScan(query)
+              read = providerOnly ?? await readWithoutScan(query)
             }
           } catch (error) {
             // Settle the detached config/pricing reads before rethrowing.

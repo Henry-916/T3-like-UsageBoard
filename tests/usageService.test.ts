@@ -5,7 +5,9 @@ import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { expect, beforeEach, test, vi } from 'vitest'
 import { createModelInventoryCache, createUsageService } from '../src/main/usage/service'
+import type { OpenCodeWindowReader } from '../src/main/usage/service'
 import type { PricingResult } from '../src/main/usage/pricing'
+import { OPENCODE_READER_VERSION } from '../src/main/usage/readerContract'
 import { readConfig, writeConfig } from '../src/main/configStore'
 import { discoverAccounts } from '../src/main/accounts/discovery'
 import { EMPTY_TOTALS, type UsageProviderKind, type UsageRecord } from '../src/shared/types'
@@ -68,10 +70,23 @@ const shardWrites = vi.hoisted(() => ({
 const observerKey = (userData: string, provider: UsageProviderKind): string =>
   `${userData}\u0000${provider}`
 
+const cacheReads = vi.hoisted(() => ({ full: 0, providers: [] as UsageProviderKind[] }))
+
 vi.mock('../src/main/usage/scanCache', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/main/usage/scanCache')>()
   return {
     ...actual,
+    readScanCache(
+      userData: string,
+      options?: Parameters<typeof actual.readScanCache>[1]
+    ) {
+      cacheReads.full++
+      return actual.readScanCache(userData, options)
+    },
+    readProviderScanCache(userData: string, provider: UsageProviderKind) {
+      cacheReads.providers.push(provider)
+      return actual.readProviderScanCache(userData, provider)
+    },
     async writeProviderScanCache(
       userData: string,
       cache: Parameters<typeof actual.writeProviderScanCache>[1],
@@ -217,6 +232,8 @@ async function drainServices(): Promise<void> {
 beforeEach(() => {
   shardWrites.sequences.clear()
   shardWrites.files.clear()
+  cacheReads.full = 0
+  cacheReads.providers = []
   clearShardWaiters()
   claudeGate.armed = false
   claudeGate.onReached = undefined
@@ -520,7 +537,9 @@ test('inventories every retained model across providers and excludes priced ones
     await utimes(dbPath, new Date(old), new Date(old))
     await writeFile(join(sessions, 'rollout-inventory.jsonl'), [
       { timestamp: old, type: 'session_meta', payload: { id: 'codex-session' } },
-      { timestamp: old, type: 'turn_context', payload: { model: 'gpt-5' } },
+      // `openai/gpt-5` was retired upstream on 2026-12-20; a current first-party
+      // model keeps this fixture's intent: priced bare, unpriced behind a prefix.
+      { timestamp: old, type: 'turn_context', payload: { model: 'gpt-5.6-sol' } },
       { timestamp: old, type: 'event_msg', payload: {
         type: 'token_count', info: { last_token_usage: { input_tokens: 30, output_tokens: 5 } }
       } },
@@ -556,10 +575,10 @@ test('inventories every retained model across providers and excludes priced ones
     const summary = await testService(options).getSummary(query, true)
     // The request window only sees the recent turn, but the inventory reaches the retained 92 days.
     expect(summary.buckets).toMatchObject([{ model: 'claude-sonnet-4-6', records: 1 }])
-    expect(summary.seenModels).toEqual(['claude-sonnet-4-6', 'cpa/gpt-5.6-sol', 'gpt-5', 'retired-model-x'])
+    expect(summary.seenModels).toEqual(['claude-sonnet-4-6', 'cpa/gpt-5.6-sol', 'gpt-5.6-sol', 'retired-model-x'])
     expect(summary.unpricedModels).toEqual(['cpa/gpt-5.6-sol', 'retired-model-x'])
     expect(summary.seenModelTokens).toEqual({
-      'claude-sonnet-4-6': 125, 'cpa/gpt-5.6-sol': 100, 'gpt-5': 35, 'retired-model-x': 220,
+      'claude-sonnet-4-6': 125, 'cpa/gpt-5.6-sol': 100, 'gpt-5.6-sol': 35, 'retired-model-x': 220,
     })
 
     config.priceOverrides = { 'retired-model-x': { inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 2 } }
@@ -817,6 +836,135 @@ test('assembles concurrently scanned providers in canonical order', async () => 
     expect(summary.buckets.map(bucket => bucket.provider)).toEqual(['claude', 'codex'])
     await waitForShard(userData, 'claude', (files) => shardRecords(files) >= 1)
     await waitForShard(userData, 'codex', (files) => shardRecords(files) >= 1)
+  } finally {
+    await drainServices()
+    fetchMock.mockRestore()
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 })
+  }
+})
+
+test('cold OpenCode provider refresh keeps the following window read on OpenCode only', async () => {
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'))
+  const home = await mkdtemp(join(tmpdir(), 'usage-provider-only-'))
+  try {
+    const userData = join(home, 'app')
+    const opencodeDir = join(home, 'opencode-data')
+    const claudeHome = join(home, '.claude')
+    const projects = join(claudeHome, 'projects')
+    await mkdir(opencodeDir, { recursive: true })
+    await mkdir(projects, { recursive: true })
+    await writeFile(join(opencodeDir, 'opencode.db'), 'sqlite-placeholder')
+    await writeFile(join(projects, 'session.jsonl'), transcript([['req-1', '2026-11-22T11:00:00Z']]))
+    const config = await readConfig(userData)
+    config.accounts = [
+      { id: 'opencode', provider: 'opencode', displayName: 'OpenCode', dataDir: opencodeDir },
+      { id: 'claude', provider: 'claude', displayName: 'Claude', dataDir: claudeHome },
+    ]
+    await writeConfig(userData, config)
+    const record: UsageRecord = {
+      provider: 'opencode', model: 'opencode/gpt-5.6-sol', timestampMs: Date.parse('2026-11-22T11:00:00Z'),
+      sessionId: 'session', speed: 'standard', reportedCostUsd: null, dedupeKey: 'opencode:a',
+      totals: { ...EMPTY_TOTALS, uncachedInputTokens: 100 },
+    }
+    const reader: OpenCodeWindowReader = {
+      async read(_file, _cutoffMs, windowStartMs) {
+        return {
+          mode: 'replace', records: [record], cursors: {}, readerVersion: OPENCODE_READER_VERSION,
+          complete: windowStartMs === undefined,
+        }
+      },
+      async terminate() { /* no child in tests */ },
+    }
+    const service = testService({
+      home, env: {}, userData, now: () => Date.parse('2026-11-24T00:00:00Z'),
+      bundledSnapshot: resolve('resources/models-dev-snapshot.json'),
+      openCodeReader: reader,
+    })
+    const providerQuery = { sinceDay: '2026-10-25', untilDay: '2026-11-24', timeZone: 'UTC' }
+    const refreshed = await service.getSummary(providerQuery, true, 'opencode')
+    expect(refreshed.sources.map(source => source.provider)).toEqual(['opencode'])
+    expect(refreshed.buckets.find(bucket => bucket.provider === 'opencode')?.records).toBe(1)
+
+    const windowQuery = {
+      ...providerQuery, resolution: 'hour' as const,
+      sinceTime: '2026-11-22T00:00:00.000Z', untilTime: '2026-11-22T12:00:00.000Z',
+    }
+    const windowed = await service.getSummary(windowQuery, false, 'opencode')
+    expect(windowed.sources.map(source => source.provider)).toEqual(['opencode'])
+    expect(windowed.buckets.find(bucket => bucket.provider === 'opencode')?.records).toBe(1)
+
+    expect(cacheReads.full).toBe(0)
+    expect(cacheReads.providers.length).toBeGreaterThan(0)
+    expect(cacheReads.providers.every(provider => provider === 'opencode')).toBe(true)
+  } finally {
+    await drainServices()
+    fetchMock.mockRestore()
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 })
+  }
+})
+
+test('stale cold single-provider scan does not overwrite a newer full refresh', async () => {
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'))
+  const home = await mkdtemp(join(tmpdir(), 'usage-provider-race-'))
+  try {
+    const userData = join(home, 'app')
+    const opencodeDir = join(home, 'opencode-data')
+    await mkdir(opencodeDir, { recursive: true })
+    await writeFile(join(opencodeDir, 'opencode.db'), 'sqlite-placeholder')
+    const config = await readConfig(userData)
+    config.accounts = [
+      { id: 'opencode', provider: 'opencode', displayName: 'OpenCode', dataDir: opencodeDir },
+    ]
+    await writeConfig(userData, config)
+
+    let releaseFirst!: () => void
+    let firstStarted!: () => void
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve })
+    const firstEntered = new Promise<void>((resolve) => { firstStarted = resolve })
+    let calls = 0
+    const staleRecord: UsageRecord = {
+      provider: 'opencode', model: 'opencode/gpt-5.6-sol', timestampMs: Date.parse('2026-11-22T11:00:00Z'),
+      sessionId: 'stale', speed: 'standard', reportedCostUsd: null, dedupeKey: 'opencode:stale',
+      totals: { ...EMPTY_TOTALS, uncachedInputTokens: 10 },
+    }
+    const freshRecord: UsageRecord = {
+      provider: 'opencode', model: 'opencode/gpt-5.6-sol', timestampMs: Date.parse('2026-11-22T11:00:00Z'),
+      sessionId: 'fresh', speed: 'standard', reportedCostUsd: null, dedupeKey: 'opencode:fresh',
+      totals: { ...EMPTY_TOTALS, uncachedInputTokens: 999 },
+    }
+    const reader: OpenCodeWindowReader = {
+      async read(_file, _cutoffMs, windowStartMs) {
+        const call = ++calls
+        if (call === 1) {
+          firstStarted()
+          await firstGate
+          return {
+            mode: 'replace', records: [staleRecord], cursors: {},
+            readerVersion: OPENCODE_READER_VERSION, complete: windowStartMs === undefined,
+          }
+        }
+        return {
+          mode: 'replace', records: [freshRecord], cursors: {},
+          readerVersion: OPENCODE_READER_VERSION, complete: windowStartMs === undefined,
+        }
+      },
+      async terminate() { /* no child in tests */ },
+    }
+    const service = testService({
+      home, env: {}, userData, now: () => Date.parse('2026-11-24T00:00:00Z'),
+      bundledSnapshot: resolve('resources/models-dev-snapshot.json'),
+      openCodeReader: reader,
+    })
+    const query = { sinceDay: '2026-10-25', untilDay: '2026-11-24', timeZone: 'UTC' }
+    const slowSingle = service.getSummary(query, true, 'opencode')
+    await firstEntered
+    const full = await service.getSummary(query, true)
+    expect(full.buckets.find(bucket => bucket.provider === 'opencode')?.totals.uncachedInputTokens).toBe(999)
+    releaseFirst()
+    await slowSingle
+
+    const after = await service.getSummary(query, false)
+    expect(after.buckets.find(bucket => bucket.provider === 'opencode')?.totals.uncachedInputTokens).toBe(999)
   } finally {
     await drainServices()
     fetchMock.mockRestore()

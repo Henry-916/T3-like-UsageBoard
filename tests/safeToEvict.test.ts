@@ -1,6 +1,44 @@
 import { describe, expect, it, vi } from 'vitest'
 import { isSafeToEvict, reportSafeToEvict } from '../src/renderer/safeToEvict'
 
+const mainWindowMock = vi.hoisted(() => ({ windows: [] as any[], order: [] as string[] }))
+vi.mock('electron', async () => {
+  const { EventEmitter } = await import('node:events')
+  class FakeBrowserWindow extends EventEmitter {
+    visible = false
+    minimized = false
+    maximized = false
+    dead = false
+    webContents = Object.assign(new EventEmitter(), {
+      send: vi.fn(),
+      setWindowOpenHandler: vi.fn(),
+      isDestroyed: () => this.dead,
+    })
+    constructor(readonly options: Record<string, unknown>) {
+      super()
+      mainWindowMock.windows.push(this)
+    }
+    getNormalBounds() { return { x: 80, y: 140, width: 950, height: 630 } }
+    isDestroyed() { return this.dead }
+    isVisible() { return this.visible }
+    isMinimized() { return this.minimized }
+    isMaximized() { return this.maximized }
+    isFullScreen() { return false }
+    show() { this.visible = true; mainWindowMock.order.push('show') }
+    hide() { this.visible = false }
+    focus() { mainWindowMock.order.push('focus') }
+    restore() { this.minimized = false; this.emit('restore') }
+    close() {
+      const preventDefault = vi.fn()
+      this.emit('close', { preventDefault })
+      return preventDefault
+    }
+    destroy() { this.dead = true; this.visible = false; this.emit('closed') }
+  }
+  return { BrowserWindow: FakeBrowserWindow }
+})
+const { createMainPanel } = await import('../src/main/panelWindow')
+
 describe('safe to evict', () => {
   it('treats a window with nothing on screen as safe, which is the default it reports', () => {
     expect(isSafeToEvict({ modalOpen: false })).toBe(true)
@@ -48,5 +86,52 @@ describe('safe to evict', () => {
     expect(rejected.setMainSafeToEvict).toHaveBeenCalledWith(true)
     await Promise.resolve()
     await Promise.resolve()
+  })
+})
+
+describe('main panel usage visibility timing', () => {
+  it('starts usage after ready-to-show without mainReopened, then sends it on hot restore', () => {
+    mainWindowMock.windows.length = 0
+    mainWindowMock.order.length = 0
+    const usage = vi.fn((visible: boolean) => { mainWindowMock.order.push(`usage:${visible}`) })
+    const main = createMainPanel({
+      iconPath: 'icon.ico',
+      preload: 'preload.js',
+      load: async () => {},
+      isBusy: () => false,
+      onLoadError: vi.fn(),
+      onUsageVisible: usage
+    })
+    main.initialize(false)
+    const window = mainWindowMock.windows[0]
+    const sent = window.webContents.send as ReturnType<typeof vi.fn>
+    const reopened = () => sent.mock.calls.filter(([channel]) => channel === 'usage:window-reopened')
+
+    // Cold creation: no Worker start until the first frame is ready.
+    expect(window.visible).toBe(false)
+    expect(usage).not.toHaveBeenCalled()
+    expect(reopened()).toHaveLength(0)
+
+    mainWindowMock.order.length = 0
+    window.emit('ready-to-show')
+    expect(window.visible).toBe(true)
+    expect(mainWindowMock.order).toEqual(['show', 'focus', 'usage:true'])
+    expect(reopened()).toHaveLength(0)
+
+    // Refocusing the already visible window is not a reopen.
+    mainWindowMock.order.length = 0
+    main.requestMain()
+    expect(usage).toHaveBeenCalledTimes(1)
+    expect(reopened()).toHaveLength(0)
+
+    // Hot restore from tray hide reveals first, then signals reopened once.
+    window.close()
+    expect(window.visible).toBe(false)
+    expect(usage).toHaveBeenLastCalledWith(false)
+    mainWindowMock.order.length = 0
+    main.requestMain()
+    expect(mainWindowMock.order).toEqual(['show', 'focus', 'usage:true'])
+    expect(reopened()).toHaveLength(1)
+    expect(reopened()[0]).toEqual(['usage:window-reopened'])
   })
 })

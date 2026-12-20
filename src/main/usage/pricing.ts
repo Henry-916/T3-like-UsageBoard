@@ -18,6 +18,32 @@ const keyFor = (name: string): string => name.trim().toLowerCase();
 const amount = (value: unknown): number | null =>
   typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 
+/** A custom tier keeps only a usable threshold; the ladder stays highest-first for `ratesAt()`. */
+function overrideTiers(price: PriceOverrides[string]): ModelRate["tiers"][number][] {
+  const seen = new Set<number>();
+  const tiers: ModelRate["tiers"][number][] = [];
+  for (const tier of price.tiers ?? []) {
+    const { threshold } = tier;
+    if (!Number.isSafeInteger(threshold) || threshold <= 0 || seen.has(threshold)) continue;
+    seen.add(threshold);
+    // An undeclared tier cache price bills exactly like the base price did.
+    const cacheRead = tier.cacheReadCostPerMillionTokens ?? price.cacheReadCostPerMillionTokens;
+    const cacheWrite = tier.cacheWriteCostPerMillionTokens ?? price.cacheWriteCostPerMillionTokens;
+    tiers.push({
+      threshold,
+      rates: {
+        standard: {
+          input: tier.inputCostPerMillionTokens / 1e6,
+          output: tier.outputCostPerMillionTokens / 1e6,
+          ...(cacheRead === undefined ? {} : { cacheRead: cacheRead / 1e6 }),
+          ...(cacheWrite === undefined ? {} : { cacheWrite: cacheWrite / 1e6, cacheWrite1h: cacheWrite / 1e6 }),
+        },
+      },
+    });
+  }
+  return tiers.sort((a, b) => b.threshold - a.threshold);
+}
+
 export function createOverrideRateTable(overrides: PriceOverrides): RateTable {
   const table = new Map<string, ModelRate>();
   for (const [name, price] of Object.entries(overrides)) {
@@ -34,7 +60,7 @@ export function createOverrideRateTable(overrides: PriceOverrides): RateTable {
           : { cacheRead: price.cacheReadCostPerMillionTokens / 1e6 }),
         ...(cacheWrite === undefined ? {} : { cacheWrite, cacheWrite1h: cacheWrite }),
       },
-      tiers: [],
+      tiers: overrideTiers(price),
       // A switched-off peak schedule stays stored but never bills or displays.
       multipliers: price.multipliersEnabled === false ? [] : price.multipliers ?? [],
     });
@@ -43,8 +69,14 @@ export function createOverrideRateTable(overrides: PriceOverrides): RateTable {
 }
 
 const unpriceable = new Set(["<synthetic>", "synthetic", "opus", "sonnet", "haiku", "fable"]);
+
+/** `[1m]` and friends mark a context mode, never a different model. */
+function stripContextBracket(model: string): string {
+  return model.split("[", 1)[0] ?? model;
+}
+
 export function lookupRate(table: RateTable, model: string): ModelRate | undefined {
-  const key = keyFor(model).split("[", 1)[0];
+  const key = keyFor(stripContextBracket(model));
   return unpriceable.has(key.slice(key.lastIndexOf("/") + 1)) ? undefined : table.get(key);
 }
 
@@ -66,8 +98,8 @@ function withoutSnapshotDate(model: string): string {
 
 function lookupQualifiedRate(table: RateTable, model: string, slash: number): ModelRate | undefined {
   const provider = model.slice(0, slash);
-  const rest = model.slice(slash + 1);
-  if (!rest || unpriceable.has(rest.split("[", 1)[0].split("/").at(-1)!)) return undefined;
+  const rest = stripContextBracket(model.slice(slash + 1));
+  if (!rest || unpriceable.has(rest.split("/").at(-1)!)) return undefined;
   const base = withoutSnapshotDate(rest);
   for (const target of [provider, ...(channelAliases.get(provider) ?? [])]) {
     const exact = table.get(`${target}/${rest}`);
@@ -78,6 +110,16 @@ function lookupQualifiedRate(table: RateTable, model: string, slash: number): Mo
     }
   }
   return undefined;
+}
+
+/** The one catalog lookup: qualified ids keep the channel, bare ids may lose their date. */
+function lookupCatalogRate(table: RateTable, candidate: string): ModelRate | undefined {
+  const key = keyFor(stripContextBracket(candidate));
+  if (!key) return undefined;
+  const slash = key.indexOf("/");
+  if (slash >= 0) return lookupQualifiedRate(table, key, slash);
+  const bare = withoutSnapshotDate(key);
+  return lookupRate(table, key) ?? (bare !== key ? table.get(bare) : undefined);
 }
 
 function ratesAt(
@@ -122,21 +164,29 @@ function resolveRateUncached(
   record: PricedRecord,
   options?: UsagePriceContext
 ): ResolvedModelRate | null {
-  const key = keyFor(record.model);
-  const slash = key.indexOf("/");
-  const overrideRate = options?.overrides?.get(key);
-  if (overrideRate) return { rate: overrideRate, explicit: true, custom: true };
+  /** The raw model name, then the de-suffixed one this record was normalised to. */
+  const candidates = [record.model, record.rateModel].filter((value): value is string =>
+    typeof value === "string" && value.trim() !== "");
+  for (const candidate of candidates) {
+    const overrideRate = options?.overrides?.get(keyFor(stripContextBracket(candidate)));
+    if (overrideRate) return { rate: overrideRate, explicit: true, custom: true };
+  }
   // OpenCode config overrides are private relay prices and stay channel-exact.
-  const userRate = record.provider === "opencode" || slash >= 0
-    ? options?.opencodeUserRates?.get(key)
-    : undefined;
-  if (userRate) return { rate: userRate, explicit: true, custom: false };
-  const rate = slash >= 0
-    ? lookupQualifiedRate(table, key, slash)
-    : (record.rateModel === undefined ? undefined : lookupRate(table, record.rateModel)) ??
-      lookupRate(table, record.model) ??
-      (withoutSnapshotDate(key) !== key ? table.get(withoutSnapshotDate(key)) : undefined);
-  return rate ? { rate, explicit: false, custom: false } : null;
+  // A user may have keyed them on the un-normalised `-high` / `-thinking` id.
+  const relay = record.provider === "opencode" || keyFor(record.model).includes("/");
+  if (relay) {
+    for (const candidate of [record.rateModel, record.model]) {
+      if (typeof candidate !== "string" || candidate.trim() === "") continue;
+      const userRate = options?.opencodeUserRates?.get(keyFor(stripContextBracket(candidate)));
+      if (userRate) return { rate: userRate, explicit: true, custom: false };
+    }
+  }
+  for (const candidate of [record.rateModel, record.model]) {
+    if (typeof candidate !== "string" || candidate.trim() === "") continue;
+    const rate = lookupCatalogRate(table, candidate);
+    if (rate) return { rate, explicit: false, custom: false };
+  }
+  return null;
 }
 
 function resolveRate(
@@ -277,7 +327,7 @@ export function priceUsage(
     },
     speedPremiumUsd: record.speed === "standard"
       ? 0 : (listCost - sum(categoryCosts(record, ratesAt(rate, "standard", record.totals, record.timestampMs)))) * scale,
-    cacheSavingsUsd,
+    cacheSavingsUsd: cacheSavingsUsd * scale,
   };
 }
 

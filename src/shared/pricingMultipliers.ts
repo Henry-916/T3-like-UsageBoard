@@ -54,30 +54,44 @@ function matchHours(window: { gte?: string; lt?: string }, minutes: number): boo
   return start <= end ? minutes >= start && minutes < end : minutes >= start || minutes < end
 }
 
-function matchDate(window: { gte?: string; lt?: string; in?: string[] }, date: string): boolean {
+function matchDate(
+  window: { gte?: string; gt?: string; lt?: string; equals?: string; in?: string[] },
+  date: string
+): boolean {
   if (window.in?.length) return window.in.includes(date)
+  if (window.equals !== undefined && date !== window.equals) return false
   if (window.gte !== undefined && date < window.gte) return false
+  if (window.gt !== undefined && date <= window.gt) return false
   if (window.lt !== undefined && date >= window.lt) return false
   return true
 }
 
-function tierMatches(expected: string, actual: string): boolean {
+/**
+ * A fast turn bills at the provider's priority (or explicitly fast) tier.
+ * `ultrafast` may reuse the priority rule only when the model declares no
+ * ultrafast rule of its own; otherwise both rules would multiply (2x * 3x).
+ */
+function tierMatches(expected: string, actual: string, ultrafastDeclared: boolean): boolean {
   if (expected === actual) return true
-  // A fast turn bills at the provider's priority (or explicitly fast) tier.
+  if (actual === 'ultrafast') return !ultrafastDeclared && expected === 'priority'
   return (expected === 'fast' && actual === 'priority') || (expected === 'priority' && actual === 'fast')
 }
 
-function matchServiceTier(window: { equals?: string; in?: string[] }, tier: string | undefined): boolean | null {
+function matchServiceTier(
+  window: { equals?: string; in?: string[] },
+  tier: string | undefined,
+  ultrafastDeclared: boolean
+): boolean | null {
   if (tier === undefined) return null
-  if (window.equals !== undefined) return tierMatches(window.equals, tier)
-  if (window.in?.length) return window.in.some((value) => tierMatches(value, tier))
+  if (window.equals !== undefined) return tierMatches(window.equals, tier, ultrafastDeclared)
+  if (window.in?.length) return window.in.some((value) => tierMatches(value, tier, ultrafastDeclared))
   return null
 }
 
 function allResults(parts: readonly (boolean | null)[]): boolean | null {
   if (parts.some((part) => part === false)) return false
-  if (parts.some((part) => part === true)) return true
-  return parts.length === 0 ? null : null
+  if (parts.length === 0 || parts.some((part) => part === null)) return null
+  return true
 }
 
 function anyResults(parts: readonly (boolean | null)[]): boolean | null {
@@ -87,7 +101,12 @@ function anyResults(parts: readonly (boolean | null)[]): boolean | null {
 }
 
 /** null means the condition cannot be decided offline (for example a region or holiday rule). */
-function matchCondition(condition: RateCondition, timestampMs: number, serviceTier: string | undefined): boolean | null {
+function matchCondition(
+  condition: RateCondition,
+  timestampMs: number,
+  serviceTier: string | undefined,
+  ultrafastDeclared: boolean
+): boolean | null {
   const parts: (boolean | null)[] = []
   if (condition.utc_days) {
     parts.push(condition.utc_days.in.includes(utcDayAt(timestampMs)))
@@ -99,23 +118,28 @@ function matchCondition(condition: RateCondition, timestampMs: number, serviceTi
     parts.push(matchDate(condition.date, utcDateAt(timestampMs)))
   }
   if (condition.service_tier) {
-    parts.push(matchServiceTier(condition.service_tier, serviceTier))
+    parts.push(matchServiceTier(condition.service_tier, serviceTier, ultrafastDeclared))
   }
   if (condition.all) {
-    parts.push(allResults(condition.all.map((child) => matchCondition(child, timestampMs, serviceTier))))
+    parts.push(allResults(condition.all.map((child) => matchCondition(child, timestampMs, serviceTier, ultrafastDeclared))))
   }
   if (condition.any) {
-    parts.push(anyResults(condition.any.map((child) => matchCondition(child, timestampMs, serviceTier))))
+    parts.push(anyResults(condition.any.map((child) => matchCondition(child, timestampMs, serviceTier, ultrafastDeclared))))
   }
   if (condition.not) {
-    const child = matchCondition(condition.not, timestampMs, serviceTier)
+    const child = matchCondition(condition.not, timestampMs, serviceTier, ultrafastDeclared)
     parts.push(child === null ? null : !child)
   }
   return allResults(parts)
 }
 
-function applies(condition: RateCondition, timestampMs: number, serviceTier: string | undefined): boolean {
-  return matchCondition(condition, timestampMs, serviceTier) === true
+/** A rule set that names `ultrafast` at all is taken as its complete tier table. */
+function declaresUltrafast(condition: RateCondition): boolean {
+  const tier = condition.service_tier
+  if (tier?.equals === 'ultrafast' || tier?.in?.includes('ultrafast')) return true
+  return condition.all?.some(declaresUltrafast) === true ||
+    condition.any?.some(declaresUltrafast) === true ||
+    (condition.not !== undefined && declaresUltrafast(condition.not))
 }
 
 export function multiplierFactor(
@@ -124,9 +148,10 @@ export function multiplierFactor(
   serviceTier?: string
 ): number {
   if (!rules?.length || timestampMs === undefined || !Number.isFinite(timestampMs)) return 1
+  const ultrafastDeclared = rules.some((rule) => declaresUltrafast(rule.when))
   let factor = 1
   for (const rule of rules) {
-    if (applies(rule.when, timestampMs, serviceTier)) factor *= rule.factor
+    if (matchCondition(rule.when, timestampMs, serviceTier, ultrafastDeclared) === true) factor *= rule.factor
   }
   return factor
 }
@@ -162,7 +187,9 @@ function ignoredNot(raw: unknown): boolean {
   return keys.length > 0 && keys.every((key) => key === 'holiday')
 }
 
-function normalizeCondition(raw: unknown): NormalizedCondition {
+const DATE_KEYS = new Set(['gte', 'gt', 'lt', 'equals', 'in'])
+
+function normalizeCondition(raw: unknown, negated = false): NormalizedCondition {
   const row = asRecord(raw)
   if (!row) return null
   if (Object.keys(row).some((key) => !CONDITION_KEYS.has(key))) return UNSATISFIABLE
@@ -177,25 +204,35 @@ function normalizeCondition(raw: unknown): NormalizedCondition {
   }
   const hours = asRecord(row.utc_hours)
   if (hours) {
-    const gte = clockMinutes(hours.gte)
-    const lt = clockMinutes(hours.lt)
-    if ((gte !== null && gte < 1440) || (lt !== null && lt <= 1440)) {
+    const hasStart = hours.gte !== undefined
+    const hasEnd = hours.lt !== undefined
+    const start = hasStart ? clockMinutes(hours.gte) : null
+    const end = hasEnd ? clockMinutes(hours.lt) : null
+    // An unreadable explicit bound must not be dropped: dropping 24:00 as a
+    // start silently turns "never" into "always".
+    if ((hasStart && (start === null || start >= 1440)) || (hasEnd && end === null)) return UNSATISFIABLE
+    if (start !== null || end !== null) {
       result.utc_hours = {
-        ...(gte !== null && gte < 1440 ? { gte: formatClock(gte) } : {}),
-        ...(lt !== null ? { lt: lt === 1440 ? '24:00' : formatClock(lt) } : {})
+        ...(start !== null ? { gte: formatClock(start) } : {}),
+        ...(end !== null ? { lt: end === 1440 ? '24:00' : formatClock(end) } : {})
       }
     }
   }
   const date = asRecord(row.date)
   if (date) {
-    const window: { gte?: string; lt?: string; in?: string[] } = {}
-    if (typeof date.gte === 'string' && date.gte.trim()) window.gte = date.gte.trim()
-    if (typeof date.lt === 'string' && date.lt.trim()) window.lt = date.lt.trim()
+    if (Object.keys(date).some((key) => !DATE_KEYS.has(key))) return UNSATISFIABLE
+    const window: { gte?: string; gt?: string; lt?: string; equals?: string; in?: string[] } = {}
+    for (const key of ['gte', 'gt', 'lt', 'equals'] as const) {
+      const value = date[key]
+      if (typeof value === 'string' && value.trim()) window[key] = value.trim()
+    }
     if (Array.isArray(date.in)) {
       const values = date.in.filter((value): value is string => typeof value === 'string' && value.trim() !== '')
       if (values.length) window.in = values
     }
-    if (Object.keys(window).length) result.date = window
+    // A date window we cannot read must never degrade into "no date limit".
+    if (!Object.keys(window).length) return UNSATISFIABLE
+    result.date = window
   }
   const tier = asRecord(row.service_tier)
   if (tier) {
@@ -210,27 +247,30 @@ function normalizeCondition(raw: unknown): NormalizedCondition {
   if (Array.isArray(row.all)) {
     const children: RateCondition[] = []
     for (const item of row.all) {
-      const child = normalizeCondition(item)
-      if (child === UNSATISFIABLE) return UNSATISFIABLE
-      if (child !== null) children.push(child)
+      const child = normalizeCondition(item, negated)
+      // An unevaluable conjunct can never be dropped without widening the rule.
+      if (child === UNSATISFIABLE || child === null) return UNSATISFIABLE
+      children.push(child)
     }
     if (children.length) result.all = children
   }
   if (Array.isArray(row.any)) {
     const children: RateCondition[] = []
-    let satisfiable = false
     for (const item of row.any) {
-      const child = normalizeCondition(item)
-      if (child === UNSATISFIABLE) continue
-      satisfiable = true
+      const child = normalizeCondition(item, negated)
+      // Inside `not`, a dropped alternative would negate into an extra surcharge.
+      if (child === UNSATISFIABLE) {
+        if (negated) return UNSATISFIABLE
+        continue
+      }
       if (child !== null) children.push(child)
     }
-    // Every alternative is an unevaluable branch, so the union can never apply.
-    if (!satisfiable) return UNSATISFIABLE
-    if (children.length) result.any = children
+    // Every surviving branch was empty: keeping `any` would silently disappear.
+    if (!children.length) return UNSATISFIABLE
+    result.any = children
   }
   if (row.not !== undefined && !ignoredNot(row.not)) {
-    const not = normalizeCondition(row.not)
+    const not = normalizeCondition(row.not, !negated)
     if (not === UNSATISFIABLE) return UNSATISFIABLE
     if (not !== null) result.not = not
   }
@@ -238,13 +278,35 @@ function normalizeCondition(raw: unknown): NormalizedCondition {
   return Object.keys(result).length ? result : null
 }
 
+const multiplierOf = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined
+
+const direction = (value: number): number => value > 1 ? 1 : value < 1 ? -1 : 0
+
+/** A `factor.text` object folds into a scalar only when input and output agree. */
+function textFactor(text: Record<string, unknown>): number | null {
+  const inputPrice = multiplierOf(text.input) ?? multiplierOf(asRecord(text.input)?.price)
+  const outputPrice = multiplierOf(text.output) ?? multiplierOf(asRecord(text.output)?.price)
+  if (inputPrice === undefined || outputPrice === undefined) return null
+  if (Math.abs(inputPrice - outputPrice) >= 1e-9) return null
+  const cache = asRecord(asRecord(text.input)?.cache)
+  for (const value of [cache?.read, cache?.write]) {
+    const declared = multiplierOf(value)
+    if (declared !== undefined && direction(declared) !== direction(inputPrice)) return null
+  }
+  return inputPrice
+}
+
 function normalizeFactor(raw: unknown): number | null {
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw
+  const scalar = multiplierOf(raw)
+  if (scalar !== undefined) return scalar
   const row = asRecord(raw)
   if (!row) return null
   const text = row.text
-  if (typeof text === 'number' && Number.isFinite(text) && text > 0) return text
-  return null
+  const direct = multiplierOf(text)
+  if (direct !== undefined) return direct
+  const object = asRecord(text)
+  return object ? textFactor(object) : null
 }
 
 export function normalizeMultipliers(raw: unknown): RateMultiplier[] {

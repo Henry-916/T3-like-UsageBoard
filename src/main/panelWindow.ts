@@ -26,9 +26,9 @@ export function createMainPanel(options: Options) {
   let usageVisible = false
   let eviction: ReturnType<typeof setTimeout> | undefined
 
-  function updateUsageVisible(visible: boolean): void {
+  function updateUsageVisible(visible: boolean, notifyReopen = true): void {
     if (usageVisible === visible) return
-    const reopened = visible && ready && !stopping &&
+    const reopened = notifyReopen && visible && ready && !stopping &&
       panel !== undefined && !panel.isDestroyed()
     usageVisible = visible
     options.onUsageVisible(visible)
@@ -137,6 +137,8 @@ export function createMainPanel(options: Options) {
       ready = true
       if (maximized) window.maximize()
       reveal(window)
+      // The first frame is already on screen before the usage Worker starts.
+      updateUsageVisible(true, false)
     })
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
     window.webContents.on('will-frame-navigate', event => event.preventDefault())
@@ -149,9 +151,14 @@ export function createMainPanel(options: Options) {
     if (!initialized) return
     hiddenToTray = false
     cancelEviction()
-    if (!panel || panel.isDestroyed()) createWindow()
-    else if (ready) reveal(panel)
-    updateUsageVisible(true)
+    if (!panel || panel.isDestroyed()) {
+      createWindow()
+      return
+    }
+    if (ready) {
+      reveal(panel)
+      updateUsageVisible(true, true)
+    }
   }
 
   function send(channel: string, ...args: unknown[]): void {
