@@ -5,8 +5,8 @@ import pkg from '../package.json'
 import { latestReleaseNote, releaseNote, releaseNotes } from '../src/shared/releaseNotes'
 import { ReleaseNotesDialog } from '../src/renderer/components/ReleaseNotesDialog'
 
-const historyVersions = ['0.8.0', '0.7.4', '0.7.3', '0.7.2', '0.7.1', '0.7.0', '0.6.1', '0.6.0', '0.5.4', '0.5.3', '0.5.2', '0.5.1', '0.5.0']
-const historyDates = ['2026-12-14', '2026-12-14', '2026-12-09', '2026-12-08', '2026-12-08', '2026-12-07', '2026-12-03', '2026-12-03', '2026-11-28', '2026-11-27', '2026-11-26', '2026-11-26', '2026-11-25']
+const historyVersions = ['0.8.1', '0.8.0', '0.7.4', '0.7.3', '0.7.2', '0.7.1', '0.7.0', '0.6.1', '0.6.0', '0.5.4', '0.5.3', '0.5.2', '0.5.1', '0.5.0']
+const historyDates = ['2026-12-15', '2026-12-14', '2026-12-14', '2026-12-09', '2026-12-08', '2026-12-08', '2026-12-07', '2026-12-03', '2026-12-03', '2026-11-28', '2026-11-27', '2026-11-26', '2026-11-26', '2026-11-25']
 
 function render(stacked = false): string {
   return renderToStaticMarkup(createElement(ReleaseNotesDialog, { note: releaseNote, onClose: () => {}, stacked }))
@@ -18,29 +18,29 @@ function firstLine(markdown: string): string {
 
 describe('release notes', () => {
   it('keeps the packaged version and the single current note in sync', () => {
-    expect(pkg.version).toBe('0.8.1')
+    expect(pkg.version).toBe('0.8.2')
     expect(releaseNote.version).toBe(pkg.version)
     expect(latestReleaseNote(pkg.version)).toBe(releaseNote)
   })
 
-  it('announces the plugin marketplace, zero-preinstall registry, and other-accounts polish in both languages', () => {
+  it('announces the memory optimization, Antigravity cache compaction, and pricing/reader fixes in both languages', () => {
     expect(releaseNote.markdown).toBe([
-      '### 插件系统与插件市场',
-      '- 新增独立「插件」设置页（默认展示「已安装」，可切换「插件市场」浏览、搜索、安装、卸载与检查更新）；插件目录经 Ed25519 独立签名规则库分发，随条目展示图标、简介、作者与插件类型标签，安装确认卡片明示类型、作者、请求地址与所需凭据。',
-      '- **DeepSeek**、**阿里云代金券** 与 **OpenCSG** 全部改为零内置预装、由用户在插件市场按需安装；支持无联网的本地用量估算与峰谷时段计价（如 OpenCSG 按本机 OpenCode 用量扣减余额并标注「估算余额」）。',
+      '### 内存占用与响应速度优化',
+      '- **后台内存治理与秒开体验**：切号重启外部客户端改经 `explorer.exe` 脱离父进程树；缩短后台凭据辅助进程与用量 Worker 闲置回收周期（45 秒），按需加载单提供方扫描缓存，消除后台轮询共振导致的常驻高内存；托盘小面板改为常驻复用并合并隐藏期刷新广播，渲染产物开启压缩与依赖精简。',
+      '- **Antigravity 扫描缓存压缩**：新增单库内无损压重与过期连通分量清理，显著缩减本地 `scan-cache-antigravity.json` 体积并降低扫描内存开销。',
       '',
-      '### 其他账号与额度趋势',
-      '- 「外部渠道」更名为「其他账号」，未安装插件时提供「前往插件安装」快捷入口；阿里云接入引导优化为单行按步骤排列操作按钮，并直接完整展示可一键复制的 AI 引导提示词；修复起算时间输入允许 6 位年份及未保存表单离开拦截问题。',
-      '- 修复多账号额度池消耗趋势统计口径：未触发倒计时的满额账号现一并纳入全池平均预期，消除剩余量与「消耗偏快」提示错位的问题。'
+      '### 计价、倍率与扫描准确性修复',
+      '- **定价与倍率链路加固**：升级内置 `models.dev` 费率快照至 v8（自动淘汰旧坏缓存），修复多阶梯上下文缓存单价继承、精确模型名优先查表、三值倍率逻辑与 `ultrafast` 规则求值。',
+      '- **读取器与时间窗边界修复**：修复 OpenCode 窄窗刷新污染宽窗缓存与非 assistant 行误过滤、Codex 重复 `response_id` / fork 窗口 / 局部设置回退、Claude 去重以及 24 小时视图夏令时边界问题。'
     ].join('\n'))
     expect(releaseNote.markdownEn).toBe([
-      '### Plugin System & Marketplace',
-      '- Added a dedicated **Plugins** section in Settings (opening on **Installed**, with **Marketplace** to browse, search, install, uninstall, and check for updates); the catalog is distributed via an Ed25519-signed registry with verified icons, descriptions, authors, and plugin type badges, and install confirmation cards display type, author, endpoint, and required credentials.',
-      '- Removed preinstalled plugins so **DeepSeek**, **Aliyun Cash Coupons**, and **OpenCSG** are all installed on demand from the marketplace; added network-free local usage estimation with peak/off-peak time rules (such as OpenCSG deducting local OpenCode usage and marking readings as estimated).',
+      '### Memory Lifecycle & Responsiveness',
+      '- **Background Memory & Instant Open**: Detached restarted clients (Codex / Antigravity) via `explorer.exe` so they no longer stay under the UsageBoard process tree; tightened idle drain to 45s for the PowerShell credential helper and background usage worker with single-provider lazy cache reads; kept the tray popover warm with coalesced hidden broadcasts and enabled renderer bundle minification.',
+      '- **Antigravity Scan-Cache Compaction**: Added lossless in-database deduplication and expired connected-component pruning to shrink `scan-cache-antigravity.json` and reduce scan memory usage.',
       '',
-      '### Other Accounts & Pace Trend',
-      '- Renamed **External Channels** to **Other Accounts**, added an empty-state shortcut to install plugins, ordered the Aliyun setup actions onto a single step-order row with a full click-to-copy AI guide prompt, and fixed 6-digit year entry on the start-time input plus unsaved-form leave guards.',
-      '- Unified multi-account pool pace trend calculations to include full accounts without an active countdown, preventing mismatched "burning fast" hints against pool-average remaining quota.'
+      '### Pricing, Multipliers & Scanner Fixes',
+      '- **Pricing & Multiplier Hardening**: Upgraded the bundled `models.dev` snapshot to v8 (automatically invalidating stale caches) and fixed context-tier cache inheritance, exact-lookup priority, three-valued AND multiplier evaluation, and `ultrafast` rule handling.',
+      '- **Reader & DST Boundary Fixes**: Fixed OpenCode narrow-window overlay leakage and non-assistant SQL filtering, Codex duplicate `response_id` / fork window / partial thread settings handling, Claude deduplication, and 24-hour DST boundaries.'
     ].join('\n'))
   })
 
@@ -57,6 +57,7 @@ describe('release notes', () => {
 
   it('never falls back to an older bundled history', () => {
     expect(latestReleaseNote('99.9.9')).toBeUndefined()
+    expect(latestReleaseNote('0.8.1')).toBeUndefined()
     expect(latestReleaseNote('0.8.0')).toBeUndefined()
     expect(latestReleaseNote('0.7.4')).toBeUndefined()
     expect(latestReleaseNote('0.7.3')).toBeUndefined()
@@ -80,7 +81,7 @@ describe('release notes', () => {
 
   it('renders the current note first with a current tag and every historical note below it', () => {
     const html = render()
-    expect(html).toContain('<h3 class="release-notes-version">v0.8.1</h3>')
+    expect(html).toContain('<h3 class="release-notes-version">v0.8.2</h3>')
     expect(html).toContain('<span class="release-notes-current">当前</span>')
     expect(html).toContain('<h4>Antigravity</h4>')
     expect(html).toContain('<h4>Codex</h4>')

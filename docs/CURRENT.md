@@ -20,7 +20,7 @@
 ## 2. 当前生效的设计与技术规则
 
 ### 2.1 视觉与桌面窗口
-- **色彩与字体**：OLED 纯黑主画布 `#000000`（`BrowserWindow.backgroundColor` 与 CSS `--color-canvas`）、卡片 `#111111`、`16px` 根字号、主体容器 `max-width: 1024px`。随包内置 Adobe 思源宋体简体中文可变字体 [`SourceHanSerifSC-VF.otf.woff2`](../src/renderer/assets/fonts/SourceHanSerifSC-VF.otf.woff2)（OFL-1.1 完整许可见 [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md)），[globals.css](../src/renderer/styles/globals.css) 以无 `local()`、`font-display: block` 的独立族名 `"T3UsageBoard Serif SC"` 置于 `--font-sans` 首项并配合 [electron.vite.config.ts](../electron.vite.config.ts) CSP `font-src 'self'`，消除未安装字体电脑回退 `SimSun` 的观感差异（不设字体切换开关）。
+- **色彩与字体**：OLED 纯黑主画布 `#000000`（`BrowserWindow.backgroundColor` 与 CSS `--color-canvas`）、卡片 `#111111`、`16px` 根字号、主体容器 `max-width: 1024px`。随包内置 Adobe 思源宋体简体中文可变字体 [`SourceHanSerifSC-VF.otf.woff2`](../src/renderer/assets/fonts/SourceHanSerifSC-VF.otf.woff2)（OFL-1.1 完整许可见 [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md)），[globals.css](../src/renderer/styles/globals.css) 以无 `local()`、`font-display: swap` 的独立族名 `"T3UsageBoard Serif SC"` 置于 `--font-sans` 首项并配合 [electron.vite.config.ts](../electron.vite.config.ts) CSP `font-src 'self'`，消除未安装字体电脑回退 `SimSun` 的观感差异（不设字体切换开关）。
   - 由 [subset-font.py](../scripts/subset-font.py) 可复现生成字体子集，保留完整 `wght` 轴、GB2312 全部简中汉字、ASCII / 拉丁字符及原字体支持的界面字符和符号。
 - **分类条与图标**：[usagePresentation.ts](../src/renderer/usagePresentation.ts) 与 [UsageShareBar.tsx](../src/renderer/components/UsageShareBar.tsx) 的「按类型统计的费用 / token」条带在 `cost` 与 `tokens` 两种视图下均固定按 `缓存读取 → 缓存创建 → 输入 → 输出` 4 段排列（保留语义原色：25% 深灰 → 45% 中灰 → 70% 浅灰 → `#f4f4f5` 近白 + `2px` 黑缝，已移除 `未拆分` 斜纹分段；[PriceOverridesDialog.tsx](../src/renderer/components/PriceOverridesDialog.tsx) 同步改为 `缓存读取` / `缓存创建`）；应用图标母版为 [logo.svg](../resources/logo.svg) 并导出 `16/20/24/32/48/256` 多尺寸 `tray-icon.ico`。
 - **顶栏与窗口控制**：左侧面包屑 `用量` 置灰 + 高亮提供方多选触发器（原生 `popover="auto"` 多选菜单 + `uiPreferences.hiddenProviders` 持久化）；右侧时间窗（`过去 24 小时` / `7 天` / `30 天` / `90 天`，其中 `过去 24 小时` 按自然整点小时分桶，同小时内刷新原地更新、跨整点自动滚动）、视图切换（`费用 (C)` / `token (T)` / `账号 (A)`，底层保留 `'limits'` 枚举兼容旧偏好）均为无外框分段开关（`#0b0b0b` 槽 + `#1e1e1e` 选中态），右侧控制区含刷新、统一设置及「最小化 / 最大化（向下还原）/ 关闭到托盘」三键与主进程事件双向同步。费用总览副标题仅展示 `{sessions} 个会话`；模型详情弹窗右上角提供快速刷新（先快刷当前提供方，OpenCode 短窗模式按当前窗口窄读不触发 92 天全扫，再按当前时间窗后台静默补刷其余提供方，支持 `R` 键），并在存在生效单价时于标题模型名右侧提供 `CircleHelp` 浮层，以共享列轨、统一左对齐的纯数字表格（常规模型为「类型 | 价格（US$/M）」两列，峰谷模型自动切换为「类型 | 峰期（US$/M） | 谷期（US$/M）」三列）展示输入、输出、缓存读取、缓存创建，附上下文阶梯价、`峰期` / `谷期` 本地时段说明与 `自定义价格` 标记（不暴露底层数据源技术术语，支持 `Esc` 分级收起）。
@@ -33,7 +33,7 @@
 - **偏好设置**：开机自启默认关，启动到托盘和显示币种切换默认开，显示币种默认 USD。手动和登录后冷启动均遵循「启动到托盘」；静默启动时不弹升级公告，待用户打开主面板再按现有规则展示。「自定义汇率」输入框可选中编辑，占位符显示两位自动汇率；有效正数失焦或回车保存，留空或点击「重置为默认汇率」恢复自动。重置在有草稿或手动覆盖时可用，不发起联网刷新。未修改的新增偏好不写入 `config.json`。
 - **窗口按需创建与回收**：启动到托盘不创建主窗口、不启动用量 Worker；初始化前的再次启动或激活请求会锁存至初始化完成。主窗口关闭到托盘后闲置 5 分钟回收并保留位置、尺寸及最大化状态，普通任务栏最小化不回收。原生目录弹窗、账号登录、切号和渲染层模态框/编辑态阻止回收；解除阻塞后重新计时。托盘小面板和重置券提醒隐藏后分别闲置 30 秒和 15 秒回收，隐藏期间暂停倒计时。三种窗口按角色动态加载渲染代码，沿用同一字体。
 - **自动汇率（[exchangeRate.ts](../src/main/usage/exchangeRate.ts)）**：主进程先返回 `userData/exchange-rate.json` 内的缓存或 `6.67` 离线兜底值，不等待联网；读取旧缓存与拉取的新汇率均四舍五入到两位后用于换算。打开主窗口时检查缓存，窗口可见期间每小时复查；缓存缺失或超过 24 小时才在后台合并刷新，优先 ExchangeRate-API，失败后用 Frankfurter（每个源限时 8 秒）。成功后原子保存并将新汇率推给主面板；失败保留旧缓存，手动汇率优先于自动汇率。
-- **应用内更新公告（[releaseNotes.ts](../src/shared/releaseNotes.ts)、[ReleaseNotesDialog.tsx](../src/renderer/components/ReleaseNotesDialog.tsx)）**：内置 v0.8.1 中英文更新日志和 v0.8.0 至 v0.5.0 历史版本；应用内显示简体中文 Markdown，经轻量解析（`###` 小节、`- ` 列表、`**加粗**`、`` `行内代码` ``，不使用 `dangerouslySetInnerHTML`）渲染；按 `config.json` 历史配置痕迹与 `preferences.lastSeenVersion` 区分全新安装（静默记录当前版本）与旧版升级（主面板可见且无其他模态框时自动弹出）。「关于与更新」可堆叠打开公告，在同一滚动区按版本倒序浏览，不改变首次提示状态。
+- **应用内更新公告（[releaseNotes.ts](../src/shared/releaseNotes.ts)、[ReleaseNotesDialog.tsx](../src/renderer/components/ReleaseNotesDialog.tsx)）**：内置 v0.8.2 中英文更新日志和 v0.8.1 至 v0.5.0 历史版本；应用内显示简体中文 Markdown，经轻量解析（`###` 小节、`- ` 列表、`**加粗**`、`` `行内代码` ``，不使用 `dangerouslySetInnerHTML`）渲染；按 `config.json` 历史配置痕迹与 `preferences.lastSeenVersion` 区分全新安装（静默记录当前版本）与旧版升级（主面板可见且无其他模态框时自动弹出）。「关于与更新」可堆叠打开公告，在同一滚动区按版本倒序浏览，不改变首次提示状态。
 - **提供方图标**：[ProviderMark.tsx](../src/renderer/components/ProviderMark.tsx) 中 `Antigravity` 1:1 采用 T3 原版实心多色渐变图标（128×128 PNG data URI）。
 
 ### 2.2 账号发现、历史扫描、应用内登录、身份归并与快捷切号
@@ -140,5 +140,8 @@
 | 030 | `v0.8.1` | [030-v0.8.1-plugin-icons-and-marketplace.md](specs/030-v0.8.1-plugin-icons-and-marketplace.md) | 随插件签发的图标与简介、插件市场分段视图与实时搜索 |
 | 031 | `v0.8.1` | [031-v0.8.1-plugins-settings-tab.md](specs/031-v0.8.1-plugins-settings-tab.md) | 设置页独立「插件」Tab（默认「已安装」）与「其他账号」空状态跳转 |
 | 032 | `v0.8.1` | [032-v0.8.1-zero-preinstall-and-plugin-meta.md](specs/032-v0.8.1-zero-preinstall-and-plugin-meta.md) | 全插件零内置预装、作者与插件类型标签展示及阿里云新版引导提示词 |
+| 033 | `v0.8.2` | [033-v0.8.2-pricing-and-multipliers-hardening.md](specs/033-v0.8.2-pricing-and-multipliers-hardening.md) | `models.dev` v8 快照升级、阶梯缓存继承、精确查表优先及三值倍率与 `ultrafast` 修复 |
+| 034 | `v0.8.2` | [034-v0.8.2-readers-refresh-and-dst-hardening.md](specs/034-v0.8.2-readers-refresh-and-dst-hardening.md) | OpenCode 窄窗刷新缓存与角色过滤、Codex/Claude 去重与 24h 夏令时边界修复 |
+| 035 | `v0.8.2` | [035-v0.8.2-memory-and-instant-open-optimization.md](specs/035-v0.8.2-memory-and-instant-open-optimization.md) | 切号脱离进程树、45 秒闲置回收与单提供方懒读、托盘常驻与渲染包压缩（含 Antigravity 扫描缓存压重清理） |
 
 > 后续每轮新需求在 `docs/specs/` 下按 `NNN-vX.Y.Z-<slug>.md` 递增新建；合入并完成版本发布后，如改变了全局默认行为，同步更新本页对应条目。
