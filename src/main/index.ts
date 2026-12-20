@@ -147,9 +147,12 @@ if (!app.requestSingleInstanceLock()) {
       ) as unknown as Promise<Response>
     // SPEC 026 §3.3.3 — one shared OpenCode rescan for overlapping local ledger
     // refreshes; a scan failure rejects every caller instead of reviving a
-    // stale snapshot. The renderer never selects a file path itself.
+    // stale snapshot. SPEC 038: a basis inside the last 30 days refreshes
+    // through one narrow OpenCode-only scan instead. The renderer never selects
+    // a file path itself.
     const readLocalUsageSummary = createLocalUsageSummaryReader({
-      getSummary: usage.getSummary
+      getSummary: usage.getSummary,
+      getSummaryPanel: usage.getSummaryPanel
     })
     const channels = createChannelsService({
       userData,

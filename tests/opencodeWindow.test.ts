@@ -345,6 +345,56 @@ test('ignores non-assistant rows that share an id or seq with assistant rows', a
   expect(full.records.map((record) => record.dedupeKey)).toEqual(['opencode:prompt', 'opencode:origin'])
 });
 
+test('matches the full read when every message row is older than retention', async () => {
+  const path = join(dir, 'expired-message.db')
+  const db = createDatabase(path)
+  try {
+    // No retained message row owns these ids, so their retained session copies
+    // must survive in the narrow read exactly as in the full read.
+    insertMessage(db, 'shared-expired', 'root', 500, 500)
+    insertMessage(db, 'undated-expired', 'root', null, 400)
+    insertSessionMessage(db, 'shared-expired', 'session', 1, 9000, 9000)
+    insertSessionMessage(db, 'undated-expired', 'session', 2, 9100, 9100)
+  } finally {
+    db.close()
+  }
+  const { expected, narrow } = await expectParity(path, 8000, 1000)
+  expect(narrow.complete).toBe(false)
+  expect(expected.map((record) => record.dedupeKey))
+    .toEqual(['opencode:shared-expired', 'opencode:undated-expired'])
+  // Parity above already proves the empty retained-id set skipped the lookups.
+  expect(narrow.records.map((record) => record.dedupeKey)).toEqual(expected.map((record) => record.dedupeKey))
+})
+
+test('matches the full read for undated and non-assistant message rows sharing an id', async () => {
+  const path = join(dir, 'undated-message.db')
+  const db = createDatabase(path)
+  const dataWithRole = (role: string, timestampMs: number) => JSON.stringify({
+    role,
+    model: { modelID: 'test', providerID: 'CPA' },
+    cost: 0.1,
+    tokens: { ...tokens },
+    time: { created: timestampMs },
+  })
+  try {
+    // time_created IS NULL but the JSON time is inside retention: the message
+    // row still claims its id and suppresses the in-window session copy.
+    db.prepare('INSERT INTO message VALUES (?, ?, ?, ?)')
+      .run('undated-claimed', 'root', null, messageData(7000))
+    insertSessionMessage(db, 'undated-claimed', 'session', 1, 9000, 9000)
+    // A non-assistant message row never claims its id, so the assistant copy wins.
+    db.prepare('INSERT INTO message VALUES (?, ?, ?, ?)')
+      .run('prompt', 'root', 9600, dataWithRole('user', 9600))
+    insertSessionMessage(db, 'prompt', 'session', 2, 9600, 9600)
+    insertSessionMessage(db, 'fresh', 'session', 3, 9700, 9700)
+  } finally {
+    db.close()
+  }
+  const { expected, narrow } = await expectParity(path, 8000, 1000)
+  expect(narrow.complete).toBe(false)
+  expect(expected.map((record) => record.dedupeKey)).toEqual(['opencode:prompt', 'opencode:fresh'])
+})
+
 test('matches the full read on DST-shifted day boundaries and hour anchors', async () => {
   const path = join(dir, 'dst.db')
   const db = createDatabase(path)

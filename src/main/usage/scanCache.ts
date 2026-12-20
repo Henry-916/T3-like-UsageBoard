@@ -268,5 +268,9 @@ export async function fileFingerprint(path: string, sqlite: boolean): Promise<st
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     return undefined
   })
-  return `${main}|${wal ? statKey(wal) : ''}`
+  // Opening a SQLite database read-only may create a 0-byte `-wal`. Both "no
+  // WAL" and "empty WAL" must produce the same fingerprint, or every unchanged
+  // database would be rescanned once its checkpointed WAL is recreated. A
+  // non-empty WAL (and a truncation back to 0) still changes the fingerprint.
+  return `${main}|${wal && wal.size > 0 ? statKey(wal) : ''}`
 }

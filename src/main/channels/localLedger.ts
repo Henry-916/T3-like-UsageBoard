@@ -8,7 +8,9 @@ import type {
   UsageBucket,
   UsageProviderKind,
   UsageSummary,
-  UsageSummaryInput
+  UsageSummaryInput,
+  UsageSummaryPanelOptions,
+  UsageSummaryPanelResult
 } from '../../shared/types'
 
 /**
@@ -23,6 +25,14 @@ import type {
 
 /** OpenCode records are retained for 92 days; an earlier `startedAt` can never be complete. */
 export const LOCAL_LEDGER_RETENTION_MS = 92 * 24 * 60 * 60 * 1000
+
+/**
+ * A ledger whose basis starts inside this window refreshes through one narrow
+ * two-phase OpenCode scan (`twoPhase: true`) instead of a full 92-day read. The
+ * narrow path only reads the OpenCode shard, so a 30-day ledger never touches
+ * the other providers' shards or rewrites the OpenCode shard.
+ */
+export const LOCAL_LEDGER_NARROW_MAX_MS = 30 * 24 * 60 * 60 * 1000
 
 const HOUR_MS = 60 * 60 * 1000
 
@@ -284,9 +294,20 @@ export type LocalUsageSummaryGetter = (
   refreshProvider?: UsageProviderKind
 ) => Promise<UsageSummary>
 
+/** The main-panel entry point: it can run the narrow two-phase OpenCode scan. */
+export type LocalUsageSummaryPanelGetter = (
+  input: UsageSummaryInput,
+  options?: UsageSummaryPanelOptions
+) => Promise<UsageSummaryPanelResult>
+
 export interface LocalUsageSummaryReaderOptions {
   /** Usually `usage.getSummary`: `(input, true, 'opencode')` forces a real rescan. */
   getSummary: LocalUsageSummaryGetter
+  /**
+   * Usually `usage.getSummaryPanel`: within 30 days the refresh becomes one
+   * OpenCode-only narrow scan instead of a 92-day full refresh.
+   */
+  getSummaryPanel?: LocalUsageSummaryPanelGetter
   /** Day-bound time zone for the request; the exact window is time-based. */
   timeZone?: string
 }
@@ -302,17 +323,22 @@ function utcDay(ms: number): string {
  *
  * `refreshProviderSnapshot` does not deduplicate concurrent calls, so the
  * expensive OpenCode rescan is single-flight: every overlapping reader awaits
- * the same `getSummary(input, true, 'opencode')`. A scan error rejects every
- * caller and is never swallowed by falling back to an old snapshot. Once the
- * shared scan settles, each caller reads its own exact `[startedAt, now)`
- * window from the freshly accepted snapshot (a non-refresh summary).
+ * the same refresh. A request whose basis starts inside the last 30 days asks
+ * for one narrow two-phase OpenCode scan; an older basis (or a reader without
+ * `getSummaryPanel`) forces the full retained-window refresh. A request needing
+ * an earlier start than the in-flight flight never borrows it: it starts its
+ * own wider flight, whose result also covers the narrower callers.
+ * A scan error rejects every caller and is never swallowed by falling back to
+ * an old snapshot. Once the shared scan settles, each caller reads its own
+ * exact `[startedAt, now)` window from the freshly accepted snapshot (a
+ * non-refresh summary).
  */
 export function createLocalUsageSummaryReader(
   options: LocalUsageSummaryReaderOptions
 ): LocalUsageSummaryReader {
   const timeZone = options.timeZone ?? 'UTC'
-  let inflight: Promise<UsageSummary> | null = null
-  let flightId = 0
+  /** The in-flight refresh and the earliest basis start it proves complete. */
+  let inflight: { windowStartMs: number; task: Promise<UsageSummary> } | null = null
 
   function refreshInput(nowMs: number): UsageSummaryInput {
     // Only the provider refresh matters here; the retained window keeps the
@@ -322,6 +348,13 @@ export function createLocalUsageSummaryReader(
       untilDay: utcDay(nowMs),
       timeZone
     }
+  }
+
+  /** The narrow basis start, or `undefined` when the full refresh is required. */
+  function narrowStartMs(startedMs: number, nowMs: number): number | undefined {
+    if (!options.getSummaryPanel) return undefined
+    const start = Math.min(startedMs, nowMs)
+    return nowMs - start <= LOCAL_LEDGER_NARROW_MAX_MS ? start : undefined
   }
 
   function windowInput(startedMs: number, nowMs: number): UsageSummaryInput {
@@ -337,20 +370,27 @@ export function createLocalUsageSummaryReader(
     }
   }
 
-  function refreshOnce(nowMs: number): Promise<UsageSummary> {
-    if (inflight) return inflight
-    const id = ++flightId
+  function refreshOnce(nowMs: number, narrowStart: number | undefined): Promise<UsageSummary> {
+    // A full refresh covers every basis; a narrow one only covers its own start.
+    const windowStartMs = narrowStart === undefined ? -Infinity : narrowStart
+    if (inflight && windowStartMs >= inflight.windowStartMs) return inflight.task
+    const getSummaryPanel = options.getSummaryPanel
     // The body is deferred one microtask so `inflight` is always assigned before
-    // `getSummary` runs: a synchronous throw would otherwise execute the
-    // `finally` first and then leave a permanently rejected promise in the slot.
-    const task = Promise.resolve()
-      .then(() => options.getSummary(refreshInput(nowMs), true, 'opencode'))
+    // the scan runs: a synchronous throw would otherwise execute the `finally`
+    // first and then leave a permanently rejected promise in the slot.
+    const task: Promise<UsageSummary> = Promise.resolve()
+      .then(() => narrowStart === undefined || !getSummaryPanel
+        ? options.getSummary(refreshInput(nowMs), true, 'opencode')
+        : getSummaryPanel(
+          { sinceDay: utcDay(narrowStart), untilDay: utcDay(nowMs), timeZone },
+          { refresh: true, refreshProvider: 'opencode', twoPhase: true }
+        ).then((panel) => panel.summary))
       .finally(() => {
-        // Only the owning flight clears the slot; a settled failure can always
-        // be retried by the next reader.
-        if (flightId === id) inflight = null
+        // Only the owning flight clears the slot; a superseded narrower flight
+        // settling must not drop the wider one that replaced it.
+        if (inflight?.task === task) inflight = null
       })
-    inflight = task
+    inflight = { windowStartMs, task }
     return task
   }
 
@@ -361,7 +401,7 @@ export function createLocalUsageSummaryReader(
       throw new Error('local_ledger_invalid_window')
     }
     // Every overlapping caller sees the same failure; nothing is masked.
-    const refreshed = await refreshOnce(nowMs)
+    const refreshed = await refreshOnce(nowMs, narrowStartMs(startedMs, nowMs))
     // The active scan must prove OpenCode is healthy before a non-refresh read
     // is trusted: a stale snapshot could still be marked `ok`. If it is not,
     // hand the non-ok summary to the calculator so it yields insufficient_usage

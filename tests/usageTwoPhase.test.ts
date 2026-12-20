@@ -678,6 +678,77 @@ describe('on-demand window refresh', { timeout: 20_000 }, () => {
     expect(writes.providers).not.toContain('opencode')
   })
 
+  it('answers a wider window read from a 7d OpenCode narrow refresh without breaking the 24h overlay', async () => {
+    const { home, options } = await fixture()
+    const { state, reader } = makeReader()
+    const records = [
+      record('day', Date.parse('2026-11-23T12:00:00Z')),
+      record('week', Date.parse('2026-11-19T12:00:00Z')),
+    ]
+    // A real narrow read returns only rows from its own window onwards.
+    state.records = (_file, windowStartMs) =>
+      records.filter(row => windowStartMs === undefined || row.timestampMs >= windowStartMs)
+    const service = createUsageService({ ...options, openCodeReader: reader })
+
+    // The main panel stops on 24h: the overlay covers only 2026-11-23.
+    const day = await service.getSummaryPanel(dayQuery, { refresh: true, twoPhase: true })
+    expect(state.narrowCalls).toHaveLength(1)
+    expect(openCodeRecords(day.summary)).toBe(1)
+
+    // A 7d model-detail refresh re-reads seven days into the same overlay.
+    await writeFile(join(home, 'opencode-data', 'opencode.db'), 'sqlite-placeholder-week')
+    const seven = await service.getSummaryPanel(sevenDayQuery, {
+      refresh: true, refreshProvider: 'opencode', twoPhase: true,
+    })
+    expect(state.narrowCalls).toHaveLength(2)
+    expect(state.narrowCalls[1].windowStartMs).toBe(Date.parse('2026-11-18T00:00:00Z'))
+    expect(openCodeRecords(seven.summary)).toBe(2)
+
+    // The 24h overlay keeps answering its own window from the refreshed rows.
+    const dayAgain = await service.getSummaryPanel(dayQuery)
+    expect(openCodeRecords(dayAgain.summary)).toBe(1)
+    expect(state.narrowCalls).toHaveLength(2)
+
+    // A wider exact-window read (the local ledger hourly read) still sees the
+    // complete 7d OpenCode data, not the 24h overlay's narrower slice.
+    const windowed = await service.getSummary({
+      sinceDay: '2026-11-18', untilDay: '2026-11-24', timeZone: 'UTC', resolution: 'hour' as const,
+      sinceTime: '2026-11-18T00:00:00.000Z', untilTime: '2026-11-24T00:00:00.000Z',
+    }, false, 'opencode')
+    expect(openCodeRecords(windowed)).toBe(2)
+    expect(state.narrowCalls).toHaveLength(2)
+    await service.drain()
+    // Still memory-only: the narrow passes never wrote the OpenCode shard.
+    await expect(readFile(join(options.userData, 'scan-cache-opencode.json'), 'utf8')).rejects.toThrow()
+  })
+
+  it('keeps the inventory memo when a provider refresh changes no records', async () => {
+    const { home, options } = await fixture()
+    await addClaudeAccount(
+      options.userData, home, claudeLine('a', Date.parse('2026-11-22T10:00:00Z'))
+    )
+    const { state, reader } = makeReader()
+    state.records = () => [record('fresh', Date.parse('2026-11-22T11:00:00Z'))]
+    const service = createUsageService({ ...options, openCodeReader: reader })
+
+    const first = await service.getSummaryPanel(sevenDayQuery, { refresh: true, twoPhase: true })
+    expect(claudeRecords(first.summary)).toBe(1)
+
+    // Two no-change Claude refreshes: the view array is reused, so the summary
+    // and inventory memos must keep their cached arrays instead of recomputing.
+    const refreshed = await service.getSummaryPanel(sevenDayQuery, {
+      refresh: true, refreshProvider: 'claude', twoPhase: true,
+    })
+    expect(claudeRecords(refreshed.summary)).toBe(1)
+    const repeated = await service.getSummaryPanel(sevenDayQuery, {
+      refresh: true, refreshProvider: 'claude', twoPhase: true,
+    })
+    expect(claudeRecords(repeated.summary)).toBe(1)
+    expect(repeated.summary.seenModels).toBe(refreshed.summary.seenModels)
+    expect(repeated.summary.seenModelTokens).toBe(refreshed.summary.seenModelTokens)
+    await service.drain()
+  })
+
   it('anchors a DST day window at the exact local midnight', async () => {
     const { options } = await fixture()
     const { state, reader } = makeReader()

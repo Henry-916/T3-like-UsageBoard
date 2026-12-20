@@ -2,6 +2,7 @@
 import { readFile } from "node:fs/promises";
 import { basename } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import type { StatementSync } from "node:sqlite";
 import { qualifyModelId } from "../../../shared/modelNormalize";
 import { tokenCount, totalTokens, type UsageRecord } from "../../../shared/types";
 import {
@@ -132,6 +133,8 @@ interface Snapshot {
   db: DatabaseSync;
   tables: Set<string>;
   columnsOf: (table: MessageTable | "session_v2") => Set<string>;
+  /** One reusable full-page projection statement per table (connection-scoped). */
+  pageStatements: Map<MessageTable, StatementSync>;
   forks: Map<string, Fork>;
   /** Reverse fork edges, used to bound the sessions that can hold a copy. */
   children: Map<string, string[]>;
@@ -202,7 +205,7 @@ function createSnapshot(db: DatabaseSync): Snapshot {
     }
     return { session, key: `${session}:${seq}`, hops };
   };
-  return { db, tables, columnsOf, forks, children, resolveOriginal };
+  return { db, tables, columnsOf, pageStatements: new Map(), forks, children, resolveOriginal };
 }
 
 function maxRowId(db: DatabaseSync, table: string): number {
@@ -246,15 +249,32 @@ function loadCandidates(
   return candidates;
 }
 
-/** Project one page of candidate rowids, preserving rowid order. */
-function projectPage(db: DatabaseSync, table: MessageTable, rowIds: readonly unknown[]): Row[] {
-  return db.prepare(`
+function pageSql(table: MessageTable, count: number): string {
+  return `
     SELECT rowid AS row_id, id, session_id, ${PROJECTION}
     FROM ${table}
-    WHERE rowid IN (${rowIds.map(() => "?").join(", ")})
+    WHERE rowid IN (${Array.from({ length: count }, () => "?").join(", ")})
       AND ${ASSISTANT_ROLE_SQL}
     ORDER BY rowid
-  `).all(...rowIds.map((row) => Number(row))) as Row[];
+  `;
+}
+
+/**
+ * Project one page of candidate rowids, preserving rowid order. A full page
+ * always has the same 64 placeholders, so its statement is prepared once per
+ * table and per read connection; a shorter tail page is prepared on the spot.
+ */
+function projectPage(snapshot: Snapshot, table: MessageTable, rowIds: readonly unknown[]): Row[] {
+  const args = rowIds.map((row) => Number(row));
+  if (rowIds.length === MESSAGE_PAGE_SIZE) {
+    let statement = snapshot.pageStatements.get(table);
+    if (!statement) {
+      statement = snapshot.db.prepare(pageSql(table, MESSAGE_PAGE_SIZE));
+      snapshot.pageStatements.set(table, statement);
+    }
+    return statement.all(...args) as Row[];
+  }
+  return snapshot.db.prepare(pageSql(table, rowIds.length)).all(...args) as Row[];
 }
 
 function pageMetadata(batch: readonly Row[]): Map<unknown, Row> {
@@ -286,7 +306,7 @@ function readFull(snapshot: Snapshot, cutoffMs: number): { records: UsageRecord[
     for (let start = 0; start < candidates.length; start += MESSAGE_PAGE_SIZE) {
       const batch = candidates.slice(start, start + MESSAGE_PAGE_SIZE);
       const metadata = pageMetadata(batch);
-      const rows = projectPage(db, table, batch.map((row) => row.row_id));
+      const rows = projectPage(snapshot, table, batch.map((row) => row.row_id));
       for (const row of rows) {
         const { created, seq } = metadata.get(row.row_id)!;
         const record = parseOpenCodeMessage(text(row.data), {
@@ -320,12 +340,34 @@ interface WindowState {
   suppressed: Set<string>;
   /** Ids a retained `message` row claims, so the same-id `session_message` copy loses. */
   messageClaims: Map<string, boolean>;
+  /**
+   * Every `message.id` that can still claim its id (retained or undated). Ids
+   * outside this set are proven absent, so their point lookup is skipped.
+   */
+  retainedMessageIds?: Set<string>;
 }
 
 function chunk<T>(items: readonly T[], size: number): T[][] {
   const chunks: T[][] = [];
   for (let start = 0; start < items.length; start += size) chunks.push(items.slice(start, start + size));
   return chunks;
+}
+
+/**
+ * One pass over the retained `message` ids: the ranged branch uses the
+ * time_created index, the NULL branch keeps rows whose time only exists in the
+ * JSON payload. Any id outside this set has no message row the full read would
+ * keep, so a narrow point lookup for it can be answered `false` without SQL.
+ */
+function loadRetainedMessageIds(db: DatabaseSync, cutoffMs: number): Set<string> {
+  const ids = new Set<string>();
+  for (const row of db.prepare("SELECT id FROM message WHERE time_created >= ?").iterate(cutoffMs)) {
+    ids.add(String(row.id));
+  }
+  for (const row of db.prepare("SELECT id FROM message WHERE time_created IS NULL").iterate()) {
+    ids.add(String(row.id));
+  }
+  return ids;
 }
 
 /**
@@ -339,7 +381,17 @@ function lookupMessageClaims(state: WindowState, keys: Iterable<string>): void {
     for (const key of keys) state.messageClaims.set(key, false);
     return;
   }
-  const missing = [...new Set(keys)].filter((key) => !state.messageClaims.has(key));
+  const retained = state.retainedMessageIds;
+  const missing: string[] = [];
+  for (const key of new Set(keys)) {
+    if (state.messageClaims.has(key)) continue;
+    // No retained message row owns this id: skip the SQLite point lookup.
+    if (retained !== undefined && !retained.has(key.slice(DEDUPE_PREFIX.length))) {
+      state.messageClaims.set(key, false);
+      continue;
+    }
+    missing.push(key);
+  }
   for (const group of chunk(missing, ID_LOOKUP_BATCH)) {
     const ids = group.map((key) => key.slice(DEDUPE_PREFIX.length));
     const rows = snapshot.db.prepare(`
@@ -480,6 +532,9 @@ function readWindow(
     suppressed: new Set(),
     messageClaims: new Map(),
   };
+  if (tables.has("message") && columnsOf("message").has("id")) {
+    state.retainedMessageIds = loadRetainedMessageIds(db, cutoffMs);
+  }
   const records: UsageRecord[] = [];
   const cursors: OpenCodeCursors = {};
   const messageTables = MESSAGE_TABLES.filter((table) => tables.has(table));
@@ -493,7 +548,7 @@ function readWindow(
     for (let start = 0; start < candidates.length; start += MESSAGE_PAGE_SIZE) {
       const batch = candidates.slice(start, start + MESSAGE_PAGE_SIZE);
       const metadata = pageMetadata(batch);
-      const rows = projectPage(db, table, batch.map((row) => row.row_id));
+      const rows = projectPage(snapshot, table, batch.map((row) => row.row_id));
       const parsed: { record: UsageRecord; rowId: number; seq: number | null }[] = [];
       for (const row of rows) {
         const { created, seq } = metadata.get(row.row_id)!;

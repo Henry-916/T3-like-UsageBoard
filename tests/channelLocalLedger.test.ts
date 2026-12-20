@@ -8,7 +8,9 @@ import type {
   UsageProviderKind,
   UsageSourceStatus,
   UsageSummary,
-  UsageSummaryInput
+  UsageSummaryInput,
+  UsageSummaryPanelOptions,
+  UsageSummaryPanelResult
 } from '../src/shared/types'
 import { usageSummaryInputSchema } from '../src/shared/types'
 import { createUsageWindowFilter } from '../src/main/usage/aggregation'
@@ -329,6 +331,78 @@ test('overlapping refreshes with different start times share exactly one scan', 
   expect(starts).toContain(START)
   expect(starts).toContain('2026-05-01T09:30:00.000Z')
   expect(starts).toContain('2026-05-01T10:00:00.000Z')
+})
+
+test('a basis inside 30 days refreshes through one narrow two-phase OpenCode panel scan', async () => {
+  const usage = createFakeUsage()
+  const panelCalls: { input: UsageSummaryInput; options?: UsageSummaryPanelOptions }[] = []
+  const getSummaryPanel = async (
+    input: UsageSummaryInput,
+    options?: UsageSummaryPanelOptions
+  ): Promise<UsageSummaryPanelResult> => {
+    // Every panel request goes through the real IPC schema.
+    usageSummaryInputSchema.parse(input)
+    panelCalls.push({ input, options })
+    return { summary: summary([bucket({ model: 'opencsg/model-a', hourStart: '2026-05-01T09:00:00.000Z' })]) }
+  }
+  const reader = createLocalUsageSummaryReader({ getSummary: usage.getSummary, getSummaryPanel })
+
+  await reader('2026-05-01T08:00:00.000Z', NOW)
+  expect(panelCalls).toHaveLength(1)
+  expect(panelCalls[0]!.options).toEqual({ refresh: true, refreshProvider: 'opencode', twoPhase: true })
+  // The refresh covers the basis day through today, UTC day bounds.
+  expect(panelCalls[0]!.input).toMatchObject({
+    sinceDay: '2026-05-01', untilDay: '2026-05-02', timeZone: 'UTC'
+  })
+  // The full 92-day refresh never ran, while the exact window read did.
+  expect(refreshCalls(usage)).toHaveLength(0)
+  expect(readCalls(usage)).toHaveLength(1)
+  expect(readCalls(usage)[0]!.input.sinceTime).toBe('2026-05-01T08:00:00.000Z')
+
+  // A basis older than 30 days keeps the full retained-window refresh.
+  const older = createFakeUsage()
+  const olderReader = createLocalUsageSummaryReader({ getSummary: older.getSummary, getSummaryPanel })
+  await olderReader(new Date(NOW_MS - 30 * DAY_MS - 1).toISOString(), NOW)
+  expect(panelCalls).toHaveLength(1)
+  expect(refreshCalls(older)).toHaveLength(1)
+  expect(refreshCalls(older)[0]).toMatchObject({ refresh: true, refreshProvider: 'opencode' })
+  // The full refresh keeps the 92-day retained window.
+  expect(refreshCalls(older)[0]!.input.sinceDay).toBe('2026-01-30')
+})
+
+test('a wider request never borrows a narrower in-flight narrow refresh', async () => {
+  const usage = createFakeUsage()
+  const gate = deferred()
+  const panelCalls: UsageSummaryInput[] = []
+  let gateFirst = true
+  const getSummaryPanel = async (input: UsageSummaryInput): Promise<UsageSummaryPanelResult> => {
+    panelCalls.push(input)
+    if (gateFirst) {
+      gateFirst = false
+      await gate.promise
+    }
+    return { summary: summary([]) }
+  }
+  const reader = createLocalUsageSummaryReader({ getSummary: usage.getSummary, getSummaryPanel })
+
+  // The first flight only covers today; the second needs the previous day too.
+  const narrow = reader('2026-05-02T00:00:00.000Z', NOW)
+  const wider = reader(START, NOW)
+  await Promise.resolve()
+  expect(panelCalls).toHaveLength(2)
+  expect(panelCalls[0]!.sinceDay).toBe('2026-05-02')
+  expect(panelCalls[1]!.sinceDay).toBe('2026-05-01')
+
+  gate.resolve()
+  await Promise.all([narrow, wider])
+  expect(panelCalls).toHaveLength(2)
+  // Both flights settled; each caller still read its own exact window.
+  expect(readCalls(usage).map((call) => call.input.sinceTime).sort())
+    .toEqual(['2026-05-01T08:00:00.000Z', '2026-05-02T00:00:00.000Z'])
+
+  // A later request at or after the last finished flight starts a fresh scan.
+  await reader('2026-05-02T00:00:00.000Z', NOW)
+  expect(panelCalls).toHaveLength(3)
 })
 
 test('a failed scan rejects every caller and never falls back to a stale summary marked ok', async () => {

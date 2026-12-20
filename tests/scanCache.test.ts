@@ -1,9 +1,9 @@
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
 import {
-  readScanCache, writeProviderScanCache, writeScanCache, type ScanCacheEntry,
+  fileFingerprint, readScanCache, writeProviderScanCache, writeScanCache, type ScanCacheEntry,
 } from "../src/main/usage/scanCache";
 import { EMPTY_TOTALS, type UsageRecord } from "../src/shared/types";
 
@@ -218,6 +218,39 @@ test("retires a leftover monolith once every shard is valid", async () => {
     await writeFile(join(dir, "scan-cache.json"), "not json");
     expect(await readScanCache(dir)).toEqual(cache);
     expect(await readdir(dir)).not.toContain("scan-cache.json");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("ignores an empty -wal in the SQLite fingerprint but tracks a non-empty one", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "usage-fingerprint-"));
+  try {
+    const file = join(dir, "opencode.db");
+    const wal = `${file}-wal`;
+    await writeFile(file, "sqlite");
+    const absent = await fileFingerprint(file, true);
+
+    // Opening a database read-only can recreate a 0-byte `-wal`; the fingerprint
+    // must not change, or every unchanged database is rescanned forever.
+    await writeFile(wal, "");
+    expect(await fileFingerprint(file, true)).toBe(absent);
+    await rm(wal);
+    await writeFile(wal, "");
+    await utimes(wal, new Date(1_000), new Date(1_000));
+    expect(await fileFingerprint(file, true)).toBe(absent);
+
+    // A non-empty WAL still carries its own identity...
+    await writeFile(wal, "frame-1");
+    const nonEmpty = await fileFingerprint(file, true);
+    expect(nonEmpty).not.toBe(absent);
+    // ...and truncating it back to zero must change the fingerprint again.
+    await writeFile(wal, "");
+    const truncated = await fileFingerprint(file, true);
+    expect(truncated).not.toBe(nonEmpty);
+    expect(truncated).toBe(absent);
+    // A non-SQLite file never looks at a `-wal` at all.
+    expect(await fileFingerprint(file, false)).not.toContain("|");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

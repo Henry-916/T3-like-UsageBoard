@@ -598,8 +598,15 @@ function modelInventory(
     opencodeUserRates: opencodePricing.userRates,
   }
   for (const provider of providers) {
+    // `normalizeModelId` is a per-provider regex pass; a retained snapshot can
+    // hold ~95k records, so each raw model name is normalized only once.
+    const normalized = new Map<string, string>()
     for (const record of byProvider.get(provider) ?? []) {
-      const model = normalizeModelId(provider, record.model)
+      let model = normalized.get(record.model)
+      if (model === undefined) {
+        model = normalizeModelId(provider, record.model)
+        normalized.set(record.model, model)
+      }
       seen.set(model, (seen.get(model) ?? 0) + totalTokens(record.totals))
       const key = `${provider}\u0000${model}`
       const nonZero = record.reportedCostUsd !== 0
@@ -722,8 +729,17 @@ export function createUsageService({
   let snapshot: ScanResult | undefined
   /** Account/path signature the current snapshot was accepted under. */
   let snapshotSignature: string | undefined
-  /** Cold single-provider refresh results, used by the immediately following exact-window read. */
-  const providerOnlySnapshots = new Map<UsageProviderKind, { result: ScanResult; configSignature: string }>()
+  /**
+   * Cold single-provider refresh results, used by the immediately following
+   * exact-window read. A narrow OpenCode result records the window it really
+   * scanned so it only answers queries that window covers.
+   */
+  const providerOnlySnapshots = new Map<UsageProviderKind, {
+    result: ScanResult
+    configSignature: string
+    windowStartMs?: number
+    coveredUntilMs?: number
+  }>()
   let fullScan: Promise<FullRefreshOutcome | undefined> | undefined
   const providerScans = new Map<UsageProviderKind, Promise<ScanOutput>>()
   // Incremented when a provider scan starts; a full scan preserves providers
@@ -1303,17 +1319,18 @@ export function createUsageService({
     // changed something), so a rolling cutoff never rewrites a large shard.
     // Antigravity prunes only whole connected identity components that have
     // aged past `trimCutoff`, preserving transitive bridges and model catalogs.
+    // Its full 1,100+ file compaction/union-find pass runs once a day: a file
+    // that changed has already been compacted by `scanAntigravityDatabase()`,
+    // so a same-day single-file change must not redo the whole pass.
     const trimDay = Math.floor(nowMs / DAY_MS)
-    if (mutated || lastTrimDay.get(provider) !== trimDay) {
-      const trimCutoff = trimDay * DAY_MS - 92 * DAY_MS
-      if (provider === 'antigravity') {
-        pruneAntigravityCache(cache, seen, trimCutoff)
-      } else {
-        for (const [key, held] of cache) {
-          const trimmed = trimEntry(held, trimCutoff, seen.has(key))
-          if (trimmed === undefined) cache.delete(key)
-          else if (trimmed !== held) cache.set(key, trimmed)
-        }
+    const trimCutoff = trimDay * DAY_MS - 92 * DAY_MS
+    if (provider === 'antigravity') {
+      if (lastTrimDay.get(provider) !== trimDay) pruneAntigravityCache(cache, seen, trimCutoff)
+    } else if (mutated || lastTrimDay.get(provider) !== trimDay) {
+      for (const [key, held] of cache) {
+        const trimmed = trimEntry(held, trimCutoff, seen.has(key))
+        if (trimmed === undefined) cache.delete(key)
+        else if (trimmed !== held) cache.set(key, trimmed)
       }
     }
 
@@ -1509,6 +1526,88 @@ export function createUsageService({
     }
     const result: ScanResult = { ...output.result, revisions: revisionKey() }
     providerOnlySnapshots.set(provider, { result, configSignature: output.configSignature })
+    return { result, inventoryByProvider: result.byProvider, inventoryRevisions: result.revisions }
+  }
+
+  /**
+   * One provider-only narrow pass, with no cold snapshot required. It reads
+   * only this provider's cache shard (never another provider's), keeps the
+   * authoritative snapshot and shard untouched, and remembers the exact window
+   * it read so the immediately following exact-window read can reuse it.
+   *
+   * When the reader falls back to a complete read (fingerprint hit or an
+   * unprovable window) the result is a normal complete single-provider result
+   * and is committed exactly like `singleProviderSnapshot`.
+   */
+  async function singleProviderNarrowSnapshot(
+    provider: UsageProviderKind,
+    windowStartMs: number,
+    coveredUntilMs: number,
+    providedContext: ScanContext
+  ): Promise<ReadTarget> {
+    let context = providedContext
+    let start = 0
+    let epoch = 0
+    let output: ScanOutput | undefined
+    for (let attempt = 0; attempt < 3; attempt++) {
+      start = ++scanSequence
+      epoch = (providerEpoch.get(provider) ?? 0) + 1
+      providerEpoch.set(provider, epoch)
+      const task = scan({ onlyProvider: provider, context, windowStartMs })
+      providerScans.set(provider, task)
+      try {
+        output = await task
+      } finally {
+        if (providerScans.get(provider) === task) providerScans.delete(provider)
+      }
+      const check = await loadScanContext()
+      if (check.signature === output.configSignature) break
+      // The account/path config changed during the pass: redo under the current
+      // one instead of publishing data measured under the superseded config.
+      context = check
+      output = undefined
+    }
+    if (!output) throw new Error('Usage configuration changed during the foreground scan')
+    // A newer full scan or newer scan for this provider already supersedes us.
+    if (lastFullApplied > start || (providerEpoch.get(provider) ?? 0) !== epoch) {
+      const current = snapshot ?? output.result
+      return { result: current, inventoryByProvider: current.byProvider, inventoryRevisions: current.revisions }
+    }
+    if (output.openCodeNarrowKeys.size === 0) {
+      // Nothing was read as a window-only slice: this is a complete result and
+      // may commit like any other single-provider refresh.
+      publishLegacyMigration()
+      const staged = output.staged.get(provider)
+      if (staged) commitProviderCache(provider, staged)
+      const view = output.views.get(provider)
+      if (view) acceptProviderView(provider, view)
+      const trimDay = output.trimDays.get(provider)
+      if (trimDay !== undefined) lastTrimDay.set(provider, trimDay)
+      providerApplied.set(provider, epoch)
+      if (snapshot) {
+        const merged = mergeProviderResult(output.result, provider)
+        snapshot = { ...merged, revisions: revisionKey() }
+        snapshotSignature = output.configSignature
+        providerOnlySnapshots.clear()
+        if (foreground && foreground.configSignature === output.configSignature) {
+          foreground = syncForegroundProvider(foreground, provider, output.result, snapshot.revisions)
+        }
+        return { result: snapshot, inventoryByProvider: snapshot.byProvider, inventoryRevisions: snapshot.revisions }
+      }
+      const result: ScanResult = { ...output.result, revisions: revisionKey() }
+      providerOnlySnapshots.set(provider, { result, configSignature: output.configSignature })
+      return { result, inventoryByProvider: result.byProvider, inventoryRevisions: result.revisions }
+    }
+    // A real window-only read: memory only. The disk shard keeps the last
+    // complete 92-day read and a crash loses nothing.
+    const seq = ++foregroundSequence
+    const result: ScanResult = { ...output.result, revisions: `po:${generation}:${seq}` }
+    providerOnlySnapshots.set(provider, {
+      result,
+      configSignature: output.configSignature,
+      windowStartMs,
+      coveredUntilMs,
+    })
     return { result, inventoryByProvider: result.byProvider, inventoryRevisions: result.revisions }
   }
 
@@ -1727,31 +1826,58 @@ export function createUsageService({
     configSignature: string,
     context: ScanContext
   ): Promise<UsageRecord[]> {
+    // Collect the window rows first: their ids decide which baseline rows are
+    // superseded, so the (up to ~60k row) baseline never needs a Map.
+    const current = new Map<string, UsageRecord>()
+    const currentKeys = new Set<string>()
+    const currentAnonymous: UsageRecord[] = []
+    for (const record of currentRecords) {
+      if (record.timestampMs < windowStartMs) continue
+      if (record.dedupeKey === null) {
+        currentAnonymous.push(record)
+        continue
+      }
+      currentKeys.add(record.dedupeKey)
+      current.set(record.dedupeKey, record)
+    }
+
     const baseline: UsageRecord[] = []
+    const baselineAnonymous: UsageRecord[] = []
+    const baselineDeduped = new Map<string, UsageRecord>()
+    let multiEntryBaseline = false
     if (snapshot && snapshotSignature === configSignature) {
+      // A complete snapshot is already deduped by `buildProviderView`.
       for (const record of snapshot.byProvider.get('opencode') ?? []) {
         if (record.timestampMs < windowStartMs) baseline.push(record)
       }
     } else {
       const allowed = (await configuredRoots(context.accounts)).get('opencode') ?? new Set<string>()
-      for (const entry of cacheFor('opencode').values()) {
-        if (!allowed.has(entry.root)) continue
+      const entries: ScanCacheEntry[] = []
+      for (const entry of cacheFor('opencode').values()) if (allowed.has(entry.root)) entries.push(entry)
+      // A single entry (or none) is already deduped by the reader, so its rows
+      // can be filtered linearly; multiple entries still dedupe by key.
+      multiEntryBaseline = entries.length > 1
+      for (const entry of entries) {
         for (const record of entry.records) {
-          if (record.timestampMs < windowStartMs) baseline.push(record)
+          if (record.timestampMs >= windowStartMs) continue
+          if (multiEntryBaseline && record.dedupeKey !== null) baselineDeduped.set(record.dedupeKey, record)
+          else if (record.dedupeKey === null) baselineAnonymous.push(record)
+          else baseline.push(record)
         }
       }
     }
-    const merged = new Map<string, UsageRecord>()
-    const anonymous: UsageRecord[] = []
-    const absorb = (record: UsageRecord): void => {
-      if (record.dedupeKey === null) anonymous.push(record)
-      else merged.set(record.dedupeKey, record)
+
+    const merged: UsageRecord[] = []
+    for (const record of baseline) {
+      if (record.dedupeKey !== null && currentKeys.has(record.dedupeKey)) continue
+      merged.push(record)
     }
-    for (const record of baseline) absorb(record)
-    for (const record of currentRecords) {
-      if (record.timestampMs >= windowStartMs) absorb(record)
+    for (const [key, record] of baselineDeduped) {
+      if (!currentKeys.has(key)) merged.push(record)
     }
-    return [...merged.values(), ...anonymous]
+    for (const record of current.values()) merged.push(record)
+    merged.push(...baselineAnonymous, ...currentAnonymous)
+    return merged
   }
 
   /** Fold one provider's freshly committed data into the live narrow overlay. */
@@ -1761,9 +1887,7 @@ export function createUsageService({
     result: ScanResult,
     snapshotRevisions: string | undefined
   ): ForegroundPhase {
-    const seq = ++foregroundSequence
-    const byProvider = new Map(phase.result.byProvider)
-    byProvider.set(provider, result.byProvider.get(provider) ?? [])
+    const incoming = result.byProvider.get(provider) ?? []
     const sources = [...phase.result.sources]
     const replacement = result.sources.find(source => source.provider === provider)
     if (replacement) {
@@ -1771,8 +1895,17 @@ export function createUsageService({
       if (index >= 0) sources[index] = replacement
       else sources.push(replacement)
     }
+    // The provider's query view array is reused verbatim: its records did not
+    // change, so keeping the revisions keeps `summaryMemo` and the inventory
+    // cache warm instead of recomputing identical buckets.
+    if (phase.result.byProvider.get(provider) === incoming) {
+      return { ...phase, result: { ...phase.result, sources } }
+    }
+    const seq = ++foregroundSequence
+    const byProvider = new Map(phase.result.byProvider)
+    byProvider.set(provider, incoming)
     const inventory = new Map(phase.inventoryByProvider)
-    inventory.set(provider, result.byProvider.get(provider) ?? [])
+    inventory.set(provider, incoming)
     const nextResult: ScanResult = {
       ...phase.result,
       byProvider,
@@ -1869,7 +2002,12 @@ export function createUsageService({
       configSignature: output.configSignature,
     }
     // A completion from an older request must never replace a newer overlay.
-    if (!foreground || seq > foreground.seq) foreground = phase
+    if (!foreground || seq > foreground.seq) {
+      foreground = phase
+      // The new overlay supersedes any single-provider narrow cache: a stale
+      // one must not shadow the wider window this pass just read.
+      providerOnlySnapshots.delete('opencode')
+    }
     return foregroundRead(phase)
   }
 
@@ -1922,11 +2060,15 @@ export function createUsageService({
 
   /**
    * OpenCode-only narrow refresh for the model-detail dialog: it updates the
-   * live overlay and its inventory, and never touches the disk shard.
+   * live overlay and its inventory, and never touches the disk shard. The
+   * freshly read window is also remembered for the immediately following
+   * `getSummary(query, false, 'opencode')` (the local ledger exact-hour read),
+   * which may need a range the published overlay does not cover.
    */
   async function refreshOpenCodeForeground(
     phase: ForegroundPhase,
     windowStartMs: number,
+    coveredUntilMs: number,
     context: ScanContext
   ): Promise<ForegroundPhase | undefined> {
     if (context.signature !== phase.configSignature) {
@@ -1941,6 +2083,12 @@ export function createUsageService({
     }
     const records = output.result.byProvider.get('opencode') ?? []
     const seq = ++foregroundSequence
+    providerOnlySnapshots.set('opencode', {
+      result: { ...output.result, revisions: `po:${generation}:${seq}` },
+      configSignature: output.configSignature,
+      windowStartMs,
+      coveredUntilMs,
+    })
     const byProvider = new Map(phase.result.byProvider)
     byProvider.set('opencode', records)
     const sources = [...phase.result.sources]
@@ -2240,7 +2388,9 @@ export function createUsageService({
   /**
    * Model-detail provider refresh. OpenCode on a short view only re-reads its
    * window into the live overlay; every other provider commits its shard and
-   * folds into the overlay when one exists.
+   * folds into the overlay when one exists. A short OpenCode refresh without a
+   * live overlay runs one provider-only narrow pass (a cold ledger refresh, for
+   * example) and never a complete 92-day OpenCode read.
    */
   async function providerPanelTarget(
     provider: UsageProviderKind,
@@ -2250,11 +2400,18 @@ export function createUsageService({
   ): Promise<ReadTarget> {
     const context = await currentRefreshContext()
     const phase = foreground && foreground.configSignature === context.signature ? foreground : undefined
-    if (refresh && phase && twoPhaseStart !== undefined && coveredUntilMs !== undefined) {
-      if (provider === 'opencode') {
-        const updated = await refreshOpenCodeForeground(phase, twoPhaseStart, context)
+    const wantNarrow = twoPhaseStart !== undefined && coveredUntilMs !== undefined
+    if (refresh && provider === 'opencode' && wantNarrow) {
+      if (phase) {
+        const updated = await refreshOpenCodeForeground(phase, twoPhaseStart!, coveredUntilMs!, context)
+        // A stale overlay was dropped and re-read under the current config above;
+        // the narrow single-provider pass is still the right fallback here.
         if (updated) return foregroundRead(updated)
-      } else if (!snapshot) {
+      }
+      return singleProviderNarrowSnapshot(provider, twoPhaseStart!, coveredUntilMs!, context)
+    }
+    if (refresh && phase && wantNarrow) {
+      if (provider !== 'opencode' && !snapshot) {
         // A cold narrow view has no complete snapshot to merge into: refresh
         // just this provider and keep the overlay answering the short window
         // instead of starting a 92-day pass.
@@ -2304,18 +2461,26 @@ export function createUsageService({
               }
             } else {
               let providerOnly: ReadTarget | undefined
-              if (refreshProvider && !snapshot) {
+              // A held single-provider result answers whenever its config still
+              // stands and the query is inside the window it really read. It is
+              // consulted with a complete snapshot present too: a narrow ledger
+              // refresh is exactly such a result.
+              if (refreshProvider) {
                 const held = providerOnlySnapshots.get(refreshProvider)
                 if (held) {
                   const context = await loadScanContext()
-                  if (context.signature === held.configSignature) {
+                  if (context.signature !== held.configSignature) {
+                    providerOnlySnapshots.delete(refreshProvider)
+                  } else if (held.windowStartMs === undefined ||
+                    insideForeground({
+                      windowStartMs: held.windowStartMs,
+                      coveredUntilMs: held.coveredUntilMs!,
+                    }, query)) {
                     providerOnly = {
                       result: held.result,
                       inventoryByProvider: held.result.byProvider,
                       inventoryRevisions: held.result.revisions,
                     }
-                  } else {
-                    providerOnlySnapshots.delete(refreshProvider)
                   }
                 }
               }

@@ -70,6 +70,22 @@ const shardWrites = vi.hoisted(() => ({
 const observerKey = (userData: string, provider: UsageProviderKind): string =>
   `${userData}\u0000${provider}`
 
+/** Counts the daily Antigravity whole-cache prune without touching real work. */
+const antigravityWork = vi.hoisted(() => ({ compactions: 0 }))
+
+vi.mock('../src/main/usage/readers/antigravity', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/main/usage/readers/antigravity')>()
+  return {
+    ...actual,
+    // Service-level prunes go through this import; the reader's own internal
+    // call is a module-local binding and is not counted here.
+    compactAntigravityRecords(...args: Parameters<typeof actual.compactAntigravityRecords>) {
+      antigravityWork.compactions++
+      return actual.compactAntigravityRecords(...args)
+    },
+  }
+})
+
 const cacheReads = vi.hoisted(() => ({ full: 0, providers: [] as UsageProviderKind[] }))
 
 vi.mock('../src/main/usage/scanCache', async (importOriginal) => {
@@ -234,6 +250,7 @@ beforeEach(() => {
   shardWrites.files.clear()
   cacheReads.full = 0
   cacheReads.providers = []
+  antigravityWork.compactions = 0
   clearShardWaiters()
   claudeGate.armed = false
   claudeGate.onReached = undefined
@@ -896,6 +913,121 @@ test('cold OpenCode provider refresh keeps the following window read on OpenCode
     expect(cacheReads.full).toBe(0)
     expect(cacheReads.providers.length).toBeGreaterThan(0)
     expect(cacheReads.providers.every(provider => provider === 'opencode')).toBe(true)
+  } finally {
+    await drainServices()
+    fetchMock.mockRestore()
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 })
+  }
+})
+
+test('cold narrow OpenCode provider refresh reads only its shard, writes nothing, and answers the next window read', async () => {
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'))
+  const home = await mkdtemp(join(tmpdir(), 'usage-provider-narrow-'))
+  try {
+    const userData = join(home, 'app')
+    const opencodeDir = join(home, 'opencode-data')
+    await mkdir(opencodeDir, { recursive: true })
+    await writeFile(join(opencodeDir, 'opencode.db'), 'sqlite-placeholder')
+    const config = await readConfig(userData)
+    config.accounts = [{ id: 'opencode', provider: 'opencode', displayName: 'OpenCode', dataDir: opencodeDir }]
+    await writeConfig(userData, config)
+    const record: UsageRecord = {
+      provider: 'opencode', model: 'opencode/gpt-5.6-sol', timestampMs: Date.parse('2026-11-20T11:00:00Z'),
+      sessionId: 'session', speed: 'standard', reportedCostUsd: null, dedupeKey: 'opencode:a',
+      totals: { ...EMPTY_TOTALS, uncachedInputTokens: 100 },
+    }
+    const reads: (number | undefined)[] = []
+    const reader: OpenCodeWindowReader = {
+      async read(_file, _cutoffMs, windowStartMs) {
+        reads.push(windowStartMs)
+        return {
+          mode: 'replace', records: [record], cursors: {}, readerVersion: OPENCODE_READER_VERSION,
+          complete: windowStartMs === undefined,
+        }
+      },
+      async terminate() { /* no child in tests */ },
+    }
+    const service = testService({
+      home, env: {}, userData, now: () => Date.parse('2026-11-24T00:00:00Z'),
+      bundledSnapshot: resolve('resources/models-dev-snapshot.json'),
+      openCodeReader: reader,
+    })
+    // A 30-day panel request is still a narrow two-phase window.
+    const narrowQuery = { sinceDay: '2026-10-26', untilDay: '2026-11-24', timeZone: 'UTC' }
+    const panel = await service.getSummaryPanel(narrowQuery, {
+      refresh: true, refreshProvider: 'opencode', twoPhase: true,
+    })
+    expect(reads).toEqual([Date.parse('2026-10-26T00:00:00Z')])
+    expect(panel.summary.buckets.find(bucket => bucket.provider === 'opencode')?.records).toBe(1)
+    // Only the OpenCode shard was loaded, never the four-shard cold read.
+    expect(cacheReads.full).toBe(0)
+    expect(cacheReads.providers.length).toBeGreaterThan(0)
+    expect(cacheReads.providers.every(provider => provider === 'opencode')).toBe(true)
+    // A real window read is memory-only: the OpenCode shard is never written.
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(existsSync(join(userData, 'scan-cache-opencode.json'))).toBe(false)
+
+    // The immediately following exact-hour read reuses the narrow result.
+    const hourly = {
+      sinceDay: '2026-11-20', untilDay: '2026-11-24', timeZone: 'UTC', resolution: 'hour' as const,
+      sinceTime: '2026-11-20T00:00:00.000Z', untilTime: '2026-11-22T00:00:00.000Z',
+    }
+    const windowed = await service.getSummary(hourly, false, 'opencode')
+    expect(windowed.buckets.find(bucket => bucket.provider === 'opencode')?.records).toBe(1)
+    expect(reads).toHaveLength(1)
+
+    await service.drain()
+    expect(existsSync(join(userData, 'scan-cache-opencode.json'))).toBe(false)
+  } finally {
+    await drainServices()
+    fetchMock.mockRestore()
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 })
+  }
+})
+
+test('a same-day Antigravity file change does not rerun the whole-cache prune', async () => {
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'))
+  const home = await mkdtemp(join(tmpdir(), 'usage-ag-daily-'))
+  try {
+    const userData = join(home, 'app')
+    const agDir = join(home, 'antigravity')
+    const convDir = join(agDir, 'conversations')
+    await mkdir(convDir, { recursive: true })
+    const write = (file: string, hex: string, append = false) => {
+      const db = new DatabaseSync(file)
+      try {
+        if (append) {
+          db.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(2, Buffer.from(hex, 'hex'))
+        } else {
+          db.exec('CREATE TABLE gen_metadata (idx INTEGER, data BLOB)')
+          db.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(1, Buffer.from(hex, 'hex'))
+        }
+      } finally { db.close() }
+    }
+    const first = join(convDir, 'first.db')
+    const second = join(convDir, 'second.db')
+    write(first, '0a0718af082202100f')
+    write(second, '0a0718bb082202100f')
+    const config = await readConfig(userData)
+    config.accounts = [{ id: 'ag', provider: 'antigravity', displayName: 'Antigravity', dataDir: agDir }]
+    await writeConfig(userData, config)
+    let clock = Date.parse('2026-12-20T12:00:00Z')
+    const service = testService({
+      home, env: {}, userData, now: () => clock,
+      bundledSnapshot: resolve('resources/models-dev-snapshot.json'),
+    })
+    const query = { sinceDay: '2026-12-01', untilDay: '2026-12-20', timeZone: 'UTC' }
+    await service.getSummary(query, true)
+    // The day's first pass prunes the whole cache once per cached database.
+    expect(antigravityWork.compactions).toBe(2)
+
+    // Same day, one database changes: it is re-read (and compacted by the
+    // reader), but the whole-cache prune must not run again.
+    clock += 60 * 60 * 1000
+    write(first, '0a0718c7082202100f', true)
+    const refreshed = await service.getSummary(query, true)
+    expect(refreshed.buckets.some(bucket => bucket.provider === 'antigravity')).toBe(true)
+    expect(antigravityWork.compactions).toBe(2)
   } finally {
     await drainServices()
     fetchMock.mockRestore()
