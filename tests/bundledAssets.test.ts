@@ -244,7 +244,7 @@ describe('bundled serif font', () => {
     expect(face).toContain('font-family: "T3UsageBoard Serif SC"')
     expect(face).toContain('SourceHanSerifSC-VF.otf.woff2')
     expect(face).toContain('font-weight: 200 900')
-    expect(face).toContain('font-display: block')
+    expect(face).toContain('font-display: swap')
     expect(face).not.toContain('local(')
     expect(css).toMatch(/--font-sans:\s*"T3UsageBoard Serif SC",/)
   })
