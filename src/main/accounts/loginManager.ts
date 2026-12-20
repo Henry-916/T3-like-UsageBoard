@@ -8,7 +8,7 @@ import { stripVTControlCharacters } from 'node:util'
 import type { AccountLoginState, StartAccountLoginInput } from '../../shared/limitsTypes'
 import { APP_VERSION } from '../../shared/version'
 import { cliToken } from './antigravityToken'
-import { AGY_CLI_DISABLE_AUTO_UPDATE } from './antigravityCli'
+import { AGY_CLI_DISABLE_AUTO_UPDATE, AGY_CLI_FORCE_FILE_TOKEN_STORAGE } from './antigravityCli'
 import { record, resolveAgyCli, resolveCli, text } from '../limits/probes/cli'
 import { codexAppServerArgs } from '../limits/probes/codexLaunch'
 import { validateExternalUrl } from './externalUrl'
@@ -73,7 +73,7 @@ function parseJson(raw: string): unknown {
 }
 
 async function findAgyCredential(root: string): Promise<Credential> {
-  for (const filename of ['antigravity-oauth-token', 'acp_token.json']) {
+  for (const filename of ['antigravity-oauth-token-unified', 'antigravity-oauth-token', 'acp_token.json']) {
     const raw = await readLoginCredential(root, filename).catch(() => '')
     const json = parseJson(raw)
     const acp = record(json)
@@ -244,7 +244,7 @@ export function createAccountLoginManager(options: LoginOptions) {
         ? ['acp', '--gemini-dir', root, '--app-data-dir', 'antigravity-acp', '--include-default-customizations=false', '--login']
         : codexAppServerArgs({ fileTokenStore: true })
       const env = loginEnvironment(root, provider === 'antigravity'
-        ? { GEMINI_HOME: root, SSH_CONNECTION: '127.0.0.1 0 127.0.0.1 0', AGY_ACP_FORCE_FILE_STORAGE: '1', AGY_CLI_DISABLE_AUTO_UPDATE }
+        ? { GEMINI_HOME: root, SSH_CONNECTION: '127.0.0.1 0 127.0.0.1 0', AGY_CLI_FORCE_FILE_TOKEN_STORAGE, AGY_CLI_DISABLE_AUTO_UPDATE }
         : { CODEX_HOME: root })
       child = (options.spawnProcess ?? spawnLogin)(executable, args, root, env)
       const result = runProtocol(flow, child)

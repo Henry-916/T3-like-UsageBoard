@@ -1,5 +1,8 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
+import { lstat } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
+import type { AntigravityCredentialSlot } from './antigravityToken'
 
 export interface WindowsCredential {
   userName: string
@@ -29,7 +32,8 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 
 public static class AntigravityCredential {
-  private const string Target = "gemini:antigravity";
+  private const string LegacyTarget = "gemini:antigravity";
+  private const string UnifiedTarget = "gemini:antigravity-unified";
   [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
   public struct Credential {
     public uint Flags, Type;
@@ -45,6 +49,8 @@ public static class AntigravityCredential {
   private static extern bool CredReadW(string target, uint type, uint flags, out IntPtr credential);
   [DllImport("advapi32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
   private static extern bool CredWriteW(ref Credential credential, uint flags);
+  [DllImport("advapi32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+  private static extern bool CredDeleteW(string target, uint type, uint flags);
   [DllImport("advapi32.dll")]
   private static extern void CredFree(IntPtr credential);
 
@@ -55,9 +61,16 @@ public static class AntigravityCredential {
     public string blob { get; set; }
   }
 
-  public static Entry Read() {
+  private static string TargetFor(string slot) {
+    if (String.IsNullOrEmpty(slot) || String.Equals(slot, "legacy", StringComparison.Ordinal)) return LegacyTarget;
+    if (String.Equals(slot, "unified", StringComparison.Ordinal)) return UnifiedTarget;
+    throw new ArgumentException("unsupported slot", "slot");
+  }
+
+  public static Entry Read(string slot) {
+    var target = TargetFor(slot);
     IntPtr p;
-    if (!CredReadW(Target, 1, 0, out p)) {
+    if (!CredReadW(target, 1, 0, out p)) {
       int error = Marshal.GetLastWin32Error();
       if (error == 1168) return null;
       throw new Win32Exception(error);
@@ -70,11 +83,12 @@ public static class AntigravityCredential {
     } finally { CredFree(p); }
   }
 
-  public static void Write(string user, string comment, uint persist, byte[] bytes) {
+  public static void Write(string slot, string user, string comment, uint persist, byte[] bytes) {
+    var target = TargetFor(slot);
     var pin = GCHandle.Alloc(bytes, GCHandleType.Pinned);
     try {
       var c = new Credential {
-        TargetName = Target, Type = 1, UserName = user, Comment = comment, Persist = persist,
+        TargetName = target, Type = 1, UserName = user, Comment = comment, Persist = persist,
         CredentialBlobSize = (uint)bytes.Length,
         CredentialBlob = bytes.Length == 0 ? IntPtr.Zero : pin.AddrOfPinnedObject()
       };
@@ -82,11 +96,19 @@ public static class AntigravityCredential {
     } finally { pin.Free(); }
   }
 
-  public static bool CompareAndWrite(string expected, string next) {
-    var current = Read();
+  public static bool CompareAndWrite(string slot, string expected, string next) {
+    var current = Read(slot);
     if (current == null || !String.Equals(current.blob, expected, StringComparison.Ordinal)) return false;
-    Write(current.userName, current.comment, current.persist, Convert.FromBase64String(next));
+    Write(slot, current.userName, current.comment, current.persist, Convert.FromBase64String(next));
     return true;
+  }
+
+  public static void Delete(string slot) {
+    if (CredDeleteW(TargetFor(slot), 1, 0)) return;
+    int error = Marshal.GetLastWin32Error();
+    // An absent entry is already the desired state: deletion stays idempotent.
+    if (error == 1168) return;
+    throw new Win32Exception(error);
   }
 }
 `.trim()
@@ -126,14 +148,17 @@ while ($null -ne ($line = $stdin.ReadLine())) {
     $request = ConvertFrom-Json -InputObject $line
     $id = [int]$request.id
     if ($request.op -eq 'read') {
-      $response = @{ id = $id; ok = $true; entry = [AntigravityCredential]::Read() }
+      $response = @{ id = $id; ok = $true; entry = [AntigravityCredential]::Read([string]$request.slot) }
     } elseif ($request.op -eq 'write') {
       $comment = $request.comment
       if ($null -eq $comment) { $comment = [NullString]::Value }
-      [AntigravityCredential]::Write([string]$request.userName, $comment, [uint32]$request.persist, [Convert]::FromBase64String([string]$request.blob))
+      [AntigravityCredential]::Write([string]$request.slot, [string]$request.userName, $comment, [uint32]$request.persist, [Convert]::FromBase64String([string]$request.blob))
       $response = @{ id = $id; ok = $true }
     } elseif ($request.op -eq 'compareAndWrite') {
-      $response = @{ id = $id; ok = $true; result = [bool]([AntigravityCredential]::CompareAndWrite([string]$request.expected, [string]$request.next)) }
+      $response = @{ id = $id; ok = $true; result = [bool]([AntigravityCredential]::CompareAndWrite([string]$request.slot, [string]$request.expected, [string]$request.next)) }
+    } elseif ($request.op -eq 'delete') {
+      [AntigravityCredential]::Delete([string]$request.slot)
+      $response = @{ id = $id; ok = $true }
     } else {
       throw 'unsupported operation'
     }
@@ -145,11 +170,15 @@ while ($null -ne ($line = $stdin.ReadLine())) {
 `
 
 /** Read-only fallback for a dead/timed-out helper. Writes never reach this path. */
-const oneShotBody = String.raw`
+function oneShotBody(slot: AntigravityCredentialSlot): string {
+  // The slot is a literal from a closed union, so it can never carry script material.
+  const target = slot === 'unified' ? 'unified' : 'legacy'
+  return String.raw`
 [Console]::InputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$data = [AntigravityCredential]::Read()
+$data = [AntigravityCredential]::Read('${target}')
 if ($null -ne $data) { $data | ConvertTo-Json -Compress }
 `
+}
 
 type Timer = ReturnType<typeof setTimeout>
 
@@ -166,7 +195,7 @@ interface HelperFrame {
   result?: unknown
 }
 
-type HelperOperation = 'read' | 'write' | 'compareAndWrite'
+type HelperOperation = 'read' | 'write' | 'compareAndWrite' | 'delete'
 
 interface PendingCall {
   /** The response shape this request accepts; anything else is a protocol error. */
@@ -377,14 +406,14 @@ function parseCredentialOutput(output: string): WindowsCredential {
 }
 
 /** One-shot read-only fallback for a dead helper generation (SPEC 019 transport, unchanged). */
-function readOnce(): Promise<string> {
+function readOnce(slot: AntigravityCredentialSlot): Promise<string> {
   // Never start a process once quit has begun, even if a request failed just before it.
   if (shutdown) return Promise.reject(HELPER_CLOSED)
   return new Promise((resolve, reject) => {
     const fail = (): void => reject(new Error('无法读取 Antigravity 的 Windows 凭据'))
     const child = execFile(
       powershellExecutable(),
-      ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedCommand(buildScript(oneShotBody))],
+      ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedCommand(buildScript(oneShotBody(slot)))],
       { windowsHide: true, timeout: WINDOWS_CREDENTIAL_REQUEST_TIMEOUT_MS },
       (error, stdout) => {
         inFlightOneShots.delete(child)
@@ -398,18 +427,25 @@ function readOnce(): Promise<string> {
   })
 }
 
-export async function readAntigravityCredential(): Promise<WindowsCredential | undefined> {
+/** `legacy` stays on the historical frame shape so older helpers keep working. */
+function slotFields(slot: AntigravityCredentialSlot): Record<string, unknown> {
+  return slot === 'unified' ? { slot: 'unified' } : {}
+}
+
+export async function readAntigravityCredential(
+  slot: AntigravityCredentialSlot = 'legacy'
+): Promise<WindowsCredential | undefined> {
   if (process.platform !== 'win32') return undefined
   const epoch = transportEpoch
   let frame: HelperFrame
   try {
-    frame = await send('read')
+    frame = await send('read', slotFields(slot))
   } catch (error) {
     // Read-only requests may fall back to one shot, but never across a shutdown: neither when
     // quit has begun, nor for a read that began before one (a later request reopening the
     // transport must not revive this stale read).
     if (shutdown || error === HELPER_CLOSED || epoch !== transportEpoch) throw error
-    const output = await readOnce()
+    const output = await readOnce(slot)
     if (!output) return undefined
     return parseCredentialOutput(output)
   }
@@ -417,10 +453,13 @@ export async function readAntigravityCredential(): Promise<WindowsCredential | u
   return toCredential(frame.entry)
 }
 
-export async function writeAntigravityCredential(entry: WindowsCredential): Promise<void> {
+export async function writeAntigravityCredential(
+  entry: WindowsCredential, slot: AntigravityCredentialSlot = 'legacy'
+): Promise<void> {
   if (process.platform !== 'win32') throw new Error('仅 Windows 支持写入 Antigravity 系统凭据')
   try {
     await send('write', {
+      ...slotFields(slot),
       userName: entry.userName,
       comment: entry.comment ?? null,
       persist: entry.persist,
@@ -433,11 +472,14 @@ export async function writeAntigravityCredential(entry: WindowsCredential): Prom
 }
 
 /** Call under the main-process transaction lock; external writers are not locked. */
-export async function compareAndWriteAntigravityCredential(expected: Buffer, next: Buffer): Promise<boolean> {
+export async function compareAndWriteAntigravityCredential(
+  expected: Buffer, next: Buffer, slot: AntigravityCredentialSlot = 'legacy'
+): Promise<boolean> {
   if (process.platform !== 'win32') return false
   let frame: HelperFrame
   try {
     frame = await send('compareAndWrite', {
+      ...slotFields(slot),
       expected: expected.toString('base64'),
       next: next.toString('base64')
     })
@@ -447,6 +489,49 @@ export async function compareAndWriteAntigravityCredential(expected: Buffer, nex
   }
   if (typeof frame.result !== 'boolean') throw new Error('无法确认 Antigravity 的 Windows 凭据写入结果')
   return frame.result
+}
+
+/**
+ * Deletes one slot's CredMan entry. `ERROR_NOT_FOUND` is success: the transaction only needs the
+ * entry gone, no matter who removed it first.
+ */
+export async function deleteAntigravityCredential(slot: AntigravityCredentialSlot): Promise<void> {
+  if (process.platform !== 'win32') return
+  try {
+    await send('delete', slotFields(slot))
+  } catch {
+    throw new Error('无法删除 Antigravity 的 Windows 凭据')
+  }
+}
+
+/** The marker file Antigravity 2.42.0 writes while it uses the `unified` slot. */
+export function antigravityUnifiedSessionFlagPath(home = homedir()): string {
+  return join(home, '.gemini', 'antigravity-unified-session')
+}
+
+/**
+ * Presence of the marker file is the only reliable active-slot signal: a missing file is the
+ * legacy slot, anything else (a permission error, a junction) must surface to the caller.
+ */
+export async function detectActiveAntigravitySlot(
+  flagPath = antigravityUnifiedSessionFlagPath()
+): Promise<AntigravityCredentialSlot> {
+  try {
+    await lstat(flagPath)
+    return 'unified'
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'legacy'
+    throw error
+  }
+}
+
+/** Reads whichever slot the marker file currently selects, and reports which one it was. */
+export async function readActiveAntigravityCredential(
+  flagPath = antigravityUnifiedSessionFlagPath()
+): Promise<(WindowsCredential & { slot: AntigravityCredentialSlot }) | undefined> {
+  const slot = await detectActiveAntigravitySlot(flagPath)
+  const entry = await readAntigravityCredential(slot)
+  return entry ? { ...entry, slot } : undefined
 }
 
 /**

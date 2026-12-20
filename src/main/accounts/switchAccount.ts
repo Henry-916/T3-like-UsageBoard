@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import type { DiscoveredAccount } from '../../shared/types'
 import { writeFileAtomic } from '../jsonFile'
-import { cliToken } from './antigravityToken'
+import { antigravityTokenSlot, cliToken, type AntigravityCredentialSlot } from './antigravityToken'
 import { antigravityTokenKey, type AntigravityTokenCache } from '../limits/antigravityTokenCache'
 import { credentialEmail, field } from './identities'
 import type { WindowsCredential } from './windowsCredentials'
@@ -22,6 +22,21 @@ export class SwitchRollbackError extends Error {
   constructor() {
     super('切换失败，且无法恢复原凭证或项目缓存。请停止操作并使用备份恢复。')
   }
+}
+
+/** The marker file only ever carries its own existence; anything large is not ours. */
+const MAX_FLAG_BYTES = 64 * 1024
+
+/**
+ * The two credential slots plus the marker file that says which one is live. Injectable so the
+ * transaction can be exercised without Windows Credential Manager.
+ */
+export interface AntigravitySwitchStore {
+  flagPath: string
+  read(slot: AntigravityCredentialSlot): Promise<WindowsCredential | undefined>
+  compareWrite(slot: AntigravityCredentialSlot, expected: Buffer, next: Buffer): Promise<boolean>
+  write(slot: AntigravityCredentialSlot, value: WindowsCredential): Promise<void>
+  remove(slot: AntigravityCredentialSlot): Promise<void>
 }
 
 function missing(error: unknown): boolean {
@@ -145,45 +160,123 @@ export async function prepareCodexSwitch(file: string, target: Buffer): Promise<
 }
 
 export async function prepareAntigravitySwitch(
-  target: Buffer, cacheFiles: string[],
-  read: () => Promise<WindowsCredential | undefined>,
-  compareWrite: (expected: Buffer, next: Buffer) => Promise<boolean>,
-  write: (value: WindowsCredential) => Promise<void>
+  target: Buffer, cacheFiles: string[], store: AntigravitySwitchStore
 ): Promise<Prepared> {
-  const before = await read()
-  if (!before) throw new Error('Missing Windows credential')
+  const toSlot = antigravityTokenSlot(JSON.parse(decode(target)) as unknown)
+  const flag = await readSlotFlag(store.flagPath)
+  const fromSlot = flag.slot
+  const read = await store.read(fromSlot)
+  if (!read) throw new Error('Missing Windows credential')
+  const before: WindowsCredential = read
+  const crossSlot = fromSlot !== toSlot
+  // Only a cross-slot switch touches a second entry, so only it needs the target slot's state.
+  const previousTarget = crossSlot ? await store.read(toSlot) : undefined
   const cache = await Promise.all(cacheFiles.map(async file => [file, await readOptional(file)] as const))
   let attempted = false
   const removed: Array<readonly [string, Buffer]> = []
+
+  async function dropCache(): Promise<void> {
+    for (const [file, bytes] of cache) {
+      if (!bytes) continue
+      if (!(await readOptional(file))?.equals(bytes)) throw new Error('Project cache changed')
+      await rm(file)
+      removed.push([file, bytes])
+    }
+  }
+
+  /** Re-reads everything the apply phase is about to overwrite; any drift aborts untouched. */
+  async function recheckCrossSlot(): Promise<void> {
+    const current = await readSlotFlag(store.flagPath)
+    if (current.slot !== fromSlot || !sameBytes(current.previous, flag.previous)) {
+      throw new Error('Active credential slot changed')
+    }
+    if (!(await store.read(fromSlot))?.blob.equals(before.blob)) throw new Error('Windows credential changed')
+    if (!sameBytes((await store.read(toSlot))?.blob, previousTarget?.blob)) throw new Error('Windows credential changed')
+  }
+
+  /**
+   * Rollback order is the mirror of the apply order: the marker file decides which slot is live,
+   * so it is restored first and the target entry second (SPEC 037 §2.3).
+   */
+  async function restoreCrossSlot(): Promise<boolean> {
+    let failed = false
+    const run = async (task: () => Promise<void>): Promise<void> => {
+      try { await task() } catch { failed = true }
+    }
+    await run(async () => {
+      // Back to the slot the switch came from: unified restores its marker, legacy removes it.
+      if (fromSlot === 'unified') await writeFileAtomic(store.flagPath, flag.previous ?? Buffer.alloc(0))
+      else await rm(store.flagPath, { force: true })
+    })
+    await run(async () => {
+      if (!(await store.read(toSlot))?.blob.equals(target)) return
+      if (previousTarget) await store.write(toSlot, previousTarget)
+      else await store.remove(toSlot)
+    })
+    return !failed
+  }
+
   return {
     original: before.blob,
     async apply() {
+      if (!crossSlot) {
+        attempted = true
+        if (!await store.compareWrite(fromSlot, before.blob, target)) {
+          attempted = false
+          throw new Error('Windows credential changed')
+        }
+        await dropCache()
+        return
+      }
+      await recheckCrossSlot()
       attempted = true
-      if (!await compareWrite(before.blob, target)) {
-        attempted = false
-        throw new Error('Windows credential changed')
-      }
-      for (const [file, bytes] of cache) {
-        if (!bytes) continue
-        if (!(await readOptional(file))?.equals(bytes)) throw new Error('Project cache changed')
-        await rm(file)
-        removed.push([file, bytes])
-      }
+      // Target slot first: the marker file must never point at an entry that is not there yet.
+      await store.write(toSlot, {
+        userName: previousTarget?.userName || (toSlot === 'unified' ? 'antigravity-unified' : 'antigravity'),
+        comment: previousTarget?.comment,
+        persist: previousTarget?.persist || before.persist || 2,
+        blob: target
+      })
+      if (toSlot === 'unified') await writeFileAtomic(store.flagPath, Buffer.alloc(0))
+      else await rm(store.flagPath)
+      await dropCache()
     },
     async restore() {
-      const results = await Promise.allSettled([
-        (async () => {
-          if (!attempted) return
-          const seen = await read()
-          if (seen?.blob.equals(before.blob)) return
-          if (seen && !seen.blob.equals(target)) throw new Error('Windows credential changed')
-          await write(before)
-        })(),
-        ...removed.map(([file, bytes]) => writeFileAtomic(file, bytes))
-      ])
-      if (results.some(result => result.status === 'rejected')) throw new Error('Rollback incomplete')
+      let failed = false
+      if (attempted) {
+        if (crossSlot) {
+          failed = !await restoreCrossSlot()
+        } else {
+          try {
+            const seen = await store.read(fromSlot)
+            if (!seen?.blob.equals(before.blob)) {
+              if (seen && !seen.blob.equals(target)) throw new Error('Windows credential changed')
+              await store.write(fromSlot, before)
+            }
+          } catch { failed = true }
+        }
+      }
+      const results = await Promise.allSettled(removed.map(([file, bytes]) => writeFileAtomic(file, bytes)))
+      if (failed || results.some(result => result.status === 'rejected')) throw new Error('Rollback incomplete')
     }
   }
+}
+
+/** The active slot is only ever expressed by the presence of Antigravity's marker file. */
+async function readSlotFlag(flagPath: string): Promise<{ slot: AntigravityCredentialSlot; previous?: Buffer }> {
+  try {
+    const info = await lstat(flagPath)
+    if (!info.isFile() || info.size > MAX_FLAG_BYTES) throw new Error('Unexpected credential slot marker')
+    return { slot: 'unified', previous: await readFile(flagPath) }
+  } catch (error) {
+    if (missing(error)) return { slot: 'legacy' }
+    throw error
+  }
+}
+
+function sameBytes(left: Buffer | undefined, right: Buffer | undefined): boolean {
+  if (!left || !right) return left === undefined && right === undefined
+  return left.equals(right)
 }
 
 export async function readSwitchTarget(

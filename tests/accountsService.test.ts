@@ -76,6 +76,42 @@ test('lists only usable auto credentials, persists hiding, and restores without 
   }
 })
 
+test('accepts a unified-slot Antigravity credential and discovers it', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'usage-accounts-unified-'))
+  try {
+    const userData = join(home, 'app')
+    const id = 'manual-00000000-0000-0000-0000-00000000000a'
+    const service = createAccountService({
+      userData, pickDirectory: async () => undefined,
+      encrypt: text => Buffer.from(`encrypted:${text}`), decrypt: bytes => bytes.toString().slice('encrypted:'.length),
+      discover: config => discoverAccounts(config, { home, env: {} })
+    })
+    const credential = {
+      filename: 'antigravity-oauth-token-unified',
+      text: '{"token":{"access_token":"fixture"},"unified":true}'
+    }
+    const report = await service.addManagedAccount({ id, provider: 'antigravity' }, credential)
+    expect(report.accounts).toMatchObject([{ id, provider: 'antigravity', hasCredential: true }])
+    const stored = join(userData, 'accounts', id, credential.filename)
+    expect(await service.readCredential(stored)).toEqual(JSON.parse(credential.text))
+
+    // Discovery looks for both slot files, never only the legacy name.
+    const dataDir = join(home, '.gemini', 'antigravity-cli')
+    await mkdir(dataDir, { recursive: true })
+    await writeFile(join(dataDir, credential.filename), credential.text)
+    const discovered = await discoverAccounts(await readConfig(userData), { home, env: {} })
+    const native = discovered.find(account => account.provider === 'antigravity' && account.origin === 'native')!
+    expect(native.credentialPaths?.slice(0, 3)).toEqual([
+      join(dataDir, 'antigravity-oauth-token-unified'),
+      join(dataDir, 'antigravity-oauth-token'),
+      join(dataDir, 'acp_token.json')
+    ])
+    expect((await service.list()).accounts.some(account => account.provider === 'antigravity')).toBe(true)
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
 test('managed accounts validate ownership, use canonical labels, and clean up after the removal callback', async () => {
   const home = await mkdtemp(join(tmpdir(), 'usage-accounts-managed-'))
   try {

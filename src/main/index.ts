@@ -23,7 +23,7 @@ import { createCodexResetCreditConsumer } from './limits/codexResetCredit'
 import { probeOpenCode } from './limits/probes/opencode'
 import { migrateUserData } from './userDataMigration'
 import { createTrayPanel } from './trayPanel'
-import { closeWindowsCredentialHelper, readAntigravityCredential, writeAntigravityCredential, compareAndWriteAntigravityCredential } from './accounts/windowsCredentials'
+import { closeWindowsCredentialHelper, readAntigravityCredential, writeAntigravityCredential, compareAndWriteAntigravityCredential, deleteAntigravityCredential, readActiveAntigravityCredential, antigravityUnifiedSessionFlagPath } from './accounts/windowsCredentials'
 import { stopAntigravityForSwitch, stopCodexForSwitch } from './accounts/windowsSwitchProcesses'
 import { assertSwitchPath, prepareAntigravitySwitch, prepareCodexSwitch, readSwitchTarget, runAccountSwitch, SwitchRollbackError } from './accounts/switchAccount'
 import { readConfig, updateConfig } from './configStore'
@@ -199,7 +199,8 @@ if (!app.requestSingleInstanceLock()) {
       pickDirectory: () => pickDirectory('选择数据目录'),
       encrypt,
       decrypt,
-      readAntigravityCredential,
+      // The active slot is decided by the marker file, not by which target we happen to read.
+      readAntigravityCredential: readActiveAntigravityCredential,
       async onAccountRemoved(account): Promise<void> {
         if (account.provider !== 'antigravity' || !account.credentialPath) return
         const stored = await accounts.readCredential(account.credentialPath).catch(() => undefined) as
@@ -331,15 +332,24 @@ if (!app.requestSingleInstanceLock()) {
           .catch(() => { throw new Error('无法读取目标账号凭证。') })
         const codexFile = join(process.env.CODEX_HOME?.trim() || join(homedir(), '.codex'), 'auth.json')
         const cacheFiles = ['antigravity-cli', 'antigravity'].map(dir => join(homedir(), '.gemini', dir, 'cache', 'default_project_id.txt'))
+        // The marker file decides which CredMan slot is live, so it is part of the guarded set.
+        const unifiedFlagPath = antigravityUnifiedSessionFlagPath()
         try {
-          await Promise.all((provider === 'codex' ? [codexFile, dirname(codexFile)] : cacheFiles).map(path => assertSwitchPath(path)))
+          await Promise.all((provider === 'codex'
+            ? [codexFile, dirname(codexFile)]
+            : [...cacheFiles, unifiedFlagPath]).map(path => assertSwitchPath(path)))
         } catch { throw new Error('默认凭证或项目缓存路径不安全，未切换。') }
         await runAccountSwitch({
           provider, target, expectedEmail: selected.email,
           stop: provider === 'codex' ? stopCodexForSwitch : stopAntigravityForSwitch,
           prepare: bytes => provider === 'codex' ? prepareCodexSwitch(codexFile, bytes)
-            : prepareAntigravitySwitch(bytes, cacheFiles, readAntigravityCredential,
-              compareAndWriteAntigravityCredential, writeAntigravityCredential),
+            : prepareAntigravitySwitch(bytes, cacheFiles, {
+              flagPath: unifiedFlagPath,
+              read: readAntigravityCredential,
+              compareWrite: (slot, expected, next) => compareAndWriteAntigravityCredential(expected, next, slot),
+              write: (slot, value) => writeAntigravityCredential(value, slot),
+              remove: deleteAntigravityCredential
+            }),
           snapshot: text => accounts.snapshotCurrentCredential(provider, text)
         }).catch(error => {
           if (error instanceof SwitchRollbackError) {

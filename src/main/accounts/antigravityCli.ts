@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promise
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { z } from 'zod'
-import { cliToken } from './antigravityToken'
+import { cliToken, isUnifiedAntigravityToken } from './antigravityToken'
 
 /**
  * Shared launcher for the official Antigravity CLI (SPEC 019 §2.1).
@@ -21,6 +21,16 @@ export type AgyAuthMethod = 'consumer' | 'gcp'
 
 /** The standard CLI (usage/models/-p) has no `--app-data-dir`; it always reads this path. */
 export const AGY_TOKEN_RELATIVE_PATH = join('.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+
+/** Antigravity 2.42.0's `unified` slot: the CLI reads this file instead of the legacy one. */
+export const AGY_UNIFIED_TOKEN_RELATIVE_PATH = join('.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified')
+/** Native (CredMan) marker the 2.42.0 binary checks next to `~/.gemini`. */
+export const AGY_NATIVE_UNIFIED_FLAG_RELATIVE_PATH = join('.gemini', 'antigravity-unified-session')
+/** File-storage marker the CLI writes beside a unified token file. */
+export const AGY_FILE_UNIFIED_FLAG_RELATIVE_PATH = join('.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified-session')
+
+/** Every plaintext token path a sandbox can hold; cleanup must leave none of them behind. */
+const AGY_SCRATCH_TOKEN_PATHS = [AGY_TOKEN_RELATIVE_PATH, AGY_UNIFIED_TOKEN_RELATIVE_PATH] as const
 
 /** The binary only accepts the exact lowercase string, unlike the old `1`. */
 export const AGY_CLI_DISABLE_AUTO_UPDATE = 'true'
@@ -112,14 +122,20 @@ export interface AgyScratch {
   root: string
   cwd: string
   env: NodeJS.ProcessEnv
-  /** Present only in `file` mode. */
+  /** Present only in `file` mode: the slot's token file the run was seeded with. */
   tokenPath?: string
+  /** Present only in `file` mode: every path a rotation could have written to. */
+  tokenPaths?: string[]
+  /** True when this sandbox represents the `unified` slot. */
+  unified: boolean
 }
 
 export interface AgyScratchOptions {
   mode: AgyAuthMode
   /** Full credential document (auth method plus `token`) for `file` mode. */
   credential?: Record<string, unknown>
+  /** Slot hint; `file` mode also derives it from the credential document itself. */
+  unified?: boolean
   tempRoot?: string
   signal?: AbortSignal
 }
@@ -127,25 +143,42 @@ export interface AgyScratchOptions {
 /**
  * Creates a private scratch root with an empty working directory. `file` mode seeds the
  * standard CLI token path, converting only the legacy `oauth-personal` alias.
+ *
+ * A `unified` sandbox also carries the marker file the CLI looks for, so the child replays the
+ * same slot decision the host profile made (SPEC 037 §2.4).
  */
 export async function createAgyScratch(options: AgyScratchOptions): Promise<AgyScratch> {
+  const unified = options.unified === true || isUnifiedAntigravityToken(options.credential)
   let root: string | undefined
   let tokenPath: string | undefined
   try {
     root = await mkdtemp(join(options.tempRoot ?? tmpdir(), 'usage-agy-cli-'))
-    const cwd = join(root, 'cwd')
+    const scratchRoot = root
+    const cwd = join(scratchRoot, 'cwd')
     await mkdir(cwd, { recursive: true, mode: 0o700 })
-    const env = agyEnvironment(root, options.mode)
-    if (options.mode === 'native') return { mode: 'native', root, cwd, env }
+    const env = agyEnvironment(scratchRoot, options.mode)
+    const writeOptions = { mode: 0o600, ...(options.signal ? { signal: options.signal } : {}) }
+    if (options.mode === 'native') {
+      if (unified) {
+        const flagPath = join(scratchRoot, AGY_NATIVE_UNIFIED_FLAG_RELATIVE_PATH)
+        await mkdir(dirname(flagPath), { recursive: true, mode: 0o700 })
+        await writeFile(flagPath, '', writeOptions)
+      }
+      return { mode: 'native', root: scratchRoot, cwd, env, unified }
+    }
     const credential = options.credential
     if (!credential) throw new Error('missing antigravity credential')
-    tokenPath = join(root, AGY_TOKEN_RELATIVE_PATH)
+    tokenPath = join(scratchRoot, unified ? AGY_UNIFIED_TOKEN_RELATIVE_PATH : AGY_TOKEN_RELATIVE_PATH)
     await mkdir(dirname(tokenPath), { recursive: true, mode: 0o700 })
     const document = { ...credential, auth_method: agyAuthMethod(credential.auth_method) }
-    await writeFile(tokenPath, `${JSON.stringify(document)}\n`, {
-      mode: 0o600, ...(options.signal ? { signal: options.signal } : {})
-    })
-    return { mode: 'file', root, cwd, env, tokenPath }
+    await writeFile(tokenPath, `${JSON.stringify(document)}\n`, writeOptions)
+    if (unified) {
+      await writeFile(join(scratchRoot, AGY_FILE_UNIFIED_FLAG_RELATIVE_PATH), '', writeOptions)
+    }
+    return {
+      mode: 'file', root: scratchRoot, cwd, env, tokenPath, unified,
+      tokenPaths: AGY_SCRATCH_TOKEN_PATHS.map(relative => join(scratchRoot, relative))
+    }
   } catch (error) {
     // A partially seeded token (for example an abort mid-write) is scrubbed before the root,
     // so a failed seed never leaves credential bytes behind.
@@ -156,19 +189,25 @@ export async function createAgyScratch(options: AgyScratchOptions): Promise<AgyS
 }
 
 /**
- * Unlinks the seeded plaintext token. True means no token file is left behind (already absent
- * counts), so a caller may treat the sandbox as secret-free.
+ * Unlinks every plaintext token the sandbox may hold. True means no token file is left behind
+ * (already absent counts), so a caller may treat the sandbox as secret-free.
+ *
+ * Both slots are scrubbed: `agy` upgrades a legacy seed to the unified path when it refreshes
+ * the login, so the seeded path alone is not enough (SPEC 037 §2.4).
  */
 export async function unlinkAgyScratchToken(
   scratch: AgyScratch, unlinkToken: (path: string) => Promise<void> = path => unlink(path)
 ): Promise<boolean> {
-  if (!scratch.tokenPath) return true
-  try {
-    await unlinkToken(scratch.tokenPath)
-    return true
-  } catch (error) {
-    return (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT'
+  if (scratch.mode !== 'file') return true
+  let clean = true
+  for (const relative of AGY_SCRATCH_TOKEN_PATHS) {
+    try {
+      await unlinkToken(join(scratch.root, relative))
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') clean = false
+    }
   }
+  return clean
 }
 
 /**
@@ -200,15 +239,28 @@ export async function removeAgyScratch(
   return removeAgyScratchRoot(scratch, remove)
 }
 
-/** Reads the credential the CLI may have rotated inside the sandbox token file. */
+/**
+ * Reads the credential the CLI may have rotated inside the sandbox. The seeded slot's path is
+ * tried first, then the unified path, because a legacy seed can be upgraded in place.
+ */
 export async function readAgyScratchToken(scratch: AgyScratch): Promise<AgyCredential['token'] | undefined> {
-  if (!scratch.tokenPath) return undefined
-  const raw = await readFile(scratch.tokenPath, 'utf8').catch(() => undefined)
-  if (raw === undefined) return undefined
-  let parsed: unknown
-  try { parsed = JSON.parse(raw) } catch { return undefined }
-  const next = cliToken.safeParse(parsed)
-  return next.success ? next.data.token : undefined
+  if (scratch.mode !== 'file') return undefined
+  const candidates = scratch.tokenPath
+    ? [scratch.tokenPath, ...AGY_SCRATCH_TOKEN_PATHS.map(relative => join(scratch.root, relative))]
+    : AGY_SCRATCH_TOKEN_PATHS.map(relative => join(scratch.root, relative))
+  const seen = new Set<string>()
+  for (const path of candidates) {
+    const key = process.platform === 'win32' ? path.toLowerCase() : path
+    if (seen.has(key)) continue
+    seen.add(key)
+    const raw = await readFile(path, 'utf8').catch(() => undefined)
+    if (raw === undefined) continue
+    let parsed: unknown
+    try { parsed = JSON.parse(raw) } catch { continue }
+    const next = cliToken.safeParse(parsed)
+    if (next.success) return next.data.token
+  }
+  return undefined
 }
 
 /**

@@ -31,7 +31,8 @@ const MAX_CREDENTIAL_BYTES = 512 * 1024
 const ACCOUNT_REPORT_TTL_MS = 30_000
 const manualId = /^manual-[a-f0-9-]{36}$/
 const isNonempty = (value: unknown): boolean => typeof value === 'string' && Boolean(value.trim())
-const antigravityCredential = (name: string): boolean => name === 'acp_token.json' || name === 'antigravity-oauth-token'
+const antigravityCredential = (name: string): boolean =>
+  name === 'acp_token.json' || name === 'antigravity-oauth-token' || name === 'antigravity-oauth-token-unified'
 
 /** Controls CredMan read reuse for one discovery pass (SPEC 019 §2.2.2). */
 export interface AccountDiscoveryOptions {

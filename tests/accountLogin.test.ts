@@ -101,6 +101,22 @@ describe('mock account login', () => {
     await expect(lstat(cwd)).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
+  it('accepts a unified-slot login token and forces file token storage for the child', async () => {
+    const f = await fixture()
+    await f.manager.start({ provider: 'antigravity' })
+    const [, , cwd, env] = f.spawnProcess.mock.calls[0]
+    // The 2.42.0 binary now keys the storage switch off `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`.
+    expect(env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe('1')
+    expect(env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('true')
+    const acp = join(cwd, 'antigravity-acp')
+    const credential = '{"token":{"access_token":"mock-unified"},"unified":true}'
+    await writeFile(join(acp, 'antigravity-oauth-token-unified'), credential)
+    f.child.emit('close', 0)
+    await vi.waitFor(() => expect(f.manager.getState().phase).toBe('succeeded'))
+    expect(f.commitAccount).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ provider: 'antigravity' }),
+      { filename: 'antigravity-oauth-token-unified', text: credential })
+  })
+
   it.each([false, true])('runs the Codex protocol with an isolated profile (cancel=%s)', async cancel => {
     vi.stubEnv('OPENAI_API_KEY', 'host-secret')
     const f = await fixture()

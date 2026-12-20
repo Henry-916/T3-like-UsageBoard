@@ -9,7 +9,7 @@ import { antigravityFamilyKey } from '../../../shared/usageLimits'
 import { credentialEmail, normalizeEmail } from '../../accounts/identities'
 import { killWindowsTree } from '../../processTree'
 import { antigravityTokenKey, createAntigravityTokenCache, type AntigravityTokenCache, type CachedAntigravityToken } from '../antigravityTokenCache'
-import { cliToken } from '../../accounts/antigravityToken'
+import { cliToken, isUnifiedAntigravityToken } from '../../accounts/antigravityToken'
 import {
   agyAuthMethod, agyTokenExpiry, createAgyScratch, readAgyScratchToken,
   removeAgyScratchRoot, unlinkAgyScratchToken,
@@ -380,12 +380,15 @@ async function runActive(
   const executable = await (deps.resolveCli ?? resolveProbeAgyCli)()
   ctx.signal.throwIfAborted()
   if (!executable) return { kind: 'failed', reason: 'cli_missing' }
+  // The active slot is decided by the credential document itself, before the sandbox exists.
+  const stored = decodeCredential(account.currentCredential ?? account.credentialSource?.currentCredential)
   let scratch: AgyScratch | undefined
   let run: CommandRun | undefined
   try {
     // Native auth: an isolated profile, but the Windows session credential stays visible.
     scratch = await createAgyScratch({
-      mode: 'native', ...(deps.tempRoot ? { tempRoot: deps.tempRoot } : {}), signal: ctx.signal
+      mode: 'native', unified: isUnifiedAntigravityToken(stored),
+      ...(deps.tempRoot ? { tempRoot: deps.tempRoot } : {}), signal: ctx.signal
     })
     run = await runAgy(executable, ['usage', '--json'], {
       cwd: scratch.cwd, env: scratch.env, signal: ctx.signal, spawn: deps.spawn ?? spawn
@@ -398,7 +401,7 @@ async function runActive(
   if (!run) return { kind: 'failed' }
   const result = interpretUsage(run, now())
   if (result.kind !== 'ok') return result
-  await reportEmail(account, decodeCredential(account.currentCredential), ctx)
+  await reportEmail(account, stored, ctx)
   return { ...result, fingerprint: sha256('antigravity-current') }
 }
 

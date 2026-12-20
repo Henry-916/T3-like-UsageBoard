@@ -9,7 +9,7 @@ import { assertSwitchPath } from './switchAccount'
 export const providers = ['antigravity', 'opencode', 'codex', 'claude'] as const
 export const providerNames = { antigravity: 'Antigravity', opencode: 'OpenCode', codex: 'Codex', claude: 'Claude Code' }
 const credentials: Record<UsageProviderKind, string[]> = {
-  antigravity: ['acp_token.json', 'antigravity-oauth-token'],
+  antigravity: ['antigravity-oauth-token-unified', 'antigravity-oauth-token', 'acp_token.json'],
   opencode: ['auth.json'],
   codex: ['auth.json'],
   claude: ['.credentials.json']

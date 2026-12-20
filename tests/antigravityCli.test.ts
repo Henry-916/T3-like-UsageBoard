@@ -1,10 +1,11 @@
-import { mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test, vi } from 'vitest'
 import {
-  AGY_TOKEN_RELATIVE_PATH, agyAuthMethod, agyEnvironment, createAgyScratch, readAgyScratchToken,
-  removeAgyScratch, UnsupportedAgyAuthMethodError
+  AGY_FILE_UNIFIED_FLAG_RELATIVE_PATH, AGY_NATIVE_UNIFIED_FLAG_RELATIVE_PATH, AGY_TOKEN_RELATIVE_PATH,
+  AGY_UNIFIED_TOKEN_RELATIVE_PATH, agyAuthMethod, agyEnvironment, createAgyScratch, readAgyScratchToken,
+  removeAgyScratch, unlinkAgyScratchToken, UnsupportedAgyAuthMethodError
 } from '../src/main/accounts/antigravityCli'
 
 const credential = {
@@ -113,6 +114,55 @@ test('native scratch has no token file but still yields an empty, isolated cwd',
     expect(scratch.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined()
     await expect(stat(join(scratch.root, '.gemini'))).rejects.toMatchObject({ code: 'ENOENT' })
     expect(await removeAgyScratch(scratch)).toBe(true)
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true })
+  }
+})
+
+test('a native unified scratch carries the marker file the 2.42.0 binary checks', async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), 'agy-cli-native-unified-'))
+  try {
+    const scratch = await createAgyScratch({ mode: 'native', unified: true, tempRoot })
+    const flag = join(scratch.root, AGY_NATIVE_UNIFIED_FLAG_RELATIVE_PATH)
+    expect((await stat(flag)).isFile()).toBe(true)
+    expect(await readFile(flag, 'utf8')).toBe('')
+    // No token file: the slot only affects which CredMan target the CLI reads.
+    expect(scratch.tokenPath).toBeUndefined()
+    expect(await removeAgyScratch(scratch)).toBe(true)
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true })
+  }
+})
+
+test('a unified file scratch seeds the unified token path, its marker, and reads it back', async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), 'agy-cli-file-unified-'))
+  try {
+    const unified = { ...credential, unified: true }
+    const scratch = await createAgyScratch({ mode: 'file', credential: unified, tempRoot })
+    expect(scratch.tokenPath).toBe(join(scratch.root, AGY_UNIFIED_TOKEN_RELATIVE_PATH))
+    expect(await readFile(scratch.tokenPath!, 'utf8')).toBe(`${JSON.stringify(unified)}\n`)
+    expect((await stat(join(scratch.root, AGY_FILE_UNIFIED_FLAG_RELATIVE_PATH))).isFile()).toBe(true)
+    // The legacy path stays untouched so the two slots never alias each other.
+    await expect(stat(join(scratch.root, AGY_TOKEN_RELATIVE_PATH))).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(await readAgyScratchToken(scratch)).toEqual(credential.token)
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true })
+  }
+})
+
+test('cleaning a scratch removes either token path, even one the CLI upgraded to unified', async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), 'agy-cli-file-upgrade-'))
+  try {
+    // Seeded as legacy, then `agy` refreshes the login into the unified slot.
+    const scratch = await createAgyScratch({ mode: 'file', credential, tempRoot })
+    const unifiedPath = join(scratch.root, AGY_UNIFIED_TOKEN_RELATIVE_PATH)
+    await writeFile(unifiedPath, `${JSON.stringify({ ...credential, unified: true })}\n`)
+    expect(await readAgyScratchToken(scratch)).toEqual(credential.token)
+    expect(await unlinkAgyScratchToken(scratch)).toBe(true)
+    await expect(stat(scratch.tokenPath!)).rejects.toMatchObject({ code: 'ENOENT' })
+    await expect(stat(unifiedPath)).rejects.toMatchObject({ code: 'ENOENT' })
+    // Idempotent: both paths already absent still counts as clean.
+    expect(await unlinkAgyScratchToken(scratch)).toBe(true)
   } finally {
     await rm(tempRoot, { recursive: true, force: true })
   }

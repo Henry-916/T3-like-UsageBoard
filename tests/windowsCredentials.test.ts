@@ -1,8 +1,12 @@
 import { EventEmitter } from 'node:events'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
-  WINDOWS_CREDENTIAL_IDLE_TIMEOUT_MS, WINDOWS_CREDENTIAL_REQUEST_TIMEOUT_MS,
+  WINDOWS_CREDENTIAL_IDLE_TIMEOUT_MS, WINDOWS_CREDENTIAL_REQUEST_TIMEOUT_MS, antigravityUnifiedSessionFlagPath,
   closeWindowsCredentialHelper, compareAndWriteAntigravityCredential, createAntigravityCredentialSource,
+  deleteAntigravityCredential, detectActiveAntigravitySlot, readActiveAntigravityCredential,
   readAntigravityCredential, writeAntigravityCredential
 } from '../src/main/accounts/windowsCredentials'
 
@@ -235,6 +239,71 @@ describe.skipIf(process.platform !== 'win32')('Antigravity credential helper tra
     })
   })
 
+  it('addresses the unified target entry and keeps the legacy frame shape untouched', async () => {
+    const blob = Buffer.from('{"unified":true}')
+    responder = frame => ({ id: frame.id, ok: true, entry: credentialEntry('unified') })
+    expect(await readAntigravityCredential('unified')).toMatchObject({ blob: Buffer.from('unified') })
+    responder = frame => ({ id: frame.id, ok: true, result: true })
+    await writeAntigravityCredential({ userName: 'antigravity-unified', persist: 2, blob }, 'unified')
+    await expect(compareAndWriteAntigravityCredential(Buffer.from('old'), Buffer.from('new'), 'unified')).resolves.toBe(true)
+    await deleteAntigravityCredential('unified')
+
+    expect(children[0].frames[0]).toEqual({ id: 1, op: 'read', slot: 'unified' })
+    expect(children[0].frames[1]).toMatchObject({ op: 'write', slot: 'unified', userName: 'antigravity-unified' })
+    expect(children[0].frames[2]).toEqual({
+      id: 3, op: 'compareAndWrite', slot: 'unified', expected: Buffer.from('old').toString('base64'),
+      next: Buffer.from('new').toString('base64')
+    })
+    expect(children[0].frames[3]).toEqual({ id: 4, op: 'delete', slot: 'unified' })
+
+    // Legacy requests stay on the historical, slot-less frame so old tests and helpers agree.
+    responder = frame => ({ id: frame.id, ok: true, entry: null })
+    await readAntigravityCredential()
+    expect(children[0].frames[4]).toEqual({ id: 5, op: 'read' })
+  })
+
+  it('treats an absent entry as an idempotent delete and surfaces a real failure', async () => {
+    responder = frame => ({ id: frame.id, ok: true })
+    await expect(deleteAntigravityCredential('legacy')).resolves.toBeUndefined()
+    expect(children[0].frames[0]).toEqual({ id: 1, op: 'delete' })
+
+    responder = frame => ({ id: frame.id, ok: false })
+    await expect(deleteAntigravityCredential('legacy')).rejects.toThrow(/^无法删除 Antigravity 的 Windows 凭据$/)
+  })
+
+  it('maps both slots onto their own CredMan target in one compiled helper', async () => {
+    responder = frame => ({ id: frame.id, ok: true })
+    await deleteAntigravityCredential('legacy')
+    const script = helperScript()
+    expect(script).toContain('"gemini:antigravity-unified"')
+    expect(script).toContain('"gemini:antigravity"')
+    expect(script).toContain('CredDeleteW')
+    expect(script).toContain('ArgumentException')
+    expect(script).toContain('error == 1168')
+  })
+
+  it('reads whichever slot the marker file selects', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'credman-slot-'))
+    const flagPath = join(directory, 'antigravity-unified-session')
+    try {
+      responder = frame => ({ id: frame.id, ok: true, entry: credentialEntry('unified') })
+      await writeFile(flagPath, '')
+      expect(await detectActiveAntigravitySlot(flagPath)).toBe('unified')
+      expect(await readActiveAntigravityCredential(flagPath))
+        .toMatchObject({ slot: 'unified', blob: Buffer.from('unified') })
+      expect(children[0].frames[0]).toEqual({ id: 1, op: 'read', slot: 'unified' })
+
+      await rm(flagPath)
+      expect(await detectActiveAntigravitySlot(flagPath)).toBe('legacy')
+      responder = frame => ({ id: frame.id, ok: true, entry: credentialEntry('legacy') })
+      expect(await readActiveAntigravityCredential(flagPath))
+        .toMatchObject({ slot: 'legacy', blob: Buffer.from('legacy') })
+      expect(children[0].frames[1]).toEqual({ id: 2, op: 'read' })
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
   it.each([
     ['missing', { id: 1, ok: true }],
     ['a string', { id: 1, ok: true, result: 'true' }],
@@ -351,6 +420,18 @@ describe.skipIf(process.platform !== 'win32')('Antigravity credential helper tra
     expect(children[0].killed).toBe(true)
   })
 
+  it('reads the same slot in the one-shot fallback', async () => {
+    vi.useFakeTimers()
+    responder = () => undefined
+    oneShotReply(credentialEntry('unified fallback'))
+    const pending = readAntigravityCredential('unified')
+    await vi.advanceTimersByTimeAsync(WINDOWS_CREDENTIAL_REQUEST_TIMEOUT_MS)
+    await expect(pending).resolves.toMatchObject({ blob: Buffer.from('unified fallback') })
+    const args = execFile.mock.calls[0][1] as string[]
+    const script = Buffer.from(args[args.length - 1], 'base64').toString('utf16le')
+    expect(script).toContain("[AntigravityCredential]::Read('unified')")
+  })
+
   it('treats an unreadable frame as a dead generation', async () => {
     responder = () => '{not json}\n'
     oneShotReply(credentialEntry('recovered'))
@@ -443,6 +524,26 @@ describe.skipIf(process.platform !== 'win32')('Antigravity credential helper tra
     await expect(writeAntigravityCredential({ userName: 'antigravity', persist: 2, blob: Buffer.from('fixture') }))
       .rejects.toThrow(/^无法写入 Antigravity 的 Windows 凭据$/)
     expect(execFile).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('active Antigravity slot marker', () => {
+  it('places the marker beside the Gemini profile and treats only ENOENT as legacy', async () => {
+    expect(antigravityUnifiedSessionFlagPath(join('C:', 'Users', 'fixture')))
+      .toBe(join('C:', 'Users', 'fixture', '.gemini', 'antigravity-unified-session'))
+    const directory = await mkdtemp(join(tmpdir(), 'slot-flag-'))
+    try {
+      const flagPath = join(directory, 'antigravity-unified-session')
+      expect(await detectActiveAntigravitySlot(flagPath)).toBe('legacy')
+      await writeFile(flagPath, '')
+      expect(await detectActiveAntigravitySlot(flagPath)).toBe('unified')
+      // Existence is the whole signal: whether it is a plain file or a directory does not matter.
+      const directoryFlag = join(directory, 'directory-flag')
+      await mkdir(directoryFlag)
+      expect(await detectActiveAntigravitySlot(directoryFlag)).toBe('unified')
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
   })
 })
 

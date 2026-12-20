@@ -1,3 +1,4 @@
+import { existsSync, statSync } from 'node:fs'
 import { EventEmitter } from 'node:events'
 import { createHash } from 'node:crypto'
 import { readFile, rm, stat, writeFile } from 'node:fs/promises'
@@ -167,6 +168,26 @@ it('reads the active account through native agy usage in an isolated profile', a
   expect(reportEmail).not.toHaveBeenCalled()
   await waitForAntigravityRenewals()
   await expect(stat(root)).rejects.toMatchObject({ code: 'ENOENT' })
+})
+
+it('marks the native sandbox with the unified marker when the active credential is unified', async () => {
+  const stored = { token: { access_token: 'active-unified' }, unified: true }
+  const seen: { unifiedFlag: boolean; legacyToken: boolean } = { unifiedFlag: false, legacyToken: false }
+  const { calls, deps } = fixture((call, child) => {
+    const root = dirname(call.options.cwd!)
+    // The marker decides the slot for the CLI before it reads CredMan.
+    seen.unifiedFlag = statSync(join(root, '.gemini', 'antigravity-unified-session')).isFile()
+    seen.legacyToken = existsSync(join(root, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'))
+    child.stdout.write(usage([{ id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.5 }]))
+    child.finish(0)
+  })
+  const result = await createAntigravityProbe(deps())({
+    ...account, currentCredential: Buffer.from(JSON.stringify(stored))
+  }, context())
+  expect(result.kind).toBe('ok')
+  expect(seen).toEqual({ unifiedFlag: true, legacyToken: false })
+  expect(calls).toHaveLength(1)
+  await waitForAntigravityRenewals()
 })
 
 it('reports a locally decoded id_token email and tolerates a leading log line', async () => {
