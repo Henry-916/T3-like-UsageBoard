@@ -972,6 +972,113 @@ test('stale cold single-provider scan does not overwrite a newer full refresh', 
   }
 })
 
+test('prunes expired Antigravity components while preserving transitive bridges and model catalog', async () => {
+  const fetchMock = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'))
+  const home = await mkdtemp(join(tmpdir(), 'usage-ag-prune-'))
+  try {
+    const userData = join(home, 'app')
+    const agDir = join(home, 'antigravity')
+    const convDir = join(agDir, 'conversations')
+    await mkdir(convDir, { recursive: true })
+    const oldDb = join(convDir, 'old.db')
+    const bridgeDb = join(convDir, 'bridge.db')
+    const recentDb = join(convDir, 'recent.db')
+    const createDb = (file: string) => {
+      const db = new DatabaseSync(file)
+      try { db.exec('CREATE TABLE gen_metadata (idx INTEGER, data BLOB)') } finally { db.close() }
+    }
+    createDb(oldDb)
+    createDb(bridgeDb)
+    createDb(recentDb)
+
+    const nowMs = Date.parse('2026-12-20T12:00:00Z')
+    const oldTs = Date.parse('2026-07-01T12:00:00Z')
+    const recentTs = Date.parse('2026-12-19T12:00:00Z')
+    const config = await readConfig(userData)
+    config.accounts = [{ id: 'ag', provider: 'antigravity', displayName: 'Antigravity', dataDir: agDir }]
+    await writeConfig(userData, config)
+
+    // Pre-populate shard with matching fingerprints so scan exercises pruning
+    // of existing cached entries without re-reading the empty placeholder DBs.
+    const { realpath } = await import('node:fs/promises')
+    const { fileFingerprint } = await import('../src/main/usage/scanCache')
+    const norm = (file: string) => process.platform === 'win32' ? file.toLowerCase() : file
+    const rootKey = norm(await realpath(agDir))
+    const fpOld = await fileFingerprint(oldDb, true)
+    const fpBridge = await fileFingerprint(bridgeDb, true)
+    const fpRecent = await fileFingerprint(recentDb, true)
+    const keyOf = async (file: string) => `antigravity:${norm(await realpath(file))}`
+    const oldKey = await keyOf(oldDb)
+    const bridgeKey = await keyOf(bridgeDb)
+    const recentKey = await keyOf(recentDb)
+    await writeFile(join(userData, 'scan-cache-antigravity.json'), JSON.stringify({
+      version: 4,
+      files: {
+        [oldKey]: {
+          provider: 'antigravity', root: rootKey, fingerprint: fpOld,
+          models: [[5001, 'gemini-4-neon']],
+          records: [{
+            provider: 'antigravity', model: 'gemini-4-neon', timestampMs: oldTs,
+            sessionId: 'old', speed: 'standard', reportedCostUsd: null, dedupeKey: 'antigravity:11:dead',
+            totals: { ...EMPTY_TOTALS, uncachedInputTokens: 500 },
+            antigravity: { modelId: 5001, modelQuality: 4, timestampQuality: 2, keys: ['antigravity:11:dead'] },
+          }],
+        },
+        [bridgeKey]: {
+          provider: 'antigravity', root: rootKey, fingerprint: fpBridge,
+          records: [{
+            provider: 'antigravity', model: 'antigravity-model-5001', timestampMs: oldTs,
+            sessionId: 'bridge', speed: 'standard', reportedCostUsd: null, dedupeKey: 'antigravity:11:live-a',
+            totals: { ...EMPTY_TOTALS, uncachedInputTokens: 700 },
+            antigravity: { modelId: 5001, modelQuality: 0, timestampQuality: 0, keys: ['antigravity:11:live-a'] },
+          }],
+        },
+        [recentKey]: {
+          provider: 'antigravity', root: rootKey, fingerprint: fpRecent,
+          records: [
+            {
+              provider: 'antigravity', model: 'antigravity-model-5001', timestampMs: recentTs,
+              sessionId: 'recent', speed: 'standard', reportedCostUsd: null, dedupeKey: 'antigravity:11:live-a',
+              totals: { ...EMPTY_TOTALS, outputTokens: 20 },
+              antigravity: { modelId: 5001, modelQuality: 0, timestampQuality: 2, keys: ['antigravity:11:live-a'] },
+            },
+            {
+              provider: 'antigravity', model: 'antigravity-model-5001', timestampMs: recentTs,
+              sessionId: 'recent', speed: 'standard', reportedCostUsd: null, dedupeKey: 'antigravity:11:live-a',
+              totals: { ...EMPTY_TOTALS, outputTokens: 25 },
+              antigravity: { modelId: 5001, modelQuality: 0, timestampQuality: 2, keys: ['antigravity:11:live-a'] },
+            },
+          ],
+        },
+      },
+    }), 'utf8')
+
+    const service = testService({
+      home, env: {}, userData, now: () => nowMs,
+      bundledSnapshot: resolve('resources/models-dev-snapshot.json'),
+    })
+    const summary = await service.getSummary({ sinceDay: '2026-12-01', untilDay: '2026-12-20', timeZone: 'UTC' }, true)
+    // Bridge record supplies uncachedInputTokens=700, old DB supplies model catalog 5001 -> gemini-4-neon.
+    const bucket = summary.buckets.find(item => item.provider === 'antigravity')
+    expect(bucket?.model).toBe('gemini-4-neon')
+    expect(bucket?.totals.uncachedInputTokens).toBe(700)
+    expect(bucket?.totals.outputTokens).toBe(25)
+
+    await waitForShard(userData, 'antigravity', (files) => files[oldKey]?.records.length === 0)
+    const shard = JSON.parse(await readFile(join(userData, 'scan-cache-antigravity.json'), 'utf8'))
+    // Expired DB keeps its fingerprint and model catalog, but drops its dead record.
+    expect(shard.files[oldKey].records).toEqual([])
+    expect(shard.files[oldKey].models).toEqual([[5001, 'gemini-4-neon']])
+    // Transitive bridge stays alive; duplicate rows in recentDb collapse to 1.
+    expect(shard.files[bridgeKey].records).toHaveLength(1)
+    expect(shard.files[recentKey].records).toHaveLength(1)
+  } finally {
+    await drainServices()
+    fetchMock.mockRestore()
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 })
+  }
+})
+
 test('memoizes modelInventory by data revision and price object identities', () => {
   const records: UsageRecord[] = [{
     provider: 'claude', model: 'fixture-model', timestampMs: Date.parse('2026-11-22T11:00:00Z'),

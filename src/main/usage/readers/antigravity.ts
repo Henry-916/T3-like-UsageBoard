@@ -266,6 +266,135 @@ function usageRecords(
   return records;
 }
 
+/**
+ * Losslessly collapse intra-file duplicate records (e.g. matching step and
+ * generation rows) before writing the scan cache. Only collapses a connected
+ * component when cross-file model resolution is guaranteed invariant; returns
+ * the original array reference unchanged when nothing collapses.
+ */
+export function compactAntigravityRecords(records: UsageRecord[]): UsageRecord[] {
+  if (records.length <= 1) return records;
+  const parent = records.map((_, index) => index);
+  const size = records.map(() => 1);
+  const find = (index: number): number => {
+    let root = index;
+    while (parent[root]! !== root) root = parent[root]!;
+    while (index !== root) {
+      const next = parent[index]!;
+      parent[index] = root;
+      index = next;
+    }
+    return root;
+  };
+  const union = (left: number, right: number) => {
+    let a = find(left);
+    let b = find(right);
+    if (a === b) return;
+    if (size[a]! < size[b]!) [a, b] = [b, a];
+    parent[b] = a;
+    size[a] = size[a]! + size[b]!;
+  };
+  const identities = new Map<string, number>();
+  for (let index = 0; index < records.length; index++) {
+    const keys = records[index]!.antigravity?.keys;
+    if (!keys?.length) continue;
+    for (const key of keys) {
+      const existing = identities.get(key);
+      if (existing !== undefined) union(index, existing);
+      identities.set(key, index);
+    }
+  }
+  const components = new Map<number, number[]>();
+  for (let index = 0; index < records.length; index++) {
+    const root = find(index);
+    const list = components.get(root);
+    if (list) list.push(index);
+    else components.set(root, [index]);
+  }
+  if (components.size === records.length) return records;
+
+  const canCollapse = (indices: readonly number[]): boolean => {
+    let concrete = false;
+    let sharedModelId = 0;
+    let zeroIdNamed = false;
+    for (const index of indices) {
+      const ag = records[index]!.antigravity;
+      if (!ag) return false;
+      if (ag.modelQuality === 4) {
+        concrete = true;
+        continue;
+      }
+      if (ag.modelId > 0) {
+        if (sharedModelId !== 0 && sharedModelId !== ag.modelId) return false;
+        sharedModelId = ag.modelId;
+      } else if (ag.modelQuality > 0) {
+        zeroIdNamed = true;
+      }
+    }
+    if (concrete) return true;
+    return !(sharedModelId > 0 && zeroIdNamed);
+  };
+
+  let collapsed = false;
+  const emitted: { owner: number; record: UsageRecord }[] = [];
+  for (const indices of components.values()) {
+    if (indices.length === 1 || !canCollapse(indices)) {
+      for (const index of indices) emitted.push({ owner: index, record: records[index]! });
+      continue;
+    }
+    collapsed = true;
+    const first = records[indices[0]!]!;
+    let bestModel = first;
+    let bestModelQuality = first.antigravity!.modelQuality;
+    let bestModelId = first.antigravity!.modelId;
+    let bestTime = first;
+    let bestTimeQuality = first.antigravity!.timestampQuality;
+    const totals = { ...first.totals };
+    const keys = new Set<string>(first.antigravity!.keys);
+
+    for (let i = 1; i < indices.length; i++) {
+      const candidate = records[indices[i]!]!;
+      const ag = candidate.antigravity!;
+      if (ag.modelQuality > bestModelQuality) {
+        bestModel = candidate;
+        bestModelQuality = ag.modelQuality;
+        bestModelId = ag.modelId;
+      } else if (ag.modelQuality === bestModelQuality && bestModelId === 0 && ag.modelId > 0) {
+        bestModelId = ag.modelId;
+      }
+      if (ag.timestampQuality > bestTimeQuality ||
+        (ag.timestampQuality === bestTimeQuality && candidate.timestampMs < bestTime.timestampMs)) {
+        bestTime = candidate;
+        bestTimeQuality = ag.timestampQuality;
+      }
+      totals.uncachedInputTokens = Math.max(totals.uncachedInputTokens, candidate.totals.uncachedInputTokens);
+      totals.cachedInputTokens = Math.max(totals.cachedInputTokens, candidate.totals.cachedInputTokens);
+      totals.cacheCreationTokens = Math.max(totals.cacheCreationTokens, candidate.totals.cacheCreationTokens);
+      totals.outputTokens = Math.max(totals.outputTokens, candidate.totals.outputTokens);
+      totals.reasoningTokens = Math.max(totals.reasoningTokens, candidate.totals.reasoningTokens);
+      for (const key of ag.keys) keys.add(key);
+    }
+
+    emitted.push({
+      owner: indices[0]!,
+      record: {
+        ...first,
+        model: bestModel.model,
+        timestampMs: bestTime.timestampMs,
+        totals,
+        antigravity: {
+          modelId: bestModelId,
+          modelQuality: bestModelQuality,
+          timestampQuality: bestTimeQuality,
+          keys: [...keys],
+        },
+      },
+    });
+  }
+  if (!collapsed) return records;
+  return emitted.sort((a, b) => a.owner - b.owner).map((item) => item.record);
+}
+
 /** Resolve models and all identity aliases across cached scans before applying the time window. */
 export function mergeAntigravityRecords(
   records: UsageRecord[],
@@ -403,10 +532,10 @@ export async function scanAntigravityDatabase(
     }
   }
   return {
-    records: usageRecords(
+    records: compactAntigravityRecords(usageRecords(
       basename(filePath, ".db") || basename(filePath),
       generations, steps, trajectoryTimestamp, mtimeMs,
-    ),
+    )),
     models: [...models],
   };
 }

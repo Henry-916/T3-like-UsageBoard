@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import {
-  mergeAntigravityRecords, readAntigravityDatabase, scanAntigravityDatabase,
+  compactAntigravityRecords, mergeAntigravityRecords, readAntigravityDatabase, scanAntigravityDatabase,
 } from "../src/main/usage/readers/antigravity";
 import { usageRecordSchema } from "../src/shared/types";
 
@@ -181,4 +181,36 @@ test("learns from tokenless DBs and merges transitive identifiers across cached 
     .toBe("antigravity-model-1071");
   expect(mergeAntigravityRecords([...records, ...conflict.records], undefined, [...models, ...conflict.models])
     .find((record) => record.dedupeKey === "antigravity:11:concrete")?.model).toBe("gemini-4-neon");
+});
+
+test("compacts intra-file step/generation duplicates losslessly while preserving cross-file alias keys", async () => {
+  const path = join(dir, "dup.db");
+  const writer = new DatabaseSync(path);
+  try {
+    writer.exec(`
+      CREATE TABLE gen_metadata(idx INTEGER, data BLOB);
+      CREATE TABLE steps(idx INTEGER, metadata BLOB);
+    `);
+    writer.prepare("INSERT INTO gen_metadata VALUES (?, ?)").run(1, Uint8Array.from(msg(1,
+      num(3, 5000),
+      text(19, "Claude 4.6 Sonnet"),
+      msg(4, num(2, 15), num(5, 3), text(12, "shared-12"), text(7, "gen-only-7")),
+    )));
+    writer.prepare("INSERT INTO steps VALUES (?, ?)").run(1, Uint8Array.from([
+      ...msg(8, num(1, 21), num(2, 0)),
+      ...msg(9, num(1, 5000), num(3, 4), text(11, "step-11"), text(12, "shared-12")),
+    ]));
+    const scan = await scanAntigravityDatabase(path);
+    expect(scan.records).toHaveLength(1);
+    expect(scan.records[0]?.antigravity?.keys).toEqual(expect.arrayContaining([
+      "antigravity:11:step-11", "antigravity:12:shared-12", "antigravity:7:gen-only-7",
+    ]));
+    expect(scan.records[0]?.totals).toMatchObject({
+      uncachedInputTokens: 15, cachedInputTokens: 3, outputTokens: 4,
+    });
+    // Already-compacted array keeps its identity so unchanged shards skip rewrites.
+    expect(compactAntigravityRecords(scan.records)).toBe(scan.records);
+  } finally {
+    writer.close();
+  }
 });

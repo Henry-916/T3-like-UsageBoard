@@ -13,7 +13,9 @@ import { createOverrideRateTable, hasEffectiveRate, loadPricing } from './pricin
 import type { OpenCodePriceTables, PricingResult, RateTable } from './pricing'
 import { fileFingerprint, readProviderScanCache, readScanCache, writeProviderScanCache } from './scanCache'
 import type { ScanCacheEntry } from './scanCache'
-import { mergeAntigravityRecords, scanAntigravityDatabase } from './readers/antigravity'
+import {
+  compactAntigravityRecords, mergeAntigravityRecords, scanAntigravityDatabase,
+} from './readers/antigravity'
 import * as claudeReader from './readers/claude'
 import { readClaudeFile } from './readers/claude'
 import { readCodexFile } from './readers/codex'
@@ -339,6 +341,83 @@ interface SummaryMemo {
   modelPrices: UsageSummary['modelPrices']
   inventory: ModelInventory
   distinct: Map<UsageProviderKind, number>
+}
+
+/**
+ * Compact legacy uncompacted Antigravity entries and prune records whose whole
+ * identity component has aged past `trimCutoff`. Entries for still-present DBs
+ * stay in the cache with `records: []` so their fingerprints and model catalog
+ * observations remain intact without re-reading old SQLite files.
+ */
+function pruneAntigravityCache(
+  cache: Map<string, ScanCacheEntry>,
+  seen: ReadonlySet<string>,
+  trimCutoff: number
+): void {
+  const parent: number[] = []
+  const size: number[] = []
+  const alive: boolean[] = []
+  const identities = new Map<string, number>()
+  const ranges: { key: string; held: ScanCacheEntry; records: UsageRecord[]; start: number }[] = []
+
+  const find = (index: number): number => {
+    let root = index
+    while (parent[root]! !== root) root = parent[root]!
+    while (index !== root) {
+      const next = parent[index]!
+      parent[index] = root
+      index = next
+    }
+    return root
+  }
+  const union = (left: number, right: number) => {
+    let a = find(left)
+    let b = find(right)
+    if (a === b) return
+    if (size[a]! < size[b]!) [a, b] = [b, a]
+    parent[b] = a
+    size[a] = size[a]! + size[b]!
+    alive[a] = alive[a]! || alive[b]!
+  }
+
+  for (const [key, held] of cache) {
+    const records = compactAntigravityRecords(held.records)
+    const start = parent.length
+    ranges.push({ key, held, records, start })
+    for (let i = 0; i < records.length; i++) {
+      const idx = start + i
+      parent.push(idx)
+      size.push(1)
+      alive.push(records[i]!.timestampMs >= trimCutoff)
+      const keys = records[i]!.antigravity?.keys
+      if (!keys?.length) continue
+      for (const id of keys) {
+        const existing = identities.get(id)
+        if (existing !== undefined) union(idx, existing)
+        identities.set(id, idx)
+      }
+    }
+  }
+
+  for (const { key, held, records, start } of ranges) {
+    let dropped = false
+    for (let i = 0; i < records.length; i++) {
+      if (!alive[find(start + i)]!) {
+        dropped = true
+        break
+      }
+    }
+    const retained = dropped
+      ? records.filter((_, i) => alive[find(start + i)]!)
+      : records
+    if (!retained.length && !seen.has(key)) {
+      cache.delete(key)
+      continue
+    }
+    if (retained !== held.records) {
+      cache.set(key, { ...held, records: retained })
+    }
+  }
 }
 
 /** Cache-expiry cleanup is batched per day, so it may keep under one extra day. */
@@ -1221,26 +1300,20 @@ export function createUsageService({
     }
 
     // Expired rows leave the disk shard once a day (or when the scan itself
-    // changed something), so a rolling cutoff never rewrites a 41 MB shard.
-    // Antigravity raw rows are never dropped by time while their DB is present:
-    // old candidates still bridge identities for newer copies.
+    // changed something), so a rolling cutoff never rewrites a large shard.
+    // Antigravity prunes only whole connected identity components that have
+    // aged past `trimCutoff`, preserving transitive bridges and model catalogs.
     const trimDay = Math.floor(nowMs / DAY_MS)
     if (mutated || lastTrimDay.get(provider) !== trimDay) {
       const trimCutoff = trimDay * DAY_MS - 92 * DAY_MS
-      for (const [key, held] of cache) {
-        if (provider === 'antigravity') {
-          if (seen.has(key)) continue
-          const retained = held.records.filter(record => record.timestampMs >= cutoff)
-          if (!retained.length) {
-            cache.delete(key)
-            continue
-          }
-          if (retained.length !== held.records.length) cache.set(key, { ...held, records: retained })
-          continue
+      if (provider === 'antigravity') {
+        pruneAntigravityCache(cache, seen, trimCutoff)
+      } else {
+        for (const [key, held] of cache) {
+          const trimmed = trimEntry(held, trimCutoff, seen.has(key))
+          if (trimmed === undefined) cache.delete(key)
+          else if (trimmed !== held) cache.set(key, trimmed)
         }
-        const trimmed = trimEntry(held, trimCutoff, seen.has(key))
-        if (trimmed === undefined) cache.delete(key)
-        else if (trimmed !== held) cache.set(key, trimmed)
       }
     }
 
