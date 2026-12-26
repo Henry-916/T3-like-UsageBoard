@@ -165,7 +165,7 @@ describe("aggregateUsage", () => {
   });
 
   it("keeps NUL-containing model and rateModel keys distinct in the rate memo", () => {
-    const rate = (input: number) => ({ standard: { input, output: input }, tiers: [], multipliers: [] });
+    const rate = (input: number) => ({ standard: { input, output: input }, multipliers: [] });
     const table = new Map([
       ["a\u0000b", rate(1e-6)],
       ["b", rate(2e-6)],

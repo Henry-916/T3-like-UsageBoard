@@ -34,7 +34,6 @@ export function createOverrideRateTable(overrides: PriceOverrides): RateTable {
           : { cacheRead: price.cacheReadCostPerMillionTokens / 1e6 }),
         ...(cacheWrite === undefined ? {} : { cacheWrite, cacheWrite1h: cacheWrite }),
       },
-      tiers: [],
       // A switched-off peak schedule stays stored but never bills or displays.
       multipliers: price.multipliersEnabled === false ? [] : price.multipliers ?? [],
     });
@@ -99,13 +98,9 @@ function lookupCatalogRate(table: RateTable, candidate: string): ModelRate | und
 function ratesAt(
   rate: ModelRate,
   speed: UsageRecord["speed"],
-  totals: UsageRecord["totals"],
   timestampMs: number | undefined
 ): TokenRates {
-  const prompt = totals.uncachedInputTokens + totals.cachedInputTokens + totals.cacheCreationTokens;
-  const tier = rate.tiers.find(({ threshold }) => prompt > threshold)?.rates;
-  const selected = tier?.standard ?? rate.standard;
-  return scaleTokenRates(selected, multiplierFactor(rate.multipliers, timestampMs, speed));
+  return scaleTokenRates(rate.standard, multiplierFactor(rate.multipliers, timestampMs, speed));
 }
 
 type PricedRecord = Pick<UsageRecord, "model" | "rateModel" | "totals" | "cacheCreation1hTokens" | "speed" | "reportedCostUsd"> &
@@ -218,24 +213,13 @@ export function describeRecordRate(
   if (!resolved) return undefined;
   const perMillion = (value: number): number => Number((value * 1e6).toPrecision(10));
   const factor = dateFactor(resolved.rate.multipliers, Date.now());
-  const priceOf = (rates: TokenRates): Omit<UsageModelPrice, "custom" | "tiers" | "multipliers"> => {
-    const priced = scaleTokenRates(rates, factor);
-    return {
-      inputCostPerMillionTokens: perMillion(priced.input),
-      outputCostPerMillionTokens: perMillion(priced.output),
-      ...(priced.cacheRead === undefined ? {} : { cacheReadCostPerMillionTokens: perMillion(priced.cacheRead) }),
-      ...(priced.cacheWrite === undefined ? {} : { cacheWriteCostPerMillionTokens: perMillion(priced.cacheWrite) }),
-    };
-  };
-  const standard = priceOf(resolved.rate.standard);
-  const tiers = resolved.rate.tiers.map(({ threshold, rates }) => ({
-    threshold,
-    ...priceOf(rates.standard),
-  }));
+  const priced = scaleTokenRates(resolved.rate.standard, factor);
   return {
-    ...standard,
+    inputCostPerMillionTokens: perMillion(priced.input),
+    outputCostPerMillionTokens: perMillion(priced.output),
+    ...(priced.cacheRead === undefined ? {} : { cacheReadCostPerMillionTokens: perMillion(priced.cacheRead) }),
+    ...(priced.cacheWrite === undefined ? {} : { cacheWriteCostPerMillionTokens: perMillion(priced.cacheWrite) }),
     ...(resolved.custom ? { custom: true } : {}),
-    ...(tiers.length ? { tiers } : {}),
     ...(resolved.rate.multipliers.length ? { multipliers: [...resolved.rate.multipliers] } : {}),
   };
 }
@@ -280,7 +264,7 @@ export function priceUsage(
     return { costUsd: 0, costSource: "unpriced", categoryCostUsd: null, speedPremiumUsd: 0, cacheSavingsUsd: 0 };
   }
   const rate = resolved.rate;
-  const selected = ratesAt(rate, record.speed, record.totals, record.timestampMs);
+  const selected = ratesAt(rate, record.speed, record.timestampMs);
   const costs = categoryCosts(record, selected);
   const sum = (c: UsageCategoryCost) => c.input + c.output + c.cacheRead + c.cacheWrite;
   const listCost = sum(costs);
@@ -300,7 +284,7 @@ export function priceUsage(
       cacheRead: costs.cacheRead * scale, cacheWrite: costs.cacheWrite * scale,
     },
     speedPremiumUsd: record.speed === "standard"
-      ? 0 : (listCost - sum(categoryCosts(record, ratesAt(rate, "standard", record.totals, record.timestampMs)))) * scale,
+      ? 0 : (listCost - sum(categoryCosts(record, ratesAt(rate, "standard", record.timestampMs)))) * scale,
     cacheSavingsUsd: cacheSavingsUsd * scale,
   };
 }

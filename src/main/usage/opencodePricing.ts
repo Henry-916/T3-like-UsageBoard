@@ -148,8 +148,7 @@ const cacheShape: Shape = {
 };
 const factorShape: Shape = { union: ["number", { fields: { text: "number" } }] };
 const multiplierList: Shape = { items: { fields: { when: condition, factor: factorShape } } };
-const overrideShape: Shape = { fields: { when: condition, price: "number", cache: cacheShape } };
-const textSide: Shape = { fields: { price: "number", cache: cacheShape, overrides: { items: overrideShape } } };
+const textSide: Shape = { fields: { price: "number", cache: cacheShape } };
 
 const amounts: Record<string, Shape> = {
   input: "number", output: "number", cache_read: "number", cache_write: "number",
@@ -157,15 +156,13 @@ const amounts: Record<string, Shape> = {
 };
 const tier: Shape = {
   fields: {
-    ...amounts, threshold: "number", tier: { fields: { type: "string", size: "number" } },
+    ...amounts, tier: { fields: { type: "string", size: "number" } },
   },
 };
 const cost: Shape = {
   items: tier,
   fields: {
     ...amounts,
-    tiers: { items: tier },
-    context_over_200k: { fields: amounts },
     // A hand-written v2 block keeps its 1h write prices and peak multipliers.
     text: { fields: { input: textSide, output: textSide, multipliers: multiplierList } },
     multipliers: multiplierList,

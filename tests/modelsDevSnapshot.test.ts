@@ -6,8 +6,8 @@ import { describe, expect, it } from "vitest";
 import { buildModelsDevSnapshot, type SnapshotRate } from "../src/main/usage/modelsDev";
 
 // A purely synthetic catalog: the shapes matter (read-only, declared write, flat
-// array, context tier, v1 ladder, partial v2 ladder), the numbers do not
-// describe any real vendor.
+// array, ignored context ladder, v1 ladder, partial v2 ladder), the numbers do
+// not describe any real vendor.
 const catalog = {
   deepseek: {
     models: {
@@ -129,26 +129,18 @@ function canonical(value: unknown): unknown {
   return value;
 }
 
-/** The v6 generator filled absent cache prices with the input price; v7 omits them. */
+/** The v6 generator filled absent cache prices with the input price; v7+ omits them. */
 function legacyRate(row: SnapshotRate) {
   return {
     ...row,
     r: row.r ?? row.i,
     w: row.w ?? row.i,
     w1: row.w1 ?? row.w ?? row.i,
-    ...(row.t ? {
-      t: row.t.map((tier) => ({
-        ...tier,
-        r: tier.r ?? tier.i,
-        w: tier.w ?? tier.i,
-        w1: tier.w1 ?? tier.w ?? tier.i,
-      })),
-    } : {}),
   };
 }
 
 describe("bundled snapshot generator", () => {
-  it("generates the same v8 rows as the runtime builder from a stubbed catalogue", async () => {
+  it("generates the same v9 rows as the runtime builder from a stubbed catalogue", async () => {
     const root = await mkdtemp(join(tmpdir(), "models-dev-generator-"));
     try {
       const scriptDir = join(root, "scripts");
@@ -180,34 +172,22 @@ describe("bundled snapshot generator", () => {
       // Same input: the script and the runtime parser must agree on everything,
       // including key derivation, adoption and preset catalog metadata.
       expect(canonical(generated)).toEqual(canonical(runtime));
-      expect(generated.version).toBe(8);
+      expect(generated.version).toBe(9);
       expect(Number.isFinite(Date.parse(generated.fetchedAt))).toBe(true);
       expect(generated.fetchedAt).toBe(runtime.fetchedAt);
 
       const row = (key: string): SnapshotRate => generated.rates.rows[generated.rates.keys[key]];
       const index = (key: string): number | undefined => generated.rates.keys[key];
 
-      // v7 stores only declared cache prices.
+      // v7+ stores only declared cache prices; v9 drops context tiers entirely.
       expect(row("deepseek/read-only")).toEqual({ i: 10, o: 20, r: 1 });
       expect(row("openai/flat-array")).toEqual({ i: 40, o: 80, r: 10 });
-      expect(row("anthropic/write-declared")).toMatchObject({ i: 30, o: 150, r: 3, w: 37.5, w1: 60 });
-      expect(row("anthropic/write-declared").t?.[0]).toMatchObject({
-        n: 200000, i: 60, o: 300, r: 6, w: 75, w1: 120,
-      });
+      expect(row("anthropic/write-declared")).toEqual({ i: 30, o: 150, r: 3, w: 37.5, w1: 60 });
 
-      // A v1 ladder keeps its flat cache fields and ignores the legacy
-      // `context_over_200k` shortcut once a real context tier exists.
-      expect(row("deepseek/v1-tiers")).toEqual({
-        i: 10, o: 20, r: 1, w: 2, w1: 2,
-        t: [{ n: 300000, i: 30, o: 60, r: 1, w: 2, w1: 2 }],
-      });
-
-      // A v2 ladder inherits the neighbouring band and drops the regional special;
-      // a band that only restates 5m keeps the inherited 1h write price.
-      expect(row("anthropic/v2-ladder").t).toEqual([
-        { n: 200000, i: 6, o: 30, r: 0.3, w: 3.75, w1: 6 },
-        { n: 100000, i: 6, o: 15, r: 0.3, w: 7, w1: 6 },
-      ]);
+      // Context ladders and v2 overrides are ignored: only the standard price remains.
+      expect(row("deepseek/v1-tiers")).toEqual({ i: 10, o: 20, r: 1, w: 2, w1: 2 });
+      expect(row("anthropic/v2-ladder")).toEqual({ i: 3, o: 15, r: 0.3, w: 3.75, w1: 6 });
+      for (const snapshotRow of generated.rates.rows) expect(snapshotRow).not.toHaveProperty("t");
 
       // An object `factor.text` folds to a scalar; an unevaluable rule is dropped.
       expect(row("openai/object-factor").m).toEqual([

@@ -199,20 +199,12 @@ export interface UsageSummaryPanelResult {
 /** A `refreshId` is `${generation}:${taskSeq}`; short and non-empty only. */
 export const usageRefreshIdSchema = z.string().trim().min(1).max(128)
 
-export interface UsageModelPriceTier {
-  threshold: number
-  inputCostPerMillionTokens: number
-  outputCostPerMillionTokens: number
-  cacheReadCostPerMillionTokens?: number
-  cacheWriteCostPerMillionTokens?: number
-}
 export interface UsageModelPrice {
   inputCostPerMillionTokens: number
   outputCostPerMillionTokens: number
   cacheReadCostPerMillionTokens?: number
   cacheWriteCostPerMillionTokens?: number
   custom?: boolean
-  tiers?: UsageModelPriceTier[]
   multipliers?: RateMultiplier[]
 }
 export function modelPriceKey(provider: UsageProviderKind, model: string): string {

@@ -181,7 +181,7 @@ it('converts the effective price note to CNY when the display currency is CNY', 
   expect(html).not.toContain('10.005')
 })
 
-it('converts the regular and tier prices in the CNY price note', () => {
+it('converts the regular prices in the CNY price note', () => {
   const html = renderToStaticMarkup(createElement(UsageModelDialog, {
     model: { provider: 'opencode', model: 'alpha' },
     buckets: [fill('alpha', 1, 1000)],
@@ -191,20 +191,18 @@ it('converts the regular and tier prices in the CNY price note', () => {
     costDisplay: { currency: 'CNY', usdToCny: 10 },
     price: {
       inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 2,
-      tiers: [{
-        threshold: 1_000_000, inputCostPerMillionTokens: 1.5, outputCostPerMillionTokens: 3,
-        cacheReadCostPerMillionTokens: 0.75, cacheWriteCostPerMillionTokens: 2
-      }]
+      cacheReadCostPerMillionTokens: 0.5, cacheWriteCostPerMillionTokens: 3
     },
     onRefresh: async () => undefined,
     onPrice: () => undefined, onClose: () => undefined
   }))
   expect(html).toContain('价格（¥/M）')
   expect(html).not.toContain('US$/M')
-  expect(html).toContain('超过 1M：输入 15.00')
-  expect(html).toContain('输出 30.00')
-  expect(html).toContain('缓存读取 7.50')
-  expect(html).toContain('缓存创建 20.00')
+  expect(html).toContain('>10.00<')
+  expect(html).toContain('>20.00<')
+  expect(html).toContain('>5.00<')
+  expect(html).toContain('>30.00<')
+  expect(html).not.toContain('超过')
 })
 
 it('converts each multi-schedule price in the CNY price note', () => {

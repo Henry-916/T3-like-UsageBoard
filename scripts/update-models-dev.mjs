@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 
 const SOURCE = "https://models.dev/experimental/v2.0/api.json?type=all";
 const FALLBACK = "https://models.dev/api.json";
-const VERSION = 8;
+const VERSION = 9;
 
 const PRESET_PROVIDERS = new Set([
   "openai", "anthropic", "google", "deepseek", "alibaba", "moonshotai", "zai", "minimax",
@@ -44,29 +44,6 @@ function baseRates(input, output, cache) {
     ...(read === undefined ? {} : { cacheRead: read / 1e6 }),
     ...(short === undefined ? {} : { cacheWrite: short / 1e6 }),
     ...(long === undefined ? {} : { cacheWrite1h: long / 1e6 }),
-  };
-}
-
-/** Two write tables merge key by key so a tier that only restates `5m` keeps its `1h`. */
-function mergeWrite(base, tier) {
-  const tierRow = object(tier);
-  const baseRow = object(base);
-  if (tierRow && baseRow) return { ...baseRow, ...tierRow };
-  return tier ?? base;
-}
-
-/** An undeclared cache field on a tier inherits the parent (standard) declaration. */
-function mergeCacheShape(base, tier) {
-  if (!base && !tier) return undefined;
-  const baseExplicit = object(base?.explicit);
-  const tierExplicit = object(tier?.explicit);
-  const explicit = baseExplicit || tierExplicit
-    ? { read: tierExplicit?.read ?? baseExplicit?.read, write: mergeWrite(baseExplicit?.write, tierExplicit?.write) }
-    : undefined;
-  return {
-    read: tier?.read ?? base?.read,
-    write: mergeWrite(base?.write, tier?.write),
-    explicit,
   };
 }
 
@@ -234,39 +211,6 @@ function normalizeMultipliers(raw) {
   return result;
 }
 
-/**
- * Collect the v1 context ladder. `context_over_200k` is only a compatibility
- * fallback: when the feed already declares context tiers, it is ignored.
- */function contextTiers(entry, arrayRows) {
-  const baseCache = rowCache(entry);
-  const tiers = [];
-  const seen = new Set();
-  const add = (size, row) => {
-    const threshold = amount(size);
-    if (!threshold || seen.has(threshold)) return;
-    const input = amount(row.input);
-    const output = amount(row.output);
-    if (input === undefined || output === undefined) return;
-    seen.add(threshold);
-    tiers.push({
-      threshold,
-      rates: { standard: baseRates(input, output, mergeCacheShape(baseCache, rowCache(row))) },
-    });
-  };
-  const addTiered = (item) => {
-    const row = object(item);
-    const tier = object(row?.tier);
-    if (tier?.type === "context" && row) add(tier.size, row);
-  };
-  for (const item of Array.isArray(entry.tiers) ? entry.tiers : []) addTiered(item);
-  for (const row of arrayRows ?? []) addTiered(row);
-  if (!tiers.length) {
-    const legacy = object(entry.context_over_200k);
-    if (legacy) add(200_000, legacy);
-  }
-  return tiers.sort((a, b) => b.threshold - a.threshold);
-}
-
 /** Read the flattened v1 cost shape, used by models.dev's stable feed. */
 function flatRate(raw) {
   let entry = object(raw);
@@ -287,26 +231,11 @@ function flatRate(raw) {
   if (input === undefined || output === undefined) return undefined;
   return {
     standard: baseRates(input, output, rowCache(entry)),
-    tiers: contextTiers(entry, arrayRows),
     multipliers: normalizeMultipliers(entry.multipliers),
   };
 }
 
-/** Only a pure `context.gt` condition describes a global prompt-length ladder. */
-function contextThreshold(when) {
-  const condition = object(when);
-  if (!condition) return undefined;
-  const keys = Object.keys(condition);
-  if (keys.length !== 1 || keys[0] !== "context") return undefined;
-  const context = object(condition.context);
-  if (!context) return undefined;
-  const contextKeys = Object.keys(context);
-  if (contextKeys.length !== 1 || contextKeys[0] !== "gt") return undefined;
-  const threshold = amount(context.gt);
-  return threshold !== undefined && threshold > 0 ? threshold : undefined;
-}
-
-/** Read the v2 `cost.text` shape with context overrides and peak multipliers. */
+/** Read the v2 `cost.text` shape with peak multipliers. */
 function textRate(raw) {
   const entry = object(raw);
   const value = object(entry?.text);
@@ -317,45 +246,12 @@ function textRate(raw) {
   if (inputPrice === undefined || outputPrice === undefined) return undefined;
   const cache = inputSide?.cache;
   const standard = baseRates(inputPrice, outputPrice, cache);
-  const overrides = new Map();
-  const collect = (side, key) => {
-    for (const item of Array.isArray(side?.overrides) ? side.overrides : []) {
-      const override = object(item);
-      const threshold = contextThreshold(override?.when);
-      const price = amount(override?.price);
-      if (threshold === undefined || price === undefined) continue;
-      const tier = overrides.get(threshold) ?? {};
-      tier[key] = price;
-      if (side === inputSide) tier.cache = override?.cache;
-      overrides.set(threshold, tier);
-    }
-  };
-  collect(inputSide, "inputPrice");
-  collect(outputSide, "outputPrice");
-  // Widen the ladder one band at a time: an override that moves only one side
-  // inherits the neighbouring lower band instead of snapping back to the base.
-  let carriedInput = inputPrice;
-  let carriedOutput = outputPrice;
-  const tiers = [...overrides.entries()]
-    .sort(([a], [b]) => a - b)
-    .map(([threshold, tier]) => {
-      const input = tier.inputPrice ?? carriedInput;
-      const output = tier.outputPrice ?? carriedOutput;
-      carriedInput = input;
-      carriedOutput = output;
-      return {
-        threshold,
-        rates: { standard: baseRates(input, output, mergeCacheShape(cache, object(tier.cache))) },
-      };
-    })
-    .sort((a, b) => b.threshold - a.threshold);
   // An empty `entry.multipliers` must not hide the ones declared under `text`.
   const declaredMultipliers = Array.isArray(entry?.multipliers) && entry.multipliers.length
     ? entry.multipliers
     : value?.multipliers;
   return {
     standard,
-    tiers,
     multipliers: normalizeMultipliers(declaredMultipliers),
   };
 }
@@ -377,14 +273,6 @@ function toSnapshotRate(rate) {
     o: million(rate.standard.output),
     ...cacheFields(rate.standard),
   };
-  if (rate.tiers.length) {
-    row.t = rate.tiers.map(({ threshold, rates }) => ({
-      n: threshold,
-      i: million(rates.standard.input),
-      o: million(rates.standard.output),
-      ...cacheFields(rates.standard),
-    }));
-  }
   if (rate.multipliers.length) row.m = [...rate.multipliers];
   return row;
 }

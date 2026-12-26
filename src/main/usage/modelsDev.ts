@@ -10,7 +10,7 @@ import type { RateTable } from "./pricing";
 
 export const MODELS_DEV_URL = "https://models.dev/experimental/v2.0/api.json?type=all";
 export const MODELS_DEV_FALLBACK_URL = "https://models.dev/api.json";
-export const MODELS_DEV_SNAPSHOT_VERSION = 8;
+export const MODELS_DEV_SNAPSHOT_VERSION = 9;
 
 const TTL_MS = 24 * 60 * 60 * 1000;
 /** A degraded (v1) snapshot is re-checked hourly instead of being pinned for a day. */
@@ -20,17 +20,6 @@ const RETRY_MS = 60_000;
 
 type Row = Record<string, unknown>;
 
-export interface SnapshotRateTier {
-  /** Context threshold in tokens. */
-  n: number;
-  i: number;
-  o: number;
-  /** Cache prices are present only when the upstream catalog declared them. */
-  r?: number;
-  w?: number;
-  w1?: number;
-}
-
 /** One priced model, stored per million tokens to keep the snapshot small. */
 export interface SnapshotRate {
   i: number;
@@ -38,7 +27,6 @@ export interface SnapshotRate {
   r?: number;
   w?: number;
   w1?: number;
-  t?: SnapshotRateTier[];
   m?: RateMultiplier[];
 }
 
@@ -110,20 +98,12 @@ function toSnapshotRate(rate: ModelRate): SnapshotRate {
     o: million(rate.standard.output),
     ...cacheFields(rate.standard),
   };
-  if (rate.tiers.length) {
-    row.t = rate.tiers.map(({ threshold, rates }) => ({
-      n: threshold,
-      i: million(rates.standard.input),
-      o: million(rates.standard.output),
-      ...cacheFields(rates.standard),
-    }));
-  }
   if (rate.multipliers.length) row.m = [...rate.multipliers];
   return row;
 }
 
 function fromSnapshotRate(row: SnapshotRate): ModelRate {
-  const tokenRates = (values: SnapshotRate | SnapshotRateTier): TokenRates => ({
+  const tokenRates = (values: SnapshotRate): TokenRates => ({
     input: values.i / 1e6,
     output: values.o / 1e6,
     ...(values.r === undefined ? {} : { cacheRead: values.r / 1e6 }),
@@ -132,10 +112,6 @@ function fromSnapshotRate(row: SnapshotRate): ModelRate {
   });
   return {
     standard: tokenRates(row),
-    // Descending order keeps `tiers.find()` on the highest matching threshold.
-    tiers: [...(row.t ?? [])]
-      .sort((a, b) => b.n - a.n)
-      .map((tier) => ({ threshold: tier.n, rates: { standard: tokenRates(tier) } })),
     multipliers: normalizeMultipliers(row.m),
   };
 }

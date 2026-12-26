@@ -18,7 +18,7 @@ const config = (input: number) => JSON.stringify({
 });
 
 describe("loadOpenCodePricing", () => {
-  it("projects JSONC without decoding ignored fields and converts object/array tiers", async () => {
+  it("projects JSONC without decoding ignored fields and reads standard prices from object/array costs", async () => {
     await put(join(home, ".config", "opencode", "opencode.jsonc"), `{
       // fixture
       "provider": { "CPA": {
@@ -57,13 +57,13 @@ describe("loadOpenCodePricing", () => {
       expect(obj?.standard).toEqual({
         input: 1e-6, output: 5e-6, cacheRead: 0, cacheWrite: 2e-6, cacheWrite1h: 2e-6,
       });
-      // A real context ladder wins over the legacy `context_over_200k` shortcut,
-      // and the tier inherits the flat standard cache prices.
-      expect(obj?.tiers.map(({ threshold, rates }) => [threshold, rates.standard.input, rates.standard.cacheRead]))
-        .toEqual([[300_000, 3e-6, 0]]);
+      // Context ladders are ignored: only the standard price is kept.
+      expect(obj).not.toHaveProperty("tiers");
       const array = userRates.get("gateway/array");
-      expect(array?.standard.cacheRead).toBe(1e-6);
-      expect(array?.tiers.map(({ threshold }) => threshold)).toEqual([400_000, 272_000]);
+      expect(array?.standard).toMatchObject({ input: 4e-6, output: 8e-6, cacheRead: 1e-6 });
+      // Tier items in the array are skipped, and a tier-only array is ignored.
+      expect(array).not.toHaveProperty("tiers");
+      expect(userRates.has("gateway/tieronly")).toBe(false);
       const decoded = decode.mock.calls.map(([value]) => value).join("\n");
       expect(decoded).not.toMatch(/SYNTHETIC-KEY|SYNTHETIC-HEADER|apiKey|headers|baseURL|decoy|example\.invalid\/ignored/);
     } finally {

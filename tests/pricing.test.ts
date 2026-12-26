@@ -79,12 +79,12 @@ describe("priceUsage", () => {
     expect(priced.cacheSavingsUsd).toBeCloseTo(30e-6, 12);
   });
 
-  it("handles context tiers and fast service-tier multipliers", () => {
+  it("bills high prompt token turns at the standard price and keeps fast service-tier multipliers", () => {
     const priced = priceUsage(table, record("claude-test", {
       speed: "fast",
       totals: { ...record("claude-test").totals, uncachedInputTokens: 1000 },
     }));
-    expect(priced.categoryCostUsd?.input).toBeCloseTo(0.008, 12);
+    expect(priced.categoryCostUsd?.input).toBeCloseTo(0.004, 12);
     expect(priced.speedPremiumUsd).toBeCloseTo(priced.costUsd / 2, 12);
   });
 
@@ -248,22 +248,22 @@ describe("snapshot cache fields", () => {
         },
       },
     }, { source: "test", fetchedAt: new Date().toISOString() })!;
-    expect(built.version).toBe(8);
+    expect(built.version).toBe(9);
     expect(built.rates.rows[0]).toEqual({ i: 0.15, o: 0.6, r: 0.003 });
     expect(built.rates.rows[0]).not.toHaveProperty("w");
     expect(built.rates.rows[1]).toMatchObject({ w: 3.75, w1: 6 });
-    expect(parseModelsDevSnapshot({ ...built, version: 6 })).toBeNull();
+    expect(parseModelsDevSnapshot({ ...built, version: 8 })).toBeNull();
     const table = buildRateTable(built);
     expect(lookupRate(table, "deepseek/flash")?.standard).not.toHaveProperty("cacheWrite");
     expect(lookupRate(table, "anthropic/claude-test")?.standard.cacheWrite).toBeCloseTo(3.75e-6, 12);
   });
 });
 
-describe("ladder parsing", () => {
+describe("standard-only pricing", () => {
   const built = (document: Record<string, unknown>) =>
     buildRateTable(buildModelsDevSnapshot(document, { source: "test", fetchedAt: new Date().toISOString() })!);
 
-  it("reads flat cache fields, prefers a real context ladder over context_over_200k, and skips dirty cache values", () => {
+  it("reads flat cache fields, skips dirty cache values and ignores context_over_200k and tiers", () => {
     const table = built({
       deepseek: {
         models: {
@@ -281,13 +281,13 @@ describe("ladder parsing", () => {
     });
     const rate = lookupRate(table, "deepseek/ds-tiered")!;
     expect(rate.standard).toMatchObject({ input: 10e-6, output: 20e-6, cacheRead: 1e-6, cacheWrite: 2e-6, cacheWrite1h: 2e-6 });
-    // The legacy 200k shortcut would shadow the declared 300k band.
-    expect(rate.tiers.map(({ threshold }) => threshold)).toEqual([300_000]);
-    // The tier declares no cache price of its own and inherits the standard one.
-    expect(rate.tiers[0]?.rates.standard).toMatchObject({ input: 30e-6, cacheRead: 1e-6, cacheWrite: 2e-6 });
+    expect(rate).not.toHaveProperty("tiers");
+    const described = describeRecordRate(table, record("deepseek/ds-tiered"))!;
+    expect(described).toMatchObject({ inputCostPerMillionTokens: 10, outputCostPerMillionTokens: 20 });
+    expect(described).not.toHaveProperty("tiers");
   });
 
-  it("walks a v2 ladder band by band and ignores region-scoped overrides", () => {
+  it("ignores v2 context overrides and bills only the standard text price", () => {
     const table = built({
       anthropic: {
         models: {
@@ -308,19 +308,17 @@ describe("ladder parsing", () => {
         },
       },
     });
-    const totals = { ...EMPTY_TOTALS, uncachedInputTokens: 150_000 };
+    const totals = { ...EMPTY_TOTALS, uncachedInputTokens: 150_000, outputTokens: 1 };
     const mid = priceUsage(table, record("anthropic/ladder", { totals }));
-    expect(mid.categoryCostUsd?.input).toBeCloseTo(150_000 * 6e-6, 12);
+    expect(mid.categoryCostUsd?.input).toBeCloseTo(150_000 * 3e-6, 12);
     const high = priceUsage(table, record("anthropic/ladder", {
       totals: { ...EMPTY_TOTALS, uncachedInputTokens: 200_001, outputTokens: 1 },
     }));
-    // The 200k band only restates the output price and inherits the 100k input price.
-    expect(high.categoryCostUsd?.input).toBeCloseTo(200_001 * 6e-6, 12);
-    expect(high.categoryCostUsd?.output).toBeCloseTo(30e-6, 12);
+    expect(high.categoryCostUsd?.input).toBeCloseTo(200_001 * 3e-6, 12);
+    expect(high.categoryCostUsd?.output).toBeCloseTo(15e-6, 12);
     const described = describeRecordRate(table, record("anthropic/ladder"))!;
-    expect(described.tiers?.map(({ threshold, inputCostPerMillionTokens, outputCostPerMillionTokens }) =>
-      [threshold, inputCostPerMillionTokens, outputCostPerMillionTokens]))
-      .toEqual([[200_000, 6, 30], [100_000, 6, 15]]);
+    expect(described).toMatchObject({ inputCostPerMillionTokens: 3, outputCostPerMillionTokens: 15 });
+    expect(described).not.toHaveProperty("tiers");
   });
 
   it("strips a [1m] marker before qualified and snapshot-date lookups", () => {
@@ -409,11 +407,11 @@ afterEach(async () => {
 const cacheSnapshot = (fetchedAt: string) => ({ ...snapshot, fetchedAt });
 
 describe("bundled snapshot", () => {
-  it("ships version 8 with declared-only cache prices and first-party peak schedules", async () => {
+  it("ships version 9 with declared-only cache prices and first-party peak schedules", async () => {
     const parsed = parseModelsDevSnapshot(JSON.parse(
       await readFile(resolve("resources/models-dev-snapshot.json"), "utf8"),
     ));
-    expect(parsed?.version).toBe(8);
+    expect(parsed?.version).toBe(9);
     const bundled = buildRateTable(parsed!);
     const deepseek = lookupRate(bundled, "deepseek/deepseek-v4-flash");
     expect(deepseek?.standard.input).toBeGreaterThan(0);
@@ -446,10 +444,10 @@ describe("loadPricing", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("ignores a version 7 cache and answers from the version 8 bundle", async () => {
+  it("ignores a version 8 cache and answers from the version 9 bundle", async () => {
     const dir = await directory();
     await writeFile(join(dir, "models-dev-cache.json"), JSON.stringify({
-      ...snapshot, version: 7, fetchedAt: new Date().toISOString(),
+      ...snapshot, version: 8, fetchedAt: new Date().toISOString(),
     }));
     const bundled = join(dir, "models-dev-snapshot.json");
     await writeFile(bundled, JSON.stringify(cacheSnapshot(new Date().toISOString())));
@@ -475,7 +473,7 @@ describe("loadPricing", () => {
     await waitForModelsDevRefresh(dir);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const cache = JSON.parse(await readFile(join(dir, "models-dev-cache.json"), "utf8"));
-    expect(cache).toMatchObject({ version: 8, etag: '"v1"', source: "https://models.dev/experimental/v2.0/api.json?type=all" });
+    expect(cache).toMatchObject({ version: 9, etag: '"v1"', source: "https://models.dev/experimental/v2.0/api.json?type=all" });
   });
 
   it("deduplicates concurrent refreshes and revalidates with ETag", async () => {
@@ -487,7 +485,7 @@ describe("loadPricing", () => {
     await Promise.all([loadPricing(dir, bundled), loadPricing(dir, bundled)]);
     await waitForModelsDevRefresh(dir);
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect((await loadModelsDevSnapshot({ userData: dir, bundledSnapshot: bundled }))?.version).toBe(8);
+    expect((await loadModelsDevSnapshot({ userData: dir, bundledSnapshot: bundled }))?.version).toBe(9);
   });
 
   it("handles 304 Not Modified by refreshing fetchedAt without downloading", async () => {
@@ -542,7 +540,7 @@ describe("loadPricing", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls.at(0)?.[1]?.headers).toBeUndefined();
     const cache = JSON.parse(await readFile(join(dir, "models-dev-cache.json"), "utf8"));
-    expect(cache).toMatchObject({ version: 8, source: "https://models.dev/experimental/v2.0/api.json?type=all" });
+    expect(cache).toMatchObject({ version: 9, source: "https://models.dev/experimental/v2.0/api.json?type=all" });
   });
 
   it("uses a stale cache before the bundle on failure and is unavailable only with neither", async () => {

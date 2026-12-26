@@ -301,14 +301,6 @@ function ModelPriceNote({ price, timeZone, costDisplay }: {
             )
           })}
         </span>
-        {price.tiers?.map((tier) => (
-          <span className="model-price-extra" key={tier.threshold}>
-            超过 {formatTokens(tier.threshold)}：输入 {priceLabel(tier.inputCostPerMillionTokens, costDisplay)} ·
-            输出 {priceLabel(tier.outputCostPerMillionTokens, costDisplay)}
-            {tier.cacheReadCostPerMillionTokens === undefined ? '' : ` · 缓存读取 ${priceLabel(tier.cacheReadCostPerMillionTokens, costDisplay)}`}
-            {tier.cacheWriteCostPerMillionTokens === undefined ? '' : ` · 缓存创建 ${priceLabel(tier.cacheWriteCostPerMillionTokens, costDisplay)}`}
-          </span>
-        ))}
         {singleSchedule ? (
           <span className="model-price-extra">
             {peakPeriodLabel(singleSchedule.factor)}：{singleSchedule.schedule}
