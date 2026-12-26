@@ -14,6 +14,30 @@ export interface ReleaseNote {
 export const releaseNote: ReleaseNote = {
   version: APP_VERSION,
   markdown: `
+### Antigravity 新版凭据与模型适配
+- **统一凭据双槽位支持**：适配 Antigravity 新版统一凭据（\`gemini:antigravity-unified\`）并保留旧版凭据向后兼容，支持无标记文件回退识别、同槽/跨槽安全切换、沙箱探测与新增账号登录。
+- **新模型识别与归并**：补齐 Gemini Helium / Neon / Hydrogen / Carbon 与 Claude 5.5 等内部编号映射，统一处理 \`xhigh\` 思考档位、实验变体后缀与去版本号新命名，修复历史缓存中出现未识别编号或重复拆分模型的问题。
+
+### 刷新速度与定价体系精简
+- **用量刷新加速**：优化零字节 WAL 文件指纹、本地账本窄窗单飞刷新与扫描热路径，缩短切换窗口与日常刷新延迟。
+- **统一定价与 v9 费率快照**：移除上下文长度阶梯计价，统一按标准单价与峰谷时段倍率计费，并将内置 \`models.dev\` 费率快照升级至 v9。
+`.trim(),
+  markdownEn: `
+### Antigravity Unified Credentials & Model Support
+- **Dual-Slot Credential Compatibility**: Added support for Antigravity's unified Windows credential (\`gemini:antigravity-unified\`) alongside legacy compatibility, including markerless fallback discovery, atomic same-slot/cross-slot switching, sandbox probing, and login.
+- **New Model Recognition & Normalization**: Added verified ID mappings for Gemini Helium, Neon, Hydrogen, Carbon, and Claude 5.5, unified \`xhigh\` effort / variant suffix stripping and unversioned Gemini naming, and fixed split model entries and unresolved \`antigravity-model-*\` fallbacks.
+
+### Refresh Latency & Pricing Simplification
+- **Faster Usage Refresh**: Optimized zero-byte WAL fingerprints, single-flight narrow-window local ledger refreshes, and hot scan paths to cut refresh latency.
+- **Unified Flat Pricing & v9 Snapshot**: Removed context-length tiered pricing in favor of standard rates plus peak multipliers, and upgraded the bundled \`models.dev\` snapshot to v9.
+`.trim()
+}
+
+export const releaseNotes: readonly ReleaseNote[] = [
+  releaseNote,
+  {
+    version: '0.8.2', date: '2026-12-20',
+    markdown: `
 ### 内存占用与响应速度优化
 - **后台内存治理与秒开体验**：切号重启外部客户端改经 \`explorer.exe\` 脱离父进程树；缩短后台凭据辅助进程与用量 Worker 闲置回收周期（45 秒），按需加载单提供方扫描缓存，消除后台轮询共振导致的常驻高内存；托盘小面板改为常驻复用并合并隐藏期刷新广播，渲染产物开启压缩与依赖精简。
 - **Antigravity 扫描缓存压缩**：新增单库内无损压重与过期连通分量清理，显著缩减本地 \`scan-cache-antigravity.json\` 体积并降低扫描内存开销。
@@ -22,7 +46,7 @@ export const releaseNote: ReleaseNote = {
 - **定价与倍率链路加固**：升级内置 \`models.dev\` 费率快照至 v8（自动淘汰旧坏缓存），修复多阶梯上下文缓存单价继承、精确模型名优先查表、三值倍率逻辑与 \`ultrafast\` 规则求值。
 - **读取器与时间窗边界修复**：修复 OpenCode 窄窗刷新污染宽窗缓存与非 assistant 行误过滤、Codex 重复 \`response_id\` / fork 窗口 / 局部设置回退、Claude 去重以及 24 小时视图夏令时边界问题。
 `.trim(),
-  markdownEn: `
+    markdownEn: `
 ### Memory Lifecycle & Responsiveness
 - **Background Memory & Instant Open**: Detached restarted clients (Codex / Antigravity) via \`explorer.exe\` so they no longer stay under the UsageBoard process tree; tightened idle drain to 45s for the PowerShell credential helper and background usage worker with single-provider lazy cache reads; kept the tray popover warm with coalesced hidden broadcasts and enabled renderer bundle minification.
 - **Antigravity Scan-Cache Compaction**: Added lossless in-database deduplication and expired connected-component pruning to shrink \`scan-cache-antigravity.json\` and reduce scan memory usage.
@@ -31,10 +55,7 @@ export const releaseNote: ReleaseNote = {
 - **Pricing & Multiplier Hardening**: Upgraded the bundled \`models.dev\` snapshot to v8 (automatically invalidating stale caches) and fixed context-tier cache inheritance, exact-lookup priority, three-valued AND multiplier evaluation, and \`ultrafast\` rule handling.
 - **Reader & DST Boundary Fixes**: Fixed OpenCode narrow-window overlay leakage and non-assistant SQL filtering, Codex duplicate \`response_id\` / fork window / partial thread settings handling, Claude deduplication, and 24-hour DST boundaries.
 `.trim()
-}
-
-export const releaseNotes: readonly ReleaseNote[] = [
-  releaseNote,
+  },
   {
     version: '0.8.1', date: '2026-12-15',
     markdown: `

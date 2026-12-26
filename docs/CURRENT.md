@@ -33,7 +33,7 @@
 - **偏好设置**：开机自启默认关，启动到托盘和显示币种切换默认开，显示币种默认 USD。手动和登录后冷启动均遵循「启动到托盘」；静默启动时不弹升级公告，待用户打开主面板再按现有规则展示。「自定义汇率」输入框可选中编辑，占位符显示两位自动汇率；有效正数失焦或回车保存，留空或点击「重置为默认汇率」恢复自动。重置在有草稿或手动覆盖时可用，不发起联网刷新。未修改的新增偏好不写入 `config.json`。
 - **窗口按需创建与回收**：启动到托盘不创建主窗口、不启动用量 Worker；初始化前的再次启动或激活请求会锁存至初始化完成。主窗口关闭到托盘后闲置 5 分钟回收并保留位置、尺寸及最大化状态，普通任务栏最小化不回收。原生目录弹窗、账号登录、切号和渲染层模态框/编辑态阻止回收；解除阻塞后重新计时。托盘小面板和重置券提醒隐藏后分别闲置 30 秒和 15 秒回收，隐藏期间暂停倒计时。三种窗口按角色动态加载渲染代码，沿用同一字体。
 - **自动汇率（[exchangeRate.ts](../src/main/usage/exchangeRate.ts)）**：主进程先返回 `userData/exchange-rate.json` 内的缓存或 `6.67` 离线兜底值，不等待联网；读取旧缓存与拉取的新汇率均四舍五入到两位后用于换算。打开主窗口时检查缓存，窗口可见期间每小时复查；缓存缺失或超过 24 小时才在后台合并刷新，优先 ExchangeRate-API，失败后用 Frankfurter（每个源限时 8 秒）。成功后原子保存并将新汇率推给主面板；失败保留旧缓存，手动汇率优先于自动汇率。
-- **应用内更新公告（[releaseNotes.ts](../src/shared/releaseNotes.ts)、[ReleaseNotesDialog.tsx](../src/renderer/components/ReleaseNotesDialog.tsx)）**：内置 v0.8.2 中英文更新日志和 v0.8.1 至 v0.5.0 历史版本；应用内显示简体中文 Markdown，经轻量解析（`###` 小节、`- ` 列表、`**加粗**`、`` `行内代码` ``，不使用 `dangerouslySetInnerHTML`）渲染；按 `config.json` 历史配置痕迹与 `preferences.lastSeenVersion` 区分全新安装（静默记录当前版本）与旧版升级（主面板可见且无其他模态框时自动弹出）。「关于与更新」可堆叠打开公告，在同一滚动区按版本倒序浏览，不改变首次提示状态。
+- **应用内更新公告（[releaseNotes.ts](../src/shared/releaseNotes.ts)、[ReleaseNotesDialog.tsx](../src/renderer/components/ReleaseNotesDialog.tsx)）**：内置 v0.8.3 中英文更新日志和 v0.8.2 至 v0.5.0 历史版本；应用内显示简体中文 Markdown，经轻量解析（`###` 小节、`- ` 列表、`**加粗**`、`` `行内代码` ``，不使用 `dangerouslySetInnerHTML`）渲染；按 `config.json` 历史配置痕迹与 `preferences.lastSeenVersion` 区分全新安装（静默记录当前版本）与旧版升级（主面板可见且无其他模态框时自动弹出）。「关于与更新」可堆叠打开公告，在同一滚动区按版本倒序浏览，不改变首次提示状态。
 - **提供方图标**：[ProviderMark.tsx](../src/renderer/components/ProviderMark.tsx) 中 `Antigravity` 1:1 采用 T3 原版实心多色渐变图标（128×128 PNG data URI）。
 
 ### 2.2 账号发现、历史扫描、应用内登录、身份归并与快捷切号
@@ -143,5 +143,9 @@
 | 033 | `v0.8.2` | [033-v0.8.2-pricing-and-multipliers-hardening.md](specs/033-v0.8.2-pricing-and-multipliers-hardening.md) | `models.dev` v8 快照升级、阶梯缓存继承、精确查表优先及三值倍率与 `ultrafast` 修复 |
 | 034 | `v0.8.2` | [034-v0.8.2-readers-refresh-and-dst-hardening.md](specs/034-v0.8.2-readers-refresh-and-dst-hardening.md) | OpenCode 窄窗刷新缓存与角色过滤、Codex/Claude 去重与 24h 夏令时边界修复 |
 | 035 | `v0.8.2` | [035-v0.8.2-memory-and-instant-open-optimization.md](specs/035-v0.8.2-memory-and-instant-open-optimization.md) | 切号脱离进程树、45 秒闲置回收与单提供方懒读、托盘常驻与渲染包压缩（含 Antigravity 扫描缓存压重清理） |
+| 037 | `v0.8.3` | [037-antigravity-unified-slot-auth-and-switch.md](specs/037-antigravity-unified-slot-auth-and-switch.md) | Antigravity unified/legacy 双槽位凭据适配、跨槽原子切换、沙箱探测与登录兼容 |
+| 038 | `v0.8.3` | [038-usage-refresh-latency-optimization.md](specs/038-usage-refresh-latency-optimization.md) | 用量刷新延迟优化（零字节 WAL 指纹、本地账本窄窗单飞与扫描热路径） |
+| 039 | `v0.8.3` | [039-remove-context-tiered-pricing.md](specs/039-remove-context-tiered-pricing.md) | 移除上下文长度阶梯计价、统一标准单价与峰谷倍率，内置费率快照升至 v9 |
+| 040 | `v0.8.3` | [040-antigravity-model-normalization-and-credman-fallback.md](specs/040-antigravity-model-normalization-and-credman-fallback.md) | Antigravity 新模型编号与后缀/变体归并、Windows 统一凭据无标记回退与脱敏诊断日志 |
 
 > 后续每轮新需求在 `docs/specs/` 下按 `NNN-vX.Y.Z-<slug>.md` 递增新建；合入并完成版本发布后，如改变了全局默认行为，同步更新本页对应条目。
