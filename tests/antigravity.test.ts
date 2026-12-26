@@ -183,6 +183,39 @@ test("learns from tokenless DBs and merges transitive identifiers across cached 
     .find((record) => record.dedupeKey === "antigravity:11:concrete")?.model).toBe("gemini-4-neon");
 });
 
+test("falls back to verified model ids and converges same-family Antigravity variants", async () => {
+  const fallback = await scanFixture("fallback-ids",
+    [...num(3, 1532), ...msg(4, num(2, 1), text(11, "a"))],
+    [...num(3, 1556), ...msg(4, num(2, 1), text(11, "b"))],
+    [...num(3, 1401), ...msg(4, num(2, 1), text(11, "c"))],
+  );
+  expect(mergeAntigravityRecords(fallback.records).map((record) => record.model)).toEqual([
+    "gemini-4-neon", "gemini-4-helium", "claude-opus-5-5",
+  ]);
+
+  const display = await scanFixture("helium-display", [
+    ...num(3, 1556), ...msg(4, num(2, 1), text(11, "helium")), ...text(19, "Gemini Helium (High)"),
+  ]);
+  expect(display.records[0]).toMatchObject({
+    model: "gemini-helium-high", antigravity: { modelQuality: 4 },
+  });
+  expect(display.models).toContainEqual([1556, "gemini-4-helium"]);
+  expect(mergeAntigravityRecords(display.records)[0]).toMatchObject({
+    model: "gemini-helium-high", rateModel: "gemini-4-helium",
+  });
+
+  const neonA = await scanFixture("neon-a", [...num(3, 1532), ...text(19, "Gemini 4 Neon")]);
+  const neonB = await scanFixture("neon-b", [...num(3, 1532), ...text(19, "Gemini 4 Neon B")]);
+  const usage = await scanFixture("neon-usage", [
+    ...num(3, 1532), ...msg(4, num(2, 1), text(11, "neon")),
+  ]);
+  expect(mergeAntigravityRecords(
+    [...neonA.records, ...neonB.records, ...usage.records],
+    undefined,
+    [...neonA.models, ...neonB.models],
+  ).map((record) => record.model)).toEqual(["gemini-4-neon"]);
+});
+
 test("compacts intra-file step/generation duplicates losslessly while preserving cross-file alias keys", async () => {
   const path = join(dir, "dup.db");
   const writer = new DatabaseSync(path);

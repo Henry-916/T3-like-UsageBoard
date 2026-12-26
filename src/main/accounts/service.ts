@@ -99,22 +99,28 @@ export function createAccountService({
     const slotRead = canReadSlot && slot ? slot.read({
       ...(options.credentialScope ? { scope: options.credentialScope } : {}),
       ...(options.freshCredential ? { fresh: true } : {})
-    }).then(read => ({ ok: true as const, blob: read?.blob }), () => ({ ok: false as const, blob: undefined })) : undefined
+    }).then(read => ({ ok: true as const, blob: read?.blob }), () => {
+      console.warn('T3-like UsageBoard: failed to read Antigravity Windows credential.')
+      return { ok: false as const, blob: undefined }
+    }) : undefined
     const found = await discovered
     const accounts = providers ? found.filter(account => providers.includes(account.provider)) : found
     if (!slotRead) return { accounts, complete: true }
     const current = await slotRead
     // Nothing about this pass describes the real active account, so it must not be cached.
     if (!current.ok) return { accounts, complete: false }
-    if (current.blob && parseSlot(current.blob)) {
-      const id = 'native:antigravity:credman'
-      return {
-        complete: true,
-        accounts: [...accounts, {
-          id, provider: 'antigravity', origin: 'native', displayName: providerNames.antigravity,
-          enabled: config.accountPreferences[id]?.enabled ?? true, current: true, currentCredential: current.blob
-        }]
+    if (current.blob) {
+      if (parseSlot(current.blob)) {
+        const id = 'native:antigravity:credman'
+        return {
+          complete: true,
+          accounts: [...accounts, {
+            id, provider: 'antigravity', origin: 'native', displayName: providerNames.antigravity,
+            enabled: config.accountPreferences[id]?.enabled ?? true, current: true, currentCredential: current.blob
+          }]
+        }
       }
+      console.warn('T3-like UsageBoard: unrecognized Antigravity Windows credential format.')
     }
     return { accounts, complete: true }
   }

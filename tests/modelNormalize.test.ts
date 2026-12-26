@@ -21,6 +21,26 @@ describe("normalizeModelId", () => {
   });
 
   it.each([
+    ["gemini-4-hydrogen-tiered-high", "gemini-4-hydrogen"],
+    ["gemini-4-hydrogen-xhigh", "gemini-4-hydrogen"],
+    ["gemini-4-neon-b", "gemini-4-neon"],
+    ["gemini-4-argon-trial", "gemini-4-argon"],
+    ["gemini-3.8-flash-n", "gemini-3.8-flash"],
+    ["gemini-pro-orchestrator", "gemini-4-carbon"],
+    ["gemini-helium-high", "gemini-4-helium"],
+    ["gemini-neon-xhigh", "gemini-4-neon"],
+  ])("normalizes Antigravity variant %s", (input, expected) => {
+    expect(normalizeModelId("antigravity", input)).toBe(expected);
+  });
+
+  it("does not apply Antigravity variant aliases to other providers or qualified ids", () => {
+    expect(normalizeModelId("opencode", "gemini-4-neon-b")).toBe("gemini-4-neon-b");
+    expect(normalizeModelId("opencode", "gemini-helium-high")).toBe("gemini-helium");
+    expect(normalizeModelId("codex", "gemini-neon-xhigh")).toBe("gemini-neon");
+    expect(normalizeModelId("antigravity", "cpa/gemini-neon-xhigh")).toBe("cpa/gemini-neon");
+  });
+
+  it.each([
     [" CPA/ gemini-3.8-flash-high ", "cpa/gemini-3.8-flash"],
     ["cpa/claude-opus-5-thinking-high", "cpa/claude-opus-5"],
     ["OpenRouter/Google/Gemini-low-high-medium", "openrouter/Google/Gemini-low"],

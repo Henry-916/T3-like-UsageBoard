@@ -371,6 +371,38 @@ test('reuses one CredMan snapshot per refresh scope and isolates read failures',
   }
 })
 
+test('warns without leaking credential details on CredMan read failure or malformed format', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'usage-accounts-credman-warn-'))
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  try {
+    const secret = 'secret-token-bytes@example.com'
+    const common = {
+      pickDirectory: async () => undefined,
+      encrypt: (text: string) => Buffer.from(text), decrypt: (bytes: Buffer) => bytes.toString(),
+      discover: async () => []
+    }
+    const failing = createAccountService({
+      ...common, userData: join(home, 'app-fail'),
+      readAntigravityCredential: async () => { throw new Error(`powershell failed: ${secret}`) }
+    })
+    await failing.listInternal()
+    expect(warn).toHaveBeenCalledTimes(1)
+    expect(warn).toHaveBeenLastCalledWith('T3-like UsageBoard: failed to read Antigravity Windows credential.')
+
+    const malformed = createAccountService({
+      ...common, userData: join(home, 'app-malformed'),
+      readAntigravityCredential: async () => ({ blob: Buffer.from(JSON.stringify({ secret })) })
+    })
+    await malformed.listInternal()
+    expect(warn).toHaveBeenCalledTimes(2)
+    expect(warn).toHaveBeenLastCalledWith('T3-like UsageBoard: unrecognized Antigravity Windows credential format.')
+    expect(warn.mock.calls.flat().join(' ')).not.toContain(secret)
+  } finally {
+    warn.mockRestore()
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
 test('starts the CredMan read alongside file discovery instead of after it', async () => {
   const home = await mkdtemp(join(tmpdir(), 'usage-accounts-parallel-'))
   try {

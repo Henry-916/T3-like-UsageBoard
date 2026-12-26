@@ -2,6 +2,7 @@
 import { stat } from "node:fs/promises";
 import { basename } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { normalizeModelId } from "../../../shared/modelNormalize";
 import { totalTokens, type UsageRecord } from "../../../shared/types";
 
 type FieldValue = number | bigint | Uint8Array;
@@ -114,30 +115,35 @@ const MODEL_IDS: Record<number, string> = {
   1319: "gemini-3.8-flash-medium",
   1320: "gemini-3.8-flash-low",
   1322: "gemini-3.8-flash-tiered",
+  1401: "claude-opus-5-5",
   1402: "claude-opus-5-5",
+  1404: "claude-sonnet-5-5",
   1417: "gemini-4-argon",
   1418: "gemini-4-argon",
   1419: "gemini-4-argon",
+  1427: "gemini-4-carbon",
+  1437: "gemini-4-carbon",
+  1438: "gemini-4-carbon",
+  1525: "gemini-4-hydrogen",
+  1526: "gemini-4-hydrogen",
+  1527: "gemini-4-hydrogen",
+  1528: "gemini-4-hydrogen",
+  1530: "gemini-4-hydrogen",
+  1532: "gemini-4-neon",
+  1533: "gemini-4-neon",
+  1534: "gemini-4-neon",
+  1535: "gemini-4-neon",
   1537: "gemini-pro-orchestrator-neon",
+  1556: "gemini-4-helium",
+  1557: "gemini-4-helium",
+  1559: "gemini-4-helium",
+  1669: "gemini-4-hydrogen",
 };
 
 // Effort and routing variants share the base model's price.
 export const antigravityRateModel = (model: string) => {
-  const base = model.replace(
-    /-(?:extra-low|low|medium|high|tiered|control|thinking|agent|orchestrator)$/,
-    "",
-  );
-  return /^gemini-3-flash-(?:agent(?:-[ab])?|[ab])$/.test(model)
-    ? "gemini-3.5-flash"
-    : model === "gemini-3.7-flash-safety-le"
-      ? "gemini-3.7-flash"
-      : model === "gemini-pro-orchestrator-neon"
-        ? "gemini-4-neon"
-        : model === "gemini-pro-orchestrator-g1-pro"
-          ? "gemini-4-argon"
-          : base === "gemini-3-flash"
-            ? "gemini-3-flash-preview"
-            : base;
+  const normalized = normalizeModelId("antigravity", model);
+  return normalized === "gemini-3-flash" ? "gemini-3-flash-preview" : normalized;
 };
 
 function modelName(name: string): string {
@@ -152,7 +158,7 @@ function modelName(name: string): string {
 }
 
 function isConcreteModel(model: string): boolean {
-  return /^(?:gemini-\d|claude-(?:sonnet|opus|haiku)-\d|gpt-)/.test(model) &&
+  return /^(?:gemini-(?:\d|(?:neon|carbon|hydrogen|helium|argon)(?:-|$))|claude-(?:sonnet|opus|haiku)-\d|gpt-)/.test(model) &&
     !/^gemini-3-flash-(?:agent(?:-[ab])?|[ab])$/.test(model);
 }
 
@@ -209,8 +215,9 @@ type ModelObservation = [modelId: number, model: string | null];
 const unknownModel = (id: number) => id > 0 ? `antigravity-model-${id}` : "antigravity-unknown";
 
 function rememberModel(models: Map<number, string | null>, id: number, model: string | null) {
+  const normalized = model === null ? null : antigravityRateModel(model);
   const previous = models.get(id);
-  models.set(id, previous === undefined || previous === model ? model : null);
+  models.set(id, previous === undefined || previous === normalized ? normalized : null);
 }
 
 function usageRecords(

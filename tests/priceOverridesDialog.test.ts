@@ -570,6 +570,17 @@ describe('PriceOverridesDialog preset picker', () => {
     ])
   })
 
+  it('recalls a preset through Antigravity xhigh and trial effort suffixes', () => {
+    const picks = [
+      choice({ modelId: 'opencode/gemini-4-neon', providerId: 'opencode', providerRank: 24,
+        popularity: 4, primary: true })
+    ]
+    expect(filterPricePresets(picks, 'opencode/gemini-4-neon-xhigh').map(({ modelId }) => modelId))
+      .toEqual(['opencode/gemini-4-neon'])
+    expect(filterPricePresets(picks, 'opencode/gemini-4-neon-trial').map(({ modelId }) => modelId))
+      .toEqual(['opencode/gemini-4-neon'])
+  })
+
   it('prefers primary models for a bare search and narrows a named channel', () => {
     expect(filterPricePresets(channels, 'kimi').map(({ modelId }) => modelId)).toEqual([
       'moonshotai/kimi-k3', 'openrouter/kimi-k3', 'alibaba-cn/kimi-k3'

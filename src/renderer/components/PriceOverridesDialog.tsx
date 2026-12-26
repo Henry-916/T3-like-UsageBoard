@@ -80,7 +80,7 @@ function rowPeakPriceLine(row: PriceRow, factor: number): string {
   }).join(' · ')
 }
 
-const EFFORT_SUFFIX = /-(?:extra-low|low|medium|high|tiered|control|thinking|agent|orchestrator)$/
+const EFFORT_SUFFIX = /-(?:extra-low|extra-high|xhigh|very-high|high|medium|low|minimal|tiered|trial|thinking|control|agent|orchestrator)$/i
 const SNAPSHOT_SUFFIX = /-(?:20\d{2}-\d{2}-\d{2}|20\d{6}|\d{4})$/
 const FREE_SUFFIX = /-free$/i
 

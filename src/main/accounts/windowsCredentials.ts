@@ -531,7 +531,10 @@ export async function readActiveAntigravityCredential(
 ): Promise<(WindowsCredential & { slot: AntigravityCredentialSlot }) | undefined> {
   const slot = await detectActiveAntigravitySlot(flagPath)
   const entry = await readAntigravityCredential(slot)
-  return entry ? { ...entry, slot } : undefined
+  if (entry) return { ...entry, slot }
+  if (slot !== 'legacy') return undefined
+  const unifiedEntry = await readAntigravityCredential('unified')
+  return unifiedEntry ? { ...unifiedEntry, slot: 'unified' } : undefined
 }
 
 /**

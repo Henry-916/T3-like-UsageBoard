@@ -304,6 +304,30 @@ describe.skipIf(process.platform !== 'win32')('Antigravity credential helper tra
     }
   })
 
+  it('falls back to the unified slot only without a marker and never back to legacy', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'credman-slot-fallback-'))
+    const flagPath = join(directory, 'antigravity-unified-session')
+    try {
+      responder = frame => ({
+        id: frame.id, ok: true,
+        entry: frame.slot === 'unified' ? credentialEntry('unified') : null
+      })
+      expect(await readActiveAntigravityCredential(flagPath))
+        .toMatchObject({ slot: 'unified', blob: Buffer.from('unified') })
+      expect(children[0].frames.map(frame => frame.slot)).toEqual([undefined, 'unified'])
+
+      await writeFile(flagPath, '')
+      responder = frame => ({
+        id: frame.id, ok: true,
+        entry: frame.slot === 'unified' ? null : credentialEntry('legacy')
+      })
+      expect(await readActiveAntigravityCredential(flagPath)).toBeUndefined()
+      expect(children[0].frames.slice(2)).toEqual([{ id: 3, op: 'read', slot: 'unified' }])
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
   it.each([
     ['missing', { id: 1, ok: true }],
     ['a string', { id: 1, ok: true, result: 'true' }],
